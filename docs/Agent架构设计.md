@@ -1,4 +1,4 @@
-# 澜台 AI Banking Agent 本体架构设计（v2，基于澜台接口文档）
+# Aurix 个人 Banking Agent 本体架构设计（v2，对接澜台模拟银行）
 
 > 取代 `md-agent-agent-sharded-knuth.md`（v1）。v1 假设银行需要自建，v2 改为对接已完成的澜台模拟银行（`澜台Agent接口文档.md`，45 个 `/api/v1` 接口 + `/api/exec` 确认执行器通道）。渠道接入（APP/IM）仍不在本阶段范围，只预留统一消息接口。
 
@@ -58,7 +58,7 @@
 
 ## 3. 工具层设计
 
-### 3.1 银行工具（封装 `/api/v1`，44 个，不含已停用的直接挂失）
+### 3.1 银行工具（封装 `/api/v1`，45 个（含银行时钟 `get_bank_time`），不含已停用的直接挂失）
 在进程内实现为带元数据的工具（后续若需要可再包一层 MCP，不影响本体）：
 
 ```
@@ -230,7 +230,7 @@ TaskNode { id, tool, args(可引用 $node.output.x), depends_on[],
 ```
 agent/
   runtime/      session.py  credentials.py(双令牌保管)  gateway.py(统一消息接口)
-  bank/         client.py  errors.py  models.py  tools.py(44 个工具 + 元数据)
+  bank/         client.py  errors.py  models.py  tools.py(45 个工具 + 元数据)
   understanding/ intent.py  entity_resolver.py  clarify.py
   planning/     planner.py  validator.py  provenance.py(参数来源校验)
   policy/       tiers.py  cumulative.py  retry_ban.py  engine.py
@@ -244,7 +244,7 @@ agent/
 ```
 
 ## 11. 落地顺序
-1. **BankClient + 工具元数据 + 错误处理**，对着本地澜台把 44 个接口跑通（`get_me` 先验）。
+1. **BankClient + 工具元数据 + 错误处理**，对着本地澜台把 45 个接口跑通（`get_me` 先验）。
 2. **安全内核**：Policy（分级/日累计/重试禁令/参数来源）+ 熔断 + 审计，用纯单测覆盖。
 3. **Confirmation Executor**：LangGraph interrupt + `/api/exec` 全流程（含 OTP 重输、关闭、过期）。
 4. **主链路**：理解 → 规划 → 校验 → 执行，先打通转账、卡片、账单三个场景。

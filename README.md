@@ -1,0 +1,46 @@
+# Aurix 个人 Banking Agent
+
+Aurix 是面向个人用户的 AI Banking Agent；银行原子能力由澜台模拟银行（后端）提供。
+
+设计文档见 `docs/`（从 `docs/实施计划.md` 开始看）。
+
+## 结构
+
+```
+src/
+  aurix_common/    运行时与执行器共用：配置、日志脱敏、时钟
+  aurix_agent/     Agent 运行时（LLM 编排，只持有 agent_token）
+  aurix_executor/  确认执行器（独立进程，唯一持有 executor_token）
+tests/
+```
+
+`aurix_agent` 与 `aurix_executor` 互不导入，由 `tests/test_services.py` 检查。
+
+## 开发
+
+```bash
+python -m venv .venv
+.venv/Scripts/python -m pip install -e ".[dev]"   # 或 uv sync --extra dev
+cp .env.example .env
+```
+
+```bash
+.venv/Scripts/python -m pytest
+.venv/Scripts/python -m ruff check src tests
+.venv/Scripts/python -m mypy
+```
+
+启动服务：
+
+```bash
+.venv/Scripts/python -m aurix_agent      # 运行时，默认 127.0.0.1:8100
+.venv/Scripts/python -m aurix_executor   # 执行器，默认 127.0.0.1:8200
+```
+
+## 约定
+
+- 所有"现在"从 `aurix_common.clock.Clock` 取，不直接调用 `datetime.now()`；运行时跟随澜台银行时钟（`GET /api/v1/clock`）。
+- 大模型地址、密钥、模型名从 `.env` 的 `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` 读取（OpenAI 兼容接口），只有运行时读取。
+- 日志统一用 `configure_logging()`，输出会自动脱敏令牌、账号、手机号、验证码。
+- Aurix 不保存、不读取、不自动填充任何验证码。联调时澜台提供的保底固定验证码，由测试脚本扮演用户在确认框中输入，Aurix 代码里没有它的配置项。
+- 测试里的大模型一律用 `aurix_agent.llm.FakeLLM`。
