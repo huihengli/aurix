@@ -308,6 +308,12 @@ Agent                         澜台后端                         用户（前�
 - **说明**：当前用户概要与令牌的权限范围、过期时间。
 - **注意**：接入后第一个调用，用来确认令牌类型与 scopes。
 
+#### `GET /api/v1/clock`
+
+- **MCP 工具名**：`get_bank_time`　**类别**：查询　**所需 scope**：`read`
+- **说明**：银行侧当前时间（澜台本地时区，ISO8601 带偏移），返回 `{"now": "2026-10-09T02:30:00+08:00"}`。
+- **注意**：演示环境下银行时钟可能被调整（快进、设到夜间等），与 Agent 本机时间不一致。判断“今天/本月”、单日限额、夜间交易、令牌与操作过期、定期到期时，以本接口时间为准，不要用本机时间。只读，Agent 无法修改时钟。
+
 #### `GET /api/v1/accounts`
 
 - **MCP 工具名**：`list_accounts`　**类别**：查询　**所需 scope**：`read`
@@ -810,6 +816,7 @@ Agent                         澜台后端                         用户（前�
 | 工具名 | 方法与路径 | 类别 | scope |
 |---|---|---|---|
 | `get_me` | `GET /api/v1/me` | 查询 | `read` |
+| `get_bank_time` | `GET /api/v1/clock` | 查询 | `read` |
 | `list_accounts` | `GET /api/v1/accounts` | 查询 | `read` |
 | `get_balance` | `GET /api/v1/accounts/{account_id}/balance` | 查询 | `read` |
 | `list_transactions` | `GET /api/v1/accounts/{account_id}/transactions` | 查询 | `read` |
