@@ -13,6 +13,7 @@ from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _TZ_OFFSET = re.compile(r"^([+-])(\d{2}):(\d{2})$")
+AGENT_TOKEN_PREFIX = "lt_a_"  # noqa: S105 澜台 Agent 令牌前缀，不是密钥
 
 
 class AppEnv(StrEnum):
@@ -22,7 +23,8 @@ class AppEnv(StrEnum):
 
 
 class CommonSettings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    # 校验失败时不在错误信息里回显输入值（令牌、密钥填错时不能被打进日志）
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
 
     app_env: AppEnv = AppEnv.DEV
     log_level: str = "INFO"
@@ -51,6 +53,14 @@ class RuntimeSettings(CommonSettings):
     runtime_port: int = 8100
     executor_url: str = "http://127.0.0.1:8200"
 
+    # 澜台 /api/v1 客户端
+    # Agent 令牌（lt_a_ 前缀）：开发期由用户在澜台"助手授权"页签发后手动填入 .env。
+    # 只接受 Agent 令牌，执行器令牌（lt_x_）不得出现在运行时配置里
+    lantai_agent_token: SecretStr | None = None
+    bank_timeout_seconds: float = 10.0
+    # RATE_LIMITED 建议等待不超过这个秒数时自动退避重试一次，否则直接告知用户
+    bank_rate_limit_max_wait_seconds: float = 5.0
+
     # 大模型（OpenAI 兼容的 Chat Completions 接口）。只属于运行时，执行器没有这些配置
     llm_base_url: str | None = None
     llm_api_key: SecretStr | None = None
@@ -58,6 +68,17 @@ class RuntimeSettings(CommonSettings):
     llm_timeout_seconds: float = 60.0
     # 模型 / 服务商不支持工具的 strict 字段时设为 false
     llm_strict_tools: bool = True
+
+    @field_validator("lantai_agent_token")
+    @classmethod
+    def _check_agent_token(cls, v: SecretStr | None) -> SecretStr | None:
+        if v is None or not v.get_secret_value().strip():
+            return None
+        token = v.get_secret_value().strip()
+        if not token.startswith(AGENT_TOKEN_PREFIX):
+            # 错误信息里不回显令牌
+            raise ValueError("LANTAI_AGENT_TOKEN 只能填 Agent 令牌（lt_a_ 前缀）")
+        return SecretStr(token)
 
 
 class ExecutorSettings(CommonSettings):
