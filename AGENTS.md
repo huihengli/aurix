@@ -25,9 +25,9 @@
 |---|---|
 | `docs/实施计划.md` | **从这里开始**：S0–S10 分步计划与每步验收标准 |
 | `docs/Agent架构设计.md` | 整体分层、职责边界、赛题分级表、日累计、`step_up` |
-| `docs/Agent详细设计.md` | 敏感引用机制、编排方式、计划 DSL、统一确认中心、记忆、事件、回复防幻觉、已定决策 |
+| `docs/Agent详细设计.md` | 敏感引用机制、编排方式、计划 DSL、统一确认中心、记忆、事件、回复防幻觉、已定决策、Aurix 资金预留（§17） |
 | `docs/确认执行器设计.md` | 确认执行器：凭据、预检 P1–P9、确认框、nonce、放行凭证、错误处理、审计 |
-| `docs/澜台Agent接口文档.md` | 澜台 `/api/v1`（45 个接口）与 `/api/exec` 的权威说明，**以它为准** |
+| `docs/澜台Agent接口文档.md` | 澜台 `/api/v1`（42 个接口，资金预留已移除）与 `/api/exec` 的权威说明，**以它为准** |
 | `docs/md-agent-agent-sharded-knuth.md` | v1 草案，已被取代，仅供参考 |
 
 设计与实现不一致时：要么改实现，要么在同一次改动里更新文档，不要让两者长期分叉。
@@ -76,7 +76,8 @@
 ### 4.3 凭据隔离
 - `executor_token` 只存在于执行器进程内存，不写磁盘、不进日志、不进 LLM 上下文。令牌通过执行器的授权接入页交付，不经过聊天。
 - `aurix_agent` 与 `aurix_executor` **互不导入**（`tests/test_services.py` 检查）。
-- 执行器只能调 `/api/exec/*`；运行时只能调 `/api/v1/*`。任何代码都不得调用 `/ui/*`、`/admin/*`（`/admin/*` 只允许出现在测试夹具里，用于重置演示数据）。
+- 执行器只能调 `/api/exec/*`；运行时只能调 `/api/v1/*`。任何代码（**包括测试**）都不得调用 `/ui/*`、`/admin/*`：登录、签发授权、重置演示数据、拨银行时钟都由用户本人在澜台前端完成，Aurix 不具备扮演用户或管理员的能力，被注入也无从越权。`tests/test_services.py` 检查运行时源码和联调测试不出现这些路径。
+- 开发期 Agent 令牌由用户在澜台"助手授权"页签发后手动填入 `.env` 的 `LANTAI_AGENT_TOKEN`（S4 授权接入页上线前的过渡方式），配置校验只接受 `lt_a_` 前缀；执行器令牌不写入任何文件。
 - LLM 配置只属于运行时，执行器没有。
 
 ### 4.4 不留测试后门
@@ -111,6 +112,11 @@
 - 日志统一用 `aurix_common.log.configure_logging()`，输出自动脱敏（令牌、`sk-` 密钥、Bearer 头、账号、手机号、身份证号、验证码）。新增敏感数据类型时，同步补 `aurix_common/redact.py` 和测试。
 - 面向用户只显示脱敏号码（尾号）；审计里也不还原明文。
 
+### 4.10 资金预留是 Aurix 的账本，不是银行冻结
+- 澜台不提供资金预留接口。预留由 Aurix 本地账本实现，扣款前按"Aurix 可用 = 银行可用 − 预留剩余 − 未终态扣款"强制检查；动用预留必须在扣款节点上显式写 `fund_from`。
+- 账本只能由计划执行器在用户确认后修改，大模型没有直接写账本的工具。
+- 对用户如实说明边界：Aurix 管得住自己发起的扣款，管不住刷卡和代扣，只能监控并提醒。详见 `docs/Agent详细设计.md` §17。
+
 ---
 
 ## 5. 开发环境
@@ -123,7 +129,8 @@ cp .env.example .env                               # 填写 LLM_BASE_URL / LLM_A
 
 | 命令 | 用途 |
 |---|---|
-| `.venv/Scripts/python -m pytest` | 测试 |
+| `.venv/Scripts/python -m pytest` | 测试（联调用例默认跳过） |
+| `LANTAI_IT=1 .venv/Scripts/python -m pytest tests/integration` | 对本地澜台联调（先在澜台签发 Agent 令牌并填入 `.env`，不要求重置数据） |
 | `.venv/Scripts/python -m ruff check src tests` | lint |
 | `.venv/Scripts/python -m ruff format src tests` | 格式化 |
 | `.venv/Scripts/python -m mypy` | 类型检查（strict） |
@@ -153,7 +160,7 @@ cp .env.example .env                               # 填写 LLM_BASE_URL / LLM_A
 - 新增的安全相关逻辑（分级、校验、确认、脱敏、令牌处理）必须有单测，包括"应当被拒绝"的反例。
 - 测试里的大模型一律用 `aurix_agent.llm.FakeLLM`（脚本化，可重复）；它会拒绝调用请求中未提供的工具。
 - 时间相关测试用 `FixedClock`。
-- 对澜台的联调测试单独标记，测试前用 `/admin/reset` 重置演示数据（仅限测试夹具）。
+- 对澜台的联调测试放在 `tests/integration/`（自动打 `lantai` 标记），未设置 `LANTAI_IT=1` 或 `.env` 中没有 `LANTAI_AGENT_TOKEN` 时跳过。不要求先重置数据：会变化的数据（余额、额度、卡片状态、预留、持仓）只断言结构或操作前后的差值，种子数据中不变的事实（ID、产品、黑名单、户名、风险等级）照常严格断言；幂等键与订单号每次运行随机生成，可在同一批数据上重复运行。仍会留下的改动：crd_002 被冻结。若用户在澜台重置了数据，需重新签发令牌（重置会清空令牌）。
 - 不得为了让测试通过而在产品代码里加测试分支（见 4.4）。
 
 ---
