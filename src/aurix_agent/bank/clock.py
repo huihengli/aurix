@@ -11,15 +11,14 @@ from typing import Any
 
 import httpx
 
+from aurix_agent.bank.errors import BankError
 from aurix_common.clock import BackendSyncedClock
 
 CLOCK_PATH = "/api/v1/clock"
 
 
-class BankClockError(RuntimeError):
-    def __init__(self, code: str, message: str = "") -> None:
-        super().__init__(f"{code}: {message}" if message else code)
-        self.code = code
+class BankClockError(BankError):
+    """银行时间无法解析或取不到。"""
 
 
 def parse_bank_time(body: Any) -> datetime:
@@ -43,7 +42,7 @@ def parse_bank_time(body: Any) -> datetime:
 
 
 async def fetch_bank_time(http: httpx.AsyncClient) -> datetime:
-    """`http` 需已配置 base_url 与 Agent 令牌（由 S1 的 BankClient 提供）。"""
+    """`http` 需已配置 base_url 与 Agent 令牌。运行时请用 `BankClient.clock_sync()`。"""
     resp = await http.get(CLOCK_PATH)
     try:
         body = resp.json()
