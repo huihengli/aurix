@@ -5,11 +5,11 @@ import re
 
 import pytest
 
+from aurix_agent.bank.errors import HTTP_STATUS, ErrorCode
 from aurix_agent.bank.tools import (
     API_PREFIX,
     BANK_TOOLS,
     EVENT_TYPES,
-    OMITTED_TOOLS,
     TOOL_BY_OP_TYPE,
     AgentTier,
     Category,
@@ -63,19 +63,15 @@ def test_deprecated_direct_report_loss_not_exposed() -> None:
 
 
 def test_hold_tools_not_exposed() -> None:
-    """资金预留由 Aurix 本地账本实现，不封装澜台的预留接口。"""
-    assert OMITTED_TOOLS == {"create_hold", "list_holds", "prepare_hold_release"}
-    assert not OMITTED_TOOLS & set(BANK_TOOLS)
+    """澜台已移除资金预留接口，预留由 Aurix 本地账本实现。"""
+    assert not {"create_hold", "list_holds", "prepare_hold_release"} & set(BANK_TOOLS)
     assert all("/holds" not in t.path for t in BANK_TOOLS.values())  # holdings 是定期/理财持仓
     assert "hold_release" not in TOOL_BY_OP_TYPE
 
 
 def test_matches_doc_tool_table() -> None:
     doc = _doc_tool_table()
-    assert OMITTED_TOOLS <= set(doc)  # 只排除文档里确实存在的接口
-    assert set(doc) - OMITTED_TOOLS == set(BANK_TOOLS)
-    for name in OMITTED_TOOLS:
-        del doc[name]
+    assert set(doc) == set(BANK_TOOLS)
     for name, (method, path, cat, scope) in doc.items():
         t = BANK_TOOLS[name]
         assert (t.method, t.path, t.category, t.scope) == (method, path, cat, scope), name
@@ -179,3 +175,25 @@ def test_irreversible_actions() -> None:
 def test_event_types_exclude_hold() -> None:
     assert "hold" not in EVENT_TYPES
     assert {"txn_in", "txn_out", "operation", "card", "account", "mandate"} <= EVENT_TYPES
+
+
+def test_error_codes_match_doc() -> None:
+    """接口文档 §3 错误码表：码与 HTTP 状态码一一对应（不含 Aurix 本地码）。"""
+    text = DOC.read_text(encoding="utf-8")
+    section = text.split("## 3. 统一响应与错误码", 1)[1].split("## 4.", 1)[0]
+    row = re.compile(r"^\| `([A-Z_]+)` \| (\d{3}) \|")
+    doc = {m.group(1): int(m.group(2)) for line in section.splitlines() if (m := row.match(line))}
+    assert doc == {code.value: status for code, status in HTTP_STATUS.items()}
+    assert "HOLD_LIMIT_REACHED" not in ErrorCode.__members__
+
+
+def test_event_types_match_doc() -> None:
+    """接口文档 §6 事件类型表。"""
+    text = DOC.read_text(encoding="utf-8")
+    section = text.split("## 6. 事件流", 1)[1].split("## 7.", 1)[0]
+    row = re.compile(r"^\| `([a-z_ /]+)` \|")
+    doc: set[str] = set()
+    for line in section.splitlines():
+        if m := row.match(line):
+            doc.update(t.strip() for t in m.group(1).split("/"))
+    assert doc == EVENT_TYPES

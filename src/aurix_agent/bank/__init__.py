@@ -26,7 +26,6 @@ from aurix_agent.bank.registry import (
 from aurix_agent.bank.tools import (
     BANK_TOOLS,
     EVENT_TYPES,
-    OMITTED_TOOLS,
     AgentTier,
     BankTool,
     Category,
@@ -36,7 +35,6 @@ from aurix_agent.bank.tools import (
 __all__ = [
     "BANK_TOOLS",
     "EVENT_TYPES",
-    "OMITTED_TOOLS",
     "AgentTier",
     "BankClient",
     "BankError",

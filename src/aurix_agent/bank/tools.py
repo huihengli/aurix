@@ -8,8 +8,7 @@
 - `reversible` / `compensator`：操作**生效之后**能否撤回、用哪个工具撤回。
   prepare 类在用户确认之前都可以 `cancel_operation`，不在此列。
 - 已停用的直接挂失 `POST /cards/{card_id}/report-loss` 不收录。
-- 资金预留接口（`OMITTED_TOOLS`）不收录：真实银行不会给第三方 Agent 冻结资金的接口，预留由 Aurix
-  本地账本实现（`docs/Agent详细设计.md` §17）。接口文档里仍有这三个接口，单测按此清单排除。
+- 澜台已移除资金预留接口；预留由 Aurix 本地账本实现（`docs/Agent详细设计.md` §17）。
 """
 
 from __future__ import annotations
@@ -467,9 +466,6 @@ _TOOLS: tuple[BankTool, ...] = (
 )
 
 BANK_TOOLS: Mapping[str, BankTool] = {t.name: t for t in _TOOLS}
-
-# 接口文档中存在、但 Aurix 刻意不封装的接口
-OMITTED_TOOLS: frozenset[str] = frozenset({"create_hold", "list_holds", "prepare_hold_release"})
 
 # get_events 的 types 可选值（接口文档 §6），不含资金预留的 hold 事件
 EVENT_TYPES: frozenset[str] = frozenset(
