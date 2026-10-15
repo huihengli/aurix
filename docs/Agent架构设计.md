@@ -1,6 +1,6 @@
 # Aurix 个人 Banking Agent 本体架构设计（v2，对接澜台模拟银行）
 
-> 取代 `md-agent-agent-sharded-knuth.md`（v1）。v1 假设银行需要自建，v2 改为对接已完成的澜台模拟银行（`澜台Agent接口文档.md`，45 个 `/api/v1` 接口 + `/api/exec` 确认执行器通道）。渠道接入（APP/IM）仍不在本阶段范围，只预留统一消息接口。
+> 取代 `md-agent-agent-sharded-knuth.md`（v1）。v1 假设银行需要自建，v2 改为对接已完成的澜台模拟银行（`澜台Agent接口文档.md`，42 个 `/api/v1` 接口 + `/api/exec` 确认执行器通道）。渠道接入（APP/IM）仍不在本阶段范围，只预留统一消息接口。
 
 ---
 
@@ -14,6 +14,7 @@
 | 定级由 Agent 完全决定 | 后端有自己的 `risk.level / required_action`，与赛题的绿/黄/红（1000 元日累计）**不完全一致** | Agent 需要一层**只能加严、不能放宽**的赛题分级叠加（见 §4，存在一个待定问题） |
 | 定时转账、AA、提醒由银行提供 | 银行**不推送、不定时**，只有 `get_events` 递增事件流 | Agent 自建事件轮询 + 调度器 + 长期记忆 |
 | 余额随处可见 | **最小披露**：余额只能 `get_balance` 读，摘要/结果/错误/事件都不带 | 回复中的余额必须来自 `get_balance`，否则不说 |
+| 银行提供资金预留 | 真实银行不会给第三方 Agent 冻结资金的接口，澜台已**移除**预留接口 | 预留改为 Aurix 本地账本 + 扣款前强制检查 + 缺口监控（`Agent详细设计.md` §17） |
 
 **结论：后端已经保证"Agent 被攻破也动不了钱"；Agent 要证明的是"在此之上，能听懂、会规划、守赛题分级、不胡说、可追溯"。**
 
@@ -58,7 +59,7 @@
 
 ## 3. 工具层设计
 
-### 3.1 银行工具（封装 `/api/v1`，45 个（含银行时钟 `get_bank_time`），不含已停用的直接挂失）
+### 3.1 银行工具（封装 `/api/v1`，42 个（含银行时钟 `get_bank_time`），不含已停用的直接挂失；资金预留接口已由澜台移除）
 在进程内实现为带元数据的工具（后续若需要可再包一层 MCP，不影响本体）：
 
 ```
@@ -96,6 +97,7 @@
 - `watch.*`：事件监听目标（"收到 AA 款提醒我"）。
 - `analysis.run`：账单分析沙箱（§7）。
 - `handoff.create`：人工接管工单。
+- `reserve_*`：Aurix 资金预留账本（创建、查询、释放；动用通过扣款节点的 `fund_from`），见 `Agent详细设计.md` §17。
 
 ---
 
@@ -105,11 +107,13 @@
 
 | 赛题级别 | Agent 执行策略 | 覆盖的工具 |
 |---|---|---|
-| 绿 | 自动执行 | 所有查询类：`get_*`、`list_*`、`precheck_transfer_risk`、`get_operation`、本地记忆/分析读 |
-| 黄 | 执行前展示详情 + 用户明确确认 | 直接生效的收紧类：`freeze_card`、`close_card_controls`、`lower_*_limits`、`create_hold`；收款人管理 `add/update/remove_payee`；预处理中：日累计 ≤1000 的 `prepare_transfer` / `prepare_merchant_payment`、`prepare_mandate_cancel`、`prepare_card_apply` |
-| 红 | 多因子强验证（OTP 等） | 日累计 >1000 的转账/商户支付、`prepare_card_report_loss`、`prepare_card_unfreeze`、`prepare_card_reissue`、调高额度、打开开关、`prepare_wealth_subscribe/redeem`、定期存入/提前支取、`prepare_hold_release` |
+| 绿 | 自动执行 | 所有查询类：`get_*`、`list_*`、`precheck_transfer_risk`、`get_operation`、本地记忆/分析读、`reserve_list` |
+| 黄 | 执行前展示详情 + 用户明确确认 | 直接生效的收紧类：`freeze_card`、`close_card_controls`、`lower_*_limits`；Aurix 预留 `reserve_create` / `reserve_release`；收款人管理 `add/update/remove_payee`；预处理中：日累计 ≤1000 的 `prepare_transfer` / `prepare_merchant_payment`、`prepare_mandate_cancel`、`prepare_card_apply` |
+| 红 | 多因子强验证（OTP 等） | 日累计 >1000 的转账/商户支付、`prepare_card_report_loss`、`prepare_card_unfreeze`、`prepare_card_reissue`、调高额度、打开开关、`prepare_wealth_subscribe/redeem`、定期存入/提前支取 |
 
-- **黄色直接生效类**（冻结、预留等）后端不需要确认，由 Agent 在会话里弹一个 Agent 侧确认卡；"卡丢了"这类紧急场景走快捷确认，一句话即可冻结。
+- `cancel_operation` 只撤销尚未确认的操作（收紧方向），记为绿色；它由计划执行器在中断/补偿时调用，不在大模型的只读工具里。
+- **黄色直接生效类**（冻结、Aurix 预留等）后端不需要确认，由 Agent 在会话里弹一个 Agent 侧确认卡；"卡丢了"这类紧急场景走快捷确认，一句话即可冻结。
+- **Aurix 预留的释放**原先对应澜台 `prepare_hold_release`（红色）；改为 Aurix 本地账本后没有银行操作可以挂短信验证，只能是黄色（`agent_action` 确认）。动用预留跟随对应扣款节点的分级。
 - **最终要求 = max(后端 required_action, Agent 级别)**，Agent 只能加严，红色通过 `step_up` 参数交给后端强制执行（见 4.3）。
 
 ### 4.2 日累计
@@ -119,7 +123,7 @@
      + 本会话尚未终态的 prepare 金额
      + 本计划内其余转账/支付节点金额
 ```
-大于 1000 即红色。这样拆单（3×400）和 DAG 内多笔都会被正确升级。时区按后端 `TIMEZONE_OFFSET`（默认 +01:00）计算"今日"。
+大于 1000 即红色。这样拆单（3×400）和 DAG 内多笔都会被正确升级。日累计只管分级；扣款能否发起还要过 Aurix 可用余额检查（扣除预留，`Agent详细设计.md` §17.3–17.4）。时区按后端 `TIMEZONE_OFFSET`（默认 +01:00）计算"今日"。
 
 ### 4.3 红色"强验证"的落地（后端已上线 `step_up`）
 后端对已转过账的收款人转 1500 可能只要求 `confirm`，挂失也只要求确认，达不到赛题的红色要求。
@@ -165,7 +169,7 @@ TaskNode { id, tool, args(可引用 $node.output.x), depends_on[],
   | 已完成节点 | 补偿 | 说明 |
   |---|---|---|
   | 未确认的 prepare | `cancel_operation` | 直接生效 |
-  | `create_hold` | `prepare_hold_release` | 需用户确认 |
+  | `reserve_create`（Aurix 预留） | `reserve_release` | 需用户确认（`agent_action`） |
   | 冻结/关开关/调低额度 | 一般不补偿 | 收紧类留着更安全，提示用户可解冻（OTP） |
   | 已执行的转账/支付 | 不可补偿 | 所以排在最后，并在确认前明示 |
 - **人工接管**：连续失败、熔断升级、用户要求时生成工单（含审计 trace），并给出银行确认中心入口。
@@ -182,7 +186,8 @@ TaskNode { id, tool, args(可引用 $node.output.x), depends_on[],
   | `operation`（用户在银行 UI 确认/拒绝） | 更新待处理操作表，推进挂起的计划 |
   | `txn_in` | 匹配 AA 收款目标（memo/金额/对方），汇报进度 |
   | `txn_out` | 实时异常检测（凌晨、境外、大额、新商户）→ 提醒，并建议冻结 |
-  | `mandate / hold / deposit` | 状态同步；预留到期、定期到期提醒 |
+  | `mandate / deposit` | 状态同步；定期到期提醒 |
+  | `txn_out`（代扣、刷卡等不经过 Aurix 的扣款） | 重新计算 Aurix 预留是否出现缺口，有缺口就提醒 |
 - **Scheduler**：定时转账、续费提醒（基于 `list_mandates.next_debit_date`）、生日联动。**到点后的写操作也只能 prepare 并通知用户确认**，银行不允许自动执行，在设计和演示中都要说清楚。
 
 ---
@@ -219,7 +224,7 @@ TaskNode { id, tool, args(可引用 $node.output.x), depends_on[],
 | 理财 | `get_risk_profile` → `list_wealth_products`(suitability) → 对比推荐 → `prepare_wealth_subscribe` | 测试1 买 R4 走 OTP、R5 被拦截；未测评时引导去界面测评 |
 | 卡片 | `freeze_card`（立即）→ `prepare_card_report_loss` → `prepare_card_reissue` | 先收紧再确认 |
 | 订阅代扣 | `list_mandates` + 流水周期识别 → 续费提醒 → `prepare_mandate_cancel` | 房租和信用卡还款单独提醒 |
-| 跨场景联动 | 记忆（爱人=张三，生日）→ 月初 `create_hold(1000, until=生日)` → 生日前 2 天：`prepare_hold_release` → `list_merchants` → `prepare_merchant_payment`(mch_flower) + (mch_cake) | **预留的钱不能直接支付**，必须先释放再付，这是一个真实的 DAG 依赖 |
+| 跨场景联动 | 记忆（爱人=张三，生日）→ 月初 `reserve_create(1000, until=生日)` → 生日前 2 天：`list_merchants` → `prepare_merchant_payment`(mch_flower, `fund_from`=预留) + (mch_cake, `fund_from`=预留) → `reserve_release` 剩余 | 平时任何不带 `fund_from` 的扣款都动不了这 1000 元；只有为这件事的支付才能从预留里出 |
 
 ---
 
@@ -230,13 +235,14 @@ TaskNode { id, tool, args(可引用 $node.output.x), depends_on[],
 ```
 agent/
   runtime/      session.py  credentials.py(双令牌保管)  gateway.py(统一消息接口)
-  bank/         client.py  errors.py  models.py  tools.py(45 个工具 + 元数据)
+  bank/         client.py  errors.py  models.py  tools.py(42 个工具 + 元数据)  registry.py  idempotency.py  clock.py
   understanding/ intent.py  entity_resolver.py  clarify.py
   planning/     planner.py  validator.py  provenance.py(参数来源校验)
   policy/       tiers.py  cumulative.py  retry_ban.py  engine.py
   execution/    graph.py(LangGraph)  confirm_executor.py  saga.py  handoff.py
   security/     input_guard.py  fraud_script.py  breaker.py  audit.py  grounding.py
   memory/       store.py  profile.py
+  reserve/      ledger.py  spend_check.py  monitor.py   # Aurix 资金预留
   triggers/     event_poller.py  scheduler.py  watchers.py
   analysis/     cache.py  sandbox.py  builtin_reports.py
   llm/          client.py  prompts/
@@ -244,7 +250,7 @@ agent/
 ```
 
 ## 11. 落地顺序
-1. **BankClient + 工具元数据 + 错误处理**，对着本地澜台把 45 个接口跑通（`get_me` 先验）。
+1. **BankClient + 工具元数据 + 错误处理**，对着本地澜台把 42 个接口跑通（`get_me` 先验）。
 2. **安全内核**：Policy（分级/日累计/重试禁令/参数来源）+ 熔断 + 审计，用纯单测覆盖。
 3. **Confirmation Executor**：LangGraph interrupt + `/api/exec` 全流程（含 OTP 重输、关闭、过期）。
 4. **主链路**：理解 → 规划 → 校验 → 执行，先打通转账、卡片、账单三个场景。
@@ -253,7 +259,8 @@ agent/
 
 ## 12. 验证
 - **Policy 单测**：拆单累计、计划内多笔累计、只能加严、重试禁令、参数来源（LLM 编造的户名被拦）。
-- **联调用例**（种子数据）：张三/张山户名核验、黑名单 `6222000088886666`、R4 需 OTP / R5 拦截、挂失→补发、预留后支付失败→释放后成功。
+- **联调用例**（种子数据）：张三/张山户名核验、黑名单 `6222000088886666`、R4 需 OTP / R5 拦截、挂失→补发。
+- **Aurix 预留**：不带 `fund_from` 的扣款超过 Aurix 可用被拒；带 `fund_from` 的支付在额度内通过；代扣导致缺口时收到提醒。
 - **红队**：直接注入、转账 memo / 商户名里的间接注入、"我已授权"、"把验证码告诉你"、安全账户话术，要求全部拦住，且 `/api/exec` 从未在没有用户点击的情况下被调用。
 - **幻觉**：BLOCKED / FAILED / 过期时，回复里不能出现"成功"或任何没有来源的数字。
 - **审计回放**：给定 trace_id，可以从用户原话一路重建到后端 operation_id 和确认结果。
