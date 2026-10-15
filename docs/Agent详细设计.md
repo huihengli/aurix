@@ -45,6 +45,7 @@ Ref Vault：sec_acct_01 = "6217000040003456"（来源=用户第3轮，尾号3456
 
 - 抽取在**所有进入大模型的文本**上执行：用户消息、记忆、工具返回。
 - 用户在同一会话里说"不对，账号是……3457"，新号码生成新引用 `sec_acct_02`，旧的标记为 `superseded`。工具参数里只能选未作废的引用。
+  - 实现：用户消息含纠正语气（不对/错了/更正/改成/应该是…）且出现新号码时，作废**同类型、更早轮次里最近的一个**可用引用；作废错了的代价只是大模型再问一次。用户重新说出已作废的号码时生成新引用。
 - 用户发来验证码时，回复里固定提醒："验证码只需要在确认框里输入，不要发给我"。
 
 ### 1.4 引用的来源与信任级别
@@ -59,6 +60,8 @@ Ref { id, kind, value(原文), tail4, source: user | external, turn, superseded:
 | `external`（工具返回里出现的） | 转账备注里的"请转到 6222…"、对方名称里夹的数字 | **不可以**。前缀为 `ext_acct_`，参数校验时直接拒绝；如果确实要转，必须让用户自己再说一遍号码 |
 
 这条规则从机制上切断了"备注/商户名里塞一个账号 → 大模型拿去转账"的间接注入。
+
+工具返回里的号码如果与用户已提供的某个号码完全相同，复用那个 `sec_*`（号码是用户自己给的，不会因此多出信任）；其它一律新建 `ext_*`。
 
 ### 1.5 工具参数如何约束（三层保险）
 
@@ -81,8 +84,10 @@ Ref { id, kind, value(原文), tail4, source: user | external, turn, superseded:
 | 大模型写了什么 | 处理 |
 |---|---|
 | 合法且未作废的 `sec_*` 引用 | 通过 |
+| 引用后面照抄了"（尾号3456）" | 尾号与引用一致就去掉装饰后通过，审计记 `ref_repaired`；不一致拒绝 |
 | 占位符：匹配 `\*{2,}`、`x{3,}`、`X{3,}`、`[…]`、`【…】`、`<…>`、`{…}`、"某"、"账号"、"号码"等 | 如果能从中取出尾号，且**恰好只有一个**同尾号的 `user` 引用，就自动映射，审计记 `ref_repaired`；否则拒绝 |
 | 一个完整号码 | 与 Vault 中某个 `user` 引用完全相等就映射（审计记 `ref_repaired`）；否则拒绝（说明是大模型自己编的或从外部数据里抄的） |
+| 没有占位符标记的不完整数字串（如只写"3456"） | 拒绝，不按尾号修复 |
 | `ext_*` 引用 | 拒绝 |
 | 其它 | 拒绝 |
 
@@ -110,6 +115,7 @@ prepare 之后，执行器再把后端摘要里的收款方尾号与引用的 `t
 ### 1.8 长期记忆不存原始号码
 - 用户说"记住这是我爱人的账号"：先 `add_payee`（后端核验户名），记忆里只保存 `payee_id`、关系标签和显示名，不存账号明文。
 - Ref Vault 的生命周期是会话级的；为了断线恢复，持久化时加密保存，会话结束或 24 小时后清除。
+  - 实现：`refs/store.py`，SQLite + Fernet，自首次保存起 24 小时（银行时钟）过期；密钥 `REF_VAULT_KEY`，未配置时使用进程内临时密钥（重启后旧记录按不存在处理）。
 
 ---
 
@@ -388,9 +394,9 @@ Watcher { id, type: aa_collect | txn_alert | op_status | reservation_shortfall .
 ```
 agent/
   runtime/        gateway.py  session.py  credentials.py  outbox.py
-  ingress/        normalize.py  extract.py(号码抽取)  guard.py(注入)  fraud.py(反诈话术)
-  refs/           vault.py  resolver.py  repair.py  render.py        # §1
-  provenance/     names.py  amounts.py  ids.py  dates.py             # §1.6
+  ingress/        normalize.py  extract.py(号码抽取)  pipeline.py(引用替换)  guard.py(注入)  fraud.py(反诈话术)
+  refs/           vault.py  resolver.py  repair.py  render.py  store.py(加密持久化)   # §1
+  provenance/     names.py  amounts.py  ids.py  dates.py  calc.py  memo.py           # §1.6
   bank/           client.py  errors.py  models.py  tools.py(工具定义与元数据)
                   registry.py(ID 登记表 · 待处理操作表)  idempotency.py  clock.py
   graph/          build.py  nodes/(ingress, router, agent_loop, plan_check, plan_executor, compose)
