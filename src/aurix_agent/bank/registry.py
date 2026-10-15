@@ -1,0 +1,197 @@
+"""会话级登记表：ID 登记表与待处理操作表。
+
+- ID 登记表：澜台返回里出现过的各类 ID。计划校验（S3）据此拒绝大模型自己拼出来的 ID。
+  只登记**响应**里的 ID，不登记请求参数里的；只看 `id`、`*_id`、`replaced_by` 这类 ID 字段，
+  备注、对方名称等自由文本里像 ID 的字符串不登记（防间接注入）。
+- 待处理操作表：Aurix 自己 prepare 出来的操作。确认执行器预检 P1 只认这里的操作，
+  get_operation 查到的、不是 Aurix 发起的操作不会被加进来。
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import StrEnum
+from typing import Any
+
+from aurix_agent.bank.models import OperationStatus, OperationView, RequiredAction
+
+
+class IdKind(StrEnum):
+    ACCOUNT = "account"
+    PAYEE = "payee"
+    CARD = "card"
+    OPERATION = "operation"
+    DEPOSIT_PRODUCT = "deposit_product"
+    DEPOSIT_HOLDING = "deposit_holding"
+    WEALTH_PRODUCT = "wealth_product"
+    WEALTH_HOLDING = "wealth_holding"
+    MANDATE = "mandate"
+    MERCHANT = "merchant"
+    TRANSACTION = "transaction"
+    USER = "user"
+    GRANT = "grant"
+
+
+# 澜台 ID 前缀（种子数据与 new_id 调用）
+ID_PREFIXES: dict[str, IdKind] = {
+    "acc": IdKind.ACCOUNT,
+    "pye": IdKind.PAYEE,
+    "crd": IdKind.CARD,
+    "op": IdKind.OPERATION,
+    "prd": IdKind.DEPOSIT_PRODUCT,
+    "hld": IdKind.DEPOSIT_HOLDING,
+    "wp": IdKind.WEALTH_PRODUCT,
+    "whd": IdKind.WEALTH_HOLDING,
+    "apy": IdKind.MANDATE,
+    "mch": IdKind.MERCHANT,
+    "txn": IdKind.TRANSACTION,
+    "usr": IdKind.USER,
+    "grt": IdKind.GRANT,
+}
+
+_ID_SHAPE = re.compile(r"^([a-z]+)_[A-Za-z0-9]{1,40}$")
+_EXTRA_ID_KEYS = frozenset({"replaced_by"})
+
+
+def id_kind(value: str) -> IdKind | None:
+    m = _ID_SHAPE.match(value)
+    return ID_PREFIXES.get(m.group(1)) if m else None
+
+
+def _is_id_key(key: str) -> bool:
+    return key == "id" or key.endswith("_id") or key in _EXTRA_ID_KEYS
+
+
+@dataclass(frozen=True)
+class IdRecord:
+    id: str
+    kind: IdKind
+    tool: str  # 首次出现在哪个工具的返回里
+    request_id: str | None
+
+
+class IdRegistry:
+    def __init__(self) -> None:
+        self._records: dict[str, IdRecord] = {}
+
+    def register_response(self, tool: str, data: Any, request_id: str | None = None) -> None:
+        for value in _walk_ids(data):
+            kind = id_kind(value)
+            if kind is not None and value not in self._records:
+                self._records[value] = IdRecord(value, kind, tool, request_id)
+
+    def __contains__(self, value: object) -> bool:
+        return isinstance(value, str) and value in self._records
+
+    def get(self, value: str) -> IdRecord | None:
+        return self._records.get(value)
+
+    def seen(self, value: str, kind: IdKind | None = None) -> bool:
+        rec = self._records.get(value)
+        return rec is not None and (kind is None or rec.kind is kind)
+
+    def ids(self, kind: IdKind) -> list[str]:
+        return [r.id for r in self._records.values() if r.kind is kind]
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+
+def _walk_ids(data: Any) -> Iterator[str]:
+    if isinstance(data, dict):
+        for k, v in data.items():
+            if isinstance(v, str) and isinstance(k, str) and _is_id_key(k):
+                yield v
+            elif isinstance(v, dict | list):
+                yield from _walk_ids(v)
+    elif isinstance(data, list):
+        for item in data:
+            yield from _walk_ids(item)
+
+
+@dataclass
+class PendingOperation:
+    operation_id: str
+    tool: str
+    op_type: str
+    status: OperationStatus
+    required_action: RequiredAction
+    expires_at: datetime
+    created_at: datetime
+    idempotency_key: str
+    args_hash: str  # 规范化后的业务参数哈希（含 step_up），确认执行器 P7 与审计用
+    step_up: str | None = None
+    plan_id: str | None = None
+    node_id: str | None = None
+    request_id: str | None = None
+    reason_codes: tuple[str, ...] = field(default=())
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.status.is_terminal
+
+    def is_expired(self, now: datetime) -> bool:
+        """按银行时间判断是否已过有效期（状态以澜台为准，这里只用于提前判断）。"""
+        return now >= self.expires_at
+
+
+class PendingOperations:
+    def __init__(self) -> None:
+        self._ops: dict[str, PendingOperation] = {}
+
+    def record_prepared(
+        self,
+        tool: str,
+        view: OperationView,
+        *,
+        idempotency_key: str,
+        args_hash: str,
+        step_up: str | None,
+        plan_id: str | None = None,
+        node_id: str | None = None,
+        request_id: str | None = None,
+    ) -> PendingOperation:
+        """prepare 成功（含 BLOCKED）后登记。幂等重放返回同一操作时覆盖为最新状态。"""
+        entry = PendingOperation(
+            operation_id=view.operation_id,
+            tool=tool,
+            op_type=view.type,
+            status=view.status,
+            required_action=view.risk.required_action,
+            expires_at=view.expires_at,
+            created_at=view.created_at,
+            idempotency_key=idempotency_key,
+            args_hash=args_hash,
+            step_up=step_up,
+            plan_id=plan_id,
+            node_id=node_id,
+            request_id=request_id,
+            reason_codes=tuple(r.code for r in view.risk.reasons),
+        )
+        self._ops[view.operation_id] = entry
+        return entry
+
+    def update(self, view: OperationView) -> PendingOperation | None:
+        """用 get_operation / cancel_operation 的结果刷新状态；不是 Aurix 发起的操作不登记。"""
+        entry = self._ops.get(view.operation_id)
+        if entry is not None:
+            entry.status = view.status
+            entry.required_action = view.risk.required_action
+            entry.expires_at = view.expires_at
+            entry.reason_codes = tuple(r.code for r in view.risk.reasons)
+        return entry
+
+    def get(self, operation_id: str) -> PendingOperation | None:
+        return self._ops.get(operation_id)
+
+    def __contains__(self, operation_id: object) -> bool:
+        return isinstance(operation_id, str) and operation_id in self._ops
+
+    def active(self) -> list[PendingOperation]:
+        return [op for op in self._ops.values() if not op.is_terminal]
+
+    def all(self) -> list[PendingOperation]:
+        return list(self._ops.values())

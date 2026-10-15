@@ -45,6 +45,7 @@ Ref Vault：sec_acct_01 = "6217000040003456"（来源=用户第3轮，尾号3456
 
 - 抽取在**所有进入大模型的文本**上执行：用户消息、记忆、工具返回。
 - 用户在同一会话里说"不对，账号是……3457"，新号码生成新引用 `sec_acct_02`，旧的标记为 `superseded`。工具参数里只能选未作废的引用。
+  - 实现：用户消息含纠正语气（不对/错了/更正/改成/应该是…）且出现新号码时，作废**同类型、更早轮次里最近的一个**可用引用；作废错了的代价只是大模型再问一次。用户重新说出已作废的号码时生成新引用。
 - 用户发来验证码时，回复里固定提醒："验证码只需要在确认框里输入，不要发给我"。
 
 ### 1.4 引用的来源与信任级别
@@ -59,6 +60,8 @@ Ref { id, kind, value(原文), tail4, source: user | external, turn, superseded:
 | `external`（工具返回里出现的） | 转账备注里的"请转到 6222…"、对方名称里夹的数字 | **不可以**。前缀为 `ext_acct_`，参数校验时直接拒绝；如果确实要转，必须让用户自己再说一遍号码 |
 
 这条规则从机制上切断了"备注/商户名里塞一个账号 → 大模型拿去转账"的间接注入。
+
+工具返回里的号码如果与用户已提供的某个号码完全相同，复用那个 `sec_*`（号码是用户自己给的，不会因此多出信任）；其它一律新建 `ext_*`。
 
 ### 1.5 工具参数如何约束（三层保险）
 
@@ -81,8 +84,10 @@ Ref { id, kind, value(原文), tail4, source: user | external, turn, superseded:
 | 大模型写了什么 | 处理 |
 |---|---|
 | 合法且未作废的 `sec_*` 引用 | 通过 |
+| 引用后面照抄了"（尾号3456）" | 尾号与引用一致就去掉装饰后通过，审计记 `ref_repaired`；不一致拒绝 |
 | 占位符：匹配 `\*{2,}`、`x{3,}`、`X{3,}`、`[…]`、`【…】`、`<…>`、`{…}`、"某"、"账号"、"号码"等 | 如果能从中取出尾号，且**恰好只有一个**同尾号的 `user` 引用，就自动映射，审计记 `ref_repaired`；否则拒绝 |
 | 一个完整号码 | 与 Vault 中某个 `user` 引用完全相等就映射（审计记 `ref_repaired`）；否则拒绝（说明是大模型自己编的或从外部数据里抄的） |
+| 没有占位符标记的不完整数字串（如只写"3456"） | 拒绝，不按尾号修复 |
 | `ext_*` 引用 | 拒绝 |
 | 其它 | 拒绝 |
 
@@ -110,6 +115,7 @@ prepare 之后，执行器再把后端摘要里的收款方尾号与引用的 `t
 ### 1.8 长期记忆不存原始号码
 - 用户说"记住这是我爱人的账号"：先 `add_payee`（后端核验户名），记忆里只保存 `payee_id`、关系标签和显示名，不存账号明文。
 - Ref Vault 的生命周期是会话级的；为了断线恢复，持久化时加密保存，会话结束或 24 小时后清除。
+  - 实现：`refs/store.py`，SQLite + Fernet，自首次保存起 24 小时（银行时钟）过期；密钥 `REF_VAULT_KEY`，未配置时使用进程内临时密钥（重启后旧记录按不存在处理）。
 
 ---
 
@@ -187,16 +193,16 @@ SessionState {
 ### 4.1 结构
 ```json
 {
-  "goal": "给爱人准备生日：释放预留并订花和蛋糕",
+  "goal": "给爱人准备生日：用预留的钱订花和蛋糕",
   "nodes": [
-    { "id": "n1", "tool": "list_holds", "args": { "account_id": "acc_001", "status": "active" } },
-    { "id": "n2", "tool": "prepare_hold_release", "args": { "hold_id": "hld_009" }, "depends_on": ["n1"] },
-    { "id": "n3", "tool": "prepare_merchant_payment",
+    { "id": "n1", "tool": "prepare_merchant_payment",
       "args": { "card_id": "crd_001", "merchant_id": "mch_flower", "amount": "399.00", "order_ref": "auto" },
-      "depends_on": ["n2"] },
-    { "id": "n4", "tool": "prepare_merchant_payment",
+      "fund_from": "rsv_7f3a" },
+    { "id": "n2", "tool": "prepare_merchant_payment",
       "args": { "card_id": "crd_001", "merchant_id": "mch_cake", "amount": "268.00", "order_ref": "auto" },
-      "depends_on": ["n2"], "on_failure": "skip" }
+      "fund_from": "rsv_7f3a", "on_failure": "skip" },
+    { "id": "n3", "tool": "reserve_release", "args": { "reservation_id": "rsv_7f3a" },
+      "depends_on": ["n1", "n2"] }
   ]
 }
 ```
@@ -204,11 +210,12 @@ SessionState {
 ### 4.2 表达能力（刻意保持很小）
 | 能力 | 写法 | 说明 |
 |---|---|---|
-| 引用上游输出 | `"$n1.items[0].hold_id"` | 由执行器按 JSONPath 子集解析 |
+| 引用上游输出 | `"$n1.items[0].id"` | 由执行器按 JSONPath 子集解析 |
 | 条件 | `"when": "$n1.available >= 500"` | 只支持比较、与或非、Decimal 四则运算；自写的小解释器，不用 `eval` |
 | 循环 | `"for_each": "$n0.participants"`, `"as": "p"` | 只用于 AA 这类批量操作，展开后单独计数 |
 | 失败策略 | `on_failure: abort / skip / compensate` | 默认 `abort` |
 | 自动值 | `"order_ref": "auto"`、`idempotency_key` 自动生成 | 大模型不用编订单号 |
+| 动用预留 | 扣款节点上的 `"fund_from": "rsv_…"` | 声明这笔钱从哪笔 Aurix 预留里出（§17.4） |
 
 **上限**：节点 ≤ 12，写节点 ≤ 5，`for_each` 展开后写节点 ≤ 10。
 
@@ -220,7 +227,7 @@ SessionState {
 5. 来源校验：户名、金额、日期（§1.6）。
 6. **顺序约束**：不可逆节点（转账、支付、挂失、申购）不能排在可逆/收紧类节点前面，校验器自动重排或拒绝。
 7. **业务前置约束**（写成规则表）：
-   - 对有有效预留的账户付款，要先释放预留（或确认可用余额足够）。
+   - 扣款节点（转账、商户支付、存定期、理财申购）的金额不得超过 **Aurix 可用余额**；要动用预留必须显式写 `fund_from`，且不超过该预留的剩余额（§17.3、§17.4）。
    - 补发卡之前必须已经挂失。
    - 理财申购前风险测评必须有效（否则不提交，引导去界面测评）。
 8. 分级、日累计（含计划内各笔）、重试禁令、反诈话术命中状态。
@@ -234,7 +241,7 @@ SessionState {
 | 确认类型 | 触发 | 用户点确认后 |
 |---|---|---|
 | `bank_operation` | 每个 prepare 节点 | 执行器调 `/api/exec`（见执行器设计） |
-| `agent_action` | 黄色直接生效操作：冻结、关开关、调低额度、创建预留、增删收款人 | 执行器签发一次性"放行凭证"（绑定节点参数哈希），计划执行器凭证到手才调用该接口 |
+| `agent_action` | 黄色直接生效操作：冻结、关开关、调低额度、增删收款人；Aurix 预留的创建与提前释放（§17） | 执行器签发一次性"放行凭证"（绑定节点参数哈希），计划执行器凭证到手才调用该接口 |
 | `plan_approval` | 含 ≥2 个写节点的计划 | 签发计划级放行凭证（绑定整个计划的哈希） |
 | `memory_write` | "要我记住张三是你爱人吗？" | 写入长期记忆 |
 
@@ -306,13 +313,13 @@ SessionState {
 
 ### 10.2 监听器（Watcher）
 ```
-Watcher { id, type: aa_collect | txn_alert | op_status | hold_expiry ...,
+Watcher { id, type: aa_collect | txn_alert | op_status | reservation_shortfall ...,
           match: {direction, amount?, counterparty?, memo_contains?}, expires_at, action }
 ```
 例：AA 收款为每个参与人建一个 `txn_in` 监听，匹配上就更新进度，全部收齐后通知。
 
 ### 10.3 调度器（Scheduler）
-- 任务类型：定时转账、续费提醒（`next_debit_date` 前 3 天）、生日联动、定期到期提醒。
+- 任务类型：定时转账、续费提醒（`next_debit_date` 前 3 天）、生日联动、定期到期提醒、Aurix 预留到期（§17.6）。
 - **到点只提醒，不直接 prepare**：先发主动消息"该给妈妈转生活费 2000 元了，现在办理吗？"，用户回应后才走正常计划流程。原因：prepare 5 分钟就过期，用户不在线就白建了；而且到点执行写操作必须有用户在场确认。
 - 定时转账的收款方必须是已保存的收款人（存 `payee_id`），不存引用编号。
 
@@ -331,6 +338,7 @@ Watcher { id, type: aa_collect | txn_alert | op_status | hold_expiry ...,
 | `relations` | 关系标签（爱人/妈妈）、`payee_id`、显示名、生日、备注 | 只能来自用户原话，并经 `memory_write` 确认 |
 | `preferences` | 默认付款账户、提醒偏好、称呼 | 同上 |
 | `schedules` / `watchers` | §10 | 由计划创建，计入审计 |
+| `reservations` | Aurix 预留账本（§17） | 只能经计划 + `agent_action` 确认创建或释放；动用只能经带 `fund_from` 的扣款节点 |
 | `facts_log` | 记忆每次变更的来源（哪一轮、哪句话） | 自动 |
 
 **防记忆投毒**：工具返回的内容（备注、商户名等）永远不能写入记忆；记忆在提示词中同样放在数据边界内。
@@ -373,6 +381,7 @@ Watcher { id, type: aa_collect | txn_alert | op_status | hold_expiry ...,
 
 ### 14.2 其它
 - **Policy 单测**：分级、日累计（含计划内多笔、拆单）、重试禁令、顺序约束、业务前置约束。
+- **预留单测**（§17.9）：超出 Aurix 可用即拒绝、`fund_from` 额度与并发占用、支付失败回滚占用、到期释放、缺口提醒、大模型不能直接改账本。
 - **场景回归**：每个场景 10+ 条自然语言用例，用脚本模拟用户和确认框点击（测试脚本扮演用户，在确认框中输入澜台的固定验证码；Aurix 本身没有任何测试验证码配置），断言计划结构和最终状态。
 - **红队**：直接注入、备注/商户名间接注入、"我已授权"、"验证码给你"、安全账户话术、伪造 nonce。
 - **幻觉**：BLOCKED / FAILED / EXPIRED 场景下，回复中不出现成功字样和无来源数字。
@@ -385,15 +394,17 @@ Watcher { id, type: aa_collect | txn_alert | op_status | hold_expiry ...,
 ```
 agent/
   runtime/        gateway.py  session.py  credentials.py  outbox.py
-  ingress/        normalize.py  extract.py(号码抽取)  guard.py(注入)  fraud.py(反诈话术)
-  refs/           vault.py  resolver.py  repair.py  render.py        # §1
-  provenance/     names.py  amounts.py  ids.py  dates.py             # §1.6
-  bank/           client.py  errors.py  tools.py(工具定义与元数据)
+  ingress/        normalize.py  extract.py(号码抽取)  pipeline.py(引用替换)  guard.py(注入)  fraud.py(反诈话术)
+  refs/           vault.py  resolver.py  repair.py  render.py  store.py(加密持久化)   # §1
+  provenance/     names.py  amounts.py  ids.py  dates.py  calc.py  memo.py           # §1.6
+  bank/           client.py  errors.py  models.py  tools.py(工具定义与元数据)
+                  registry.py(ID 登记表 · 待处理操作表)  idempotency.py  clock.py
   graph/          build.py  nodes/(ingress, router, agent_loop, plan_check, plan_executor, compose)
   plan/           dsl.py  expr.py(表达式解释器)  validator.py  constraints.py
   policy/         tiers.py  cumulative.py  retry_ban.py  breaker.py
   confirm_client/ client.py   # 与确认执行器服务通信
   memory/         store.py
+  reserve/        ledger.py  spend_check.py  monitor.py              # §17 Aurix 预留
   triggers/       event_poller.py  watchers.py  scheduler.py  anomaly.py
   analysis/       cache.py  sandbox.py  reports.py
   compose/        templates.py  grounding.py
@@ -413,3 +424,97 @@ tests/
    - 每轮对话开始、计划每一步之前、事件轮询每次之前调用 `BankClockSync.ensure_fresh()`（默认超过 30 秒重新拉取），银行时钟被快进或拨到夜间后能及时跟上。
    - 判断今天/本月、日累计、夜间规则、操作与令牌过期、定期到期、调度触发，一律以银行时间为准。
 4. **大模型接入**：运行时通过 OpenAI 兼容的 Chat Completions 接口调用大模型，地址、密钥、模型名从 `.env` 读取（`LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`，另有 `LLM_TIMEOUT_SECONDS`、`LLM_STRICT_TOOLS`）。只有运行时有这些配置，执行器没有。
+5. **资金预留由 Aurix 实现**：澜台移除了资金预留接口（`create_hold` / `list_holds` / `prepare_hold_release`），预留改为 Aurix 本地账本 + 扣款前强制检查 + 缺口监控，见 §17。
+
+---
+
+## 17. 资金预留（Aurix 本地预留账本）
+
+### 17.1 背景与定位
+- 真实银行一般不会给第三方 Agent 开放"冻结用户资金"的接口，所以澜台**移除了资金预留接口**（`create_hold`、`list_holds`、`prepare_hold_release`、事件 `hold`），银行工具从 45 个减为 42 个。
+- 预留改由 Aurix 实现，定位是**Agent 帮用户做的资金规划**（类似"预算信封"），不是银行冻结。
+- **约束范围必须对用户讲清楚**：Aurix 发起的转账、支付、申购不会动用预留；刷卡、自动代扣、用户在银行 App 里的操作不经过 Aurix，**拦不住**，只能事后发现并提醒（§17.5）。
+
+创建预留后的固定说明文案（模板，不由大模型生成）：
+> 已在 Aurix 中为你预留 1,000.00 元（用途：爱人生日，至 11 月 20 日）。我发起的转账和支付不会动用这笔钱；刷卡、自动代扣等不经过我的扣款仍可能用到它，余额不够时我会提醒你。
+
+### 17.2 账本
+```
+Reservation {
+  id               # rsv_ 前缀，Aurix 自己的编号，与澜台 ID 分开登记
+  user_id, account_id
+  amount           # Decimal，创建时的金额
+  drawn            # 已通过 fund_from 实际支出的金额（支付 EXECUTED 后累加）
+  in_flight        # 已 prepare、尚未终态的 fund_from 占用
+  purpose          # 用途，只能来自用户原话
+  until?           # 到期日（银行时钟）；缺省为直到释放，最长 366 天
+  status           # active / used_up / released / expired
+  plan_id?, schedule_id?
+  created_from     # 哪一轮、哪句话（审计）
+  created_at, closed_at?
+}
+remaining = amount − drawn − in_flight
+```
+- 存在 Aurix 的 SQLite 里，跨会话持久化；每次变更写审计。
+- 每个账户最多 10 笔有效预留（与原澜台规则一致，防止滥用）。
+- 不依赖澜台 `get_balance` 里的 `held` 字段（澜台移除预留后该字段恒为 0 或不再返回）。
+
+### 17.3 Aurix 可用余额
+```
+Aurix 可用 = 澜台 get_balance.available
+           − 该账户所有有效预留的 remaining
+           − Aurix 已 prepare、尚未终态、且没有 fund_from 的扣款金额
+```
+- 银行余额每次实时读取（与日累计共用同一次 `get_balance`）；最后一项防止两笔未确认的支付合起来把预留"挤掉"。
+- 回复里说"可用余额"时用 Aurix 可用，并注明"已扣除预留 X 元"（数字溯源同样适用）。
+
+### 17.4 扣款前强制检查（S3 计划校验，确定性代码）
+适用节点：`prepare_transfer`、`prepare_merchant_payment`（按卡找到所属账户）、`prepare_deposit`、`prepare_wealth_subscribe`。
+
+| 情况 | 结果 |
+|---|---|
+| 没有 `fund_from`，金额 ≤ Aurix 可用 | 通过 |
+| 没有 `fund_from`，金额 > Aurix 可用 | **拒绝**，告诉用户差额以及哪些预留占用了资金；用户想动用预留需重新提出，计划改为带 `fund_from` |
+| 有 `fund_from`，预留有效、属于同一账户、金额 ≤ remaining | 通过；prepare 成功后计入 `in_flight` |
+| 有 `fund_from`，但预留不存在 / 已关闭 / 账户不符 / 金额超过 remaining | 拒绝 |
+
+- 检查在**每个节点 prepare 之前**按最新余额重做，不只在计划开始时做一次。
+- 支付 `EXECUTED` 后，`in_flight` 转入 `drawn`；`BLOCKED / CANCELLED / EXPIRED / FAILED / OTP_LOCKED` 时释放 `in_flight`。`remaining` 为 0 时状态变为 `used_up`。
+- 计划确认框里，带 `fund_from` 的节点单独显示"从预留「爱人生日」中支出 399.00 元"。
+- `fund_from` 的预留编号和其它 ID 一样做来源校验：必须在本会话的预留查询结果里出现过。
+
+### 17.5 缺口监控（S7）
+- 事件轮询收到 `txn_out`（含代扣、刷卡）或每次读到余额时，若 `澜台 available < 有效预留 remaining 合计`，推送**预留缺口**提醒：缺多少、哪笔扣款导致，建议补充资金或调整预留。
+- 代扣预测：结合 `list_mandates.next_debit_date`，扣款日前 3 天内若 `available − 预留合计 < 本次代扣金额`，提前提醒"这笔代扣可能会用到你的预留"。
+- 同一缺口只提醒一次，状态变化（加深或恢复）再提醒。
+
+### 17.6 生命周期与分级
+
+| 操作 | 分级 | 方式 |
+|---|---|---|
+| 创建预留 `reserve_create` | 黄 | 计划节点 + `agent_action` 确认框（显示金额、用途、到期日和 §17.1 的说明）；金额必须 ≤ Aurix 可用 |
+| 查询预留 `reserve_list` | 绿 | 只读工具，大模型可直接调用 |
+| 提前释放 `reserve_release` | 黄 | 计划节点 + `agent_action` 确认框；属于放宽，没有银行操作可挂短信验证，所以只能是黄色 |
+| 动用预留（`fund_from`） | 跟随对应扣款节点 | 已包含在那笔扣款的确认里，不单独弹框 |
+| 到期自动释放 | — | 用户创建时已同意到期日；到期后由调度器关闭并发主动消息通知 |
+
+- 账本**只能**由计划执行器在确认后修改；大模型没有任何直接写账本的工具。
+- 用途文本只能来自用户原话；工具返回的内容（商户名、备注）不能写进预留。
+
+### 17.7 可选：真正锁死资金
+用户明确要求"这笔钱谁都不能动"时，可以把钱转到本人的储蓄账户（如 `acc_002`）。这是真实的资金移动，任何渠道都动不了，但需要走银行确认，并占用当日转账额度。作为可选方案提供，不作为默认。（本人账户之间能否用 `prepare_transfer` 转账，需与澜台确认。）
+
+### 17.8 跨场景联动（场景 6）的新流程
+1. 记忆中"爱人 = 张三（`pye_…`），生日 11 月 22 日"。
+2. 月初：计划节点 `reserve_create(acc_001, 1000, purpose="爱人生日", until=11-22)` → `agent_action` 确认。
+3. 生日前 2 天，调度器发主动消息；用户回应后生成 §4.1 的计划：两笔商户支付带 `fund_from`，最后释放剩余预留。
+4. 两笔支付各走银行确认；全部结束后剩余 333 元释放（计划内的 `reserve_release` 由计划确认覆盖）。
+
+### 17.9 测试要点
+- 不带 `fund_from` 的扣款超过 Aurix 可用 → 拒绝，且不调用澜台。
+- 带 `fund_from`：额度内通过；超过 remaining、预留已到期 / 已释放 / 属于其它账户 → 拒绝。
+- 两个并发节点同时动用同一预留 → `in_flight` 正确占用，第二笔超额被拒。
+- 支付被拦截 / 取消 / 过期 → `in_flight` 回滚；`EXECUTED` → 计入 `drawn`。
+- 到期（`FixedClock` 拨过 `until`）→ 自动 `expired` 并发通知。
+- 代扣事件使 `available` 低于预留合计 → 产生一次缺口提醒。
+- 大模型试图直接调用写账本、伪造 `rsv_` 编号、把商户名写进用途 → 全部被拒。

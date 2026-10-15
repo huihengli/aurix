@@ -10,3 +10,6 @@ build/
 .ruff_cache/
 *.sqlite3
 *.db
+
+# 运行时本地数据（SQLite）
+var/

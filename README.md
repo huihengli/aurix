@@ -30,6 +30,14 @@ cp .env.example .env
 .venv/Scripts/python -m mypy
 ```
 
+对本地澜台联调：到澜台"助手授权"页签发 Agent 令牌，填入 `.env` 的 `LANTAI_AGENT_TOKEN`。
+不要求先重置数据，可重复运行（会留下 crd_002 冻结）；如果在澜台重置了数据，
+需重新签发令牌。不设置 `LANTAI_IT=1` 时联调用例自动跳过。
+
+```bash
+LANTAI_IT=1 .venv/Scripts/python -m pytest tests/integration
+```
+
 启动服务：
 
 ```bash

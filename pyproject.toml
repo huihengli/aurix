@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Aurix 个人 Banking Agent（运行时与确认执行器），对接澜台模拟银行"
 requires-python = ">=3.11"
 dependencies = [
+    "cryptography>=42",
     "pydantic>=2.7",
     "pydantic-settings>=2.3",
     "httpx>=0.27",
@@ -29,6 +30,9 @@ packages = ["src/aurix_common", "src/aurix_agent", "src/aurix_executor"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+markers = [
+    "lantai: 对本地澜台的联调测试；设置 LANTAI_IT=1 且 .env 配好 LANTAI_AGENT_TOKEN 后运行",
+]
 filterwarnings = ["ignore:Using `httpx` with `starlette.testclient`:UserWarning"]
 
 [tool.ruff]

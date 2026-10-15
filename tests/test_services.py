@@ -38,3 +38,14 @@ def test_executor_does_not_import_agent() -> None:
 
 def test_agent_does_not_import_executor() -> None:
     assert not any(m.startswith("aurix_executor") for m in _imported_modules("aurix_agent"))
+
+
+def test_runtime_never_references_other_channels() -> None:
+    """运行时只调 /api/v1/*：运行时源码与联调测试里不得出现 /ui/、/admin/、/api/exec 路径。"""
+    integration = SRC.parent / "tests" / "integration"
+    paths = [*(SRC / "aurix_agent").rglob("*.py"), *integration.rglob("*.py")]
+    assert any(p.parent == integration for p in paths)
+    for path in paths:
+        text = path.read_text(encoding="utf-8")
+        for banned in ("/ui/", "/admin/", "/api/exec"):
+            assert banned not in text, f"{path.name} 引用了 {banned}"
