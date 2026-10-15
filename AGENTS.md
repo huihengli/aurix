@@ -165,7 +165,17 @@ cp .env.example .env                               # 填写 LLM_BASE_URL / LLM_A
 
 ---
 
-## 7. 工作流程
+## 7. Git规范
+- 每次 commit 只做一件逻辑上的事。不要把“修 Bug”和“新 feature”混在一起。
+- 拒绝 update files 或 fix bug 这种无意义描述。应写为 fix(login): 修复密码无法重置的问题。
+- 确保不提交 console.log、临时注释或未使用的代码片段。
+- 不要跨功能提交​，一个 commit 不要同时包含“新增功能 A”和“修复 Bug B”。
+- 新的大修改需要新开一个分支进行修改，然后交给用户手动走Pull Request流程。
+- 任何情况下不提用户push，或者创建Pull Request，这些流程应交由用户自行完成。
+
+---
+
+## 8. 工作流程
 
 - 按 `docs/实施计划.md` 的步骤推进，每步以其验收标准为完成条件。
 - 提交前本地跑通：pytest、ruff check、ruff format --check、mypy。
