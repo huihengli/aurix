@@ -1,0 +1,378 @@
+"""金额解析与来源校验（`docs/Agent详细设计.md` §1.6、§7）。
+
+解析器把用户的口语金额换成 `Decimal`：
+"两千五" 2500 · "1.5万" 15000 · "2k" 2000 · "￥2,000" 2000 · "两千块" 2000 · "三块五" 3.5 ·
+"五毛" 0.5 · "一万二千五" 12500 · "两千零五" 2005 · "一千二百三十四点五六" 1234.56。
+
+规则刻意保守：读不懂就返回 None（交给大模型去问用户），不猜。
+- 单位后紧跟的单个数字按下一级单位理解（"两千五"=2500、"一万五"=15000、"三块五"=3.5）；
+- 连续数字没有单位（"一二三"）不是金额；
+- 小数超过两位的不是合法金额。
+
+来源校验：计划里的金额必须等于用户说过的某个金额、`calc` 的结果，或某次工具返回的金额字段。
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from enum import StrEnum
+from typing import Any
+
+from aurix_agent.ingress.normalize import to_halfwidth
+
+_CN_NUM: dict[str, int] = {
+    "零": 0,
+    "〇": 0,
+    "一": 1,
+    "壹": 1,
+    "幺": 1,
+    "二": 2,
+    "贰": 2,
+    "两": 2,
+    "俩": 2,
+    "三": 3,
+    "叁": 3,
+    "四": 4,
+    "肆": 4,
+    "五": 5,
+    "伍": 5,
+    "六": 6,
+    "陆": 6,
+    "七": 7,
+    "柒": 7,
+    "八": 8,
+    "捌": 8,
+    "九": 9,
+    "玖": 9,
+}
+_SMALL: dict[str, int] = {"十": 10, "拾": 10, "百": 100, "佰": 100, "千": 1000, "仟": 1000}
+_BIG: dict[str, int] = {"万": 10_000, "萬": 10_000, "亿": 100_000_000, "億": 100_000_000}
+_YUAN = "元块圆"
+_JIAO = "角毛"
+_FEN = "分"
+_LATIN_UNIT = {"k": 1000, "K": 1000, "w": 10_000, "W": 10_000}
+
+_ARABIC = re.compile(r"\d+(?:\.\d+)?")
+_PREFIX = re.compile(r"^(?:[￥¥]|人民币|RMB|CNY)\s*", re.IGNORECASE)
+_SUFFIX = re.compile(r"(?<=[元块圆])钱$|(?:\s*(?:人民币|RMB|CNY))?\s*整?$", re.IGNORECASE)
+_THOUSANDS = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
+
+TWO_PLACES = Decimal("0.01")
+
+
+class _Bad(Exception):
+    pass
+
+
+def _tokens(s: str) -> list[tuple[str, Decimal]]:
+    """切成 ('n', 数值) / ('s', 小单位) / ('b', 大单位) / ('z', 0) 序列。
+
+    遇到不认识的字符抛 _Bad。
+    """
+    out: list[tuple[str, Decimal]] = []
+    i = 0
+    while i < len(s):
+        c = s[i]
+        m = _ARABIC.match(s, i)
+        if m:
+            out.append(("n", Decimal(m.group(0))))
+            i = m.end()
+            continue
+        if c in ("零", "〇"):
+            out.append(("z", Decimal(0)))
+        elif c in _CN_NUM:
+            out.append(("n", Decimal(_CN_NUM[c])))
+        elif c in _SMALL:
+            out.append(("s", Decimal(_SMALL[c])))
+        elif c in _BIG:
+            out.append(("b", Decimal(_BIG[c])))
+        elif c in _LATIN_UNIT and out and out[-1][0] == "n":
+            unit = _LATIN_UNIT[c]
+            out.append(("b" if unit >= 10_000 else "s", Decimal(unit)))
+        elif c.isspace():
+            pass
+        else:
+            raise _Bad(c)
+        i += 1
+    return out
+
+
+def _parse_integer(s: str) -> Decimal:
+    """整数部分（可带阿拉伯小数，如 "1.5万"），支持"两千五"式省略。"""
+    toks = _tokens(s)
+    if not toks:
+        raise _Bad(s)
+    total = Decimal(0)
+    section = Decimal(0)
+    number: Decimal | None = None
+    prev: str | None = None  # 上一个记号类型
+    last_small: Decimal | None = None  # 本节最近的小单位
+    last_big: Decimal | None = None
+    zero_seen = False
+    for kind, val in toks:
+        if kind == "n":
+            if number is not None:
+                raise _Bad("连续数字")
+            number = val
+        elif kind == "z":
+            if number is not None:
+                raise _Bad("数字后接零")
+            zero_seen = True
+        elif kind == "s":
+            if last_small is not None and val >= last_small:
+                raise _Bad("单位顺序")
+            if number is None:
+                if prev not in (None, "b", "z"):
+                    raise _Bad("单位前缺数字")
+                number = Decimal(1)  # "十五" = 15
+            section += number * val
+            number, last_small, zero_seen = None, val, False
+        else:  # 大单位
+            if last_big is not None and val >= last_big:
+                raise _Bad("单位顺序")
+            if number is not None:
+                section += number
+            if section == 0:
+                raise _Bad("大单位前缺数字")
+            total += section * val
+            section, number, last_small, last_big, zero_seen = Decimal(0), None, None, val, False
+        prev = kind
+    if number is not None:
+        # 单位后紧跟一个一位整数：按下一级单位（"两千五"、"一万五"）
+        if prev == "n" and not zero_seen and number == number.to_integral() and number < 10:
+            unit = last_small if last_small is not None else last_big
+            idx = len(toks) - 2
+            if unit is not None and idx >= 0 and toks[idx][0] in ("s", "b"):
+                number *= unit / 10
+        elif last_small is not None and number >= last_small:
+            raise _Bad("尾数过大")
+        section += number
+    return total + section
+
+
+def _parse_fraction_digits(s: str) -> str:
+    digits = []
+    for c in s:
+        if c.isdigit():
+            digits.append(c)
+        elif c in _CN_NUM or c in ("零", "〇"):
+            digits.append(str(_CN_NUM.get(c, 0)))
+        else:
+            raise _Bad(c)
+    if not digits:
+        raise _Bad("点后无数字")
+    return "".join(digits)
+
+
+def _parse_yuan_part(s: str) -> Decimal:
+    if "点" in s:
+        left, _, right = s.partition("点")
+        integer = _parse_integer(left) if left else Decimal(0)
+        return integer + Decimal("0." + _parse_fraction_digits(right))
+    return _parse_integer(s)
+
+
+def _single_digit(s: str) -> int:
+    s = s.strip()
+    if len(s) == 1 and s.isdigit():
+        return int(s)
+    if len(s) == 1 and s in _CN_NUM:
+        return _CN_NUM[s]
+    raise _Bad(s)
+
+
+def _parse_cents(s: str) -> Decimal:
+    """元之后的角、分部分："五" "五毛" "五毛五" "五毛五分" "零五分" "零五" "50"。"""
+    s = s.strip()
+    if not s:
+        return Decimal(0)
+    if re.fullmatch(r"\d{2}", s):
+        return Decimal(s) / 100
+    if s[0] in ("零", "〇", "0"):
+        return Decimal(_single_digit(s[1:].removesuffix(_FEN))) / 100
+    m = re.search(f"[{_JIAO}]", s)
+    if m is None:
+        # "三块五" 的 "五" 是角；"三块五分" 按分理解
+        if s.endswith(_FEN):
+            return Decimal(_single_digit(s[:-1])) / 100
+        return Decimal(_single_digit(s)) / 10
+    value = Decimal(_single_digit(s[: m.start()])) / 10
+    after = s[m.end() :].removesuffix(_FEN)
+    if after:
+        value += Decimal(_single_digit(after)) / 100
+    return value
+
+
+def parse_amount(text: str) -> Decimal | None:
+    """把一段金额表达解析为 Decimal；不是合法金额（含超过两位小数、非正数）返回 None。"""
+    s = to_halfwidth(text).strip()
+    s = _PREFIX.sub("", s)
+    s = _SUFFIX.sub("", s)
+    s = _THOUSANDS.sub("", s).strip()
+    if not s:
+        return None
+    try:
+        m = re.search(f"[{_YUAN}]", s)
+        if m:
+            yuan = _parse_yuan_part(s[: m.start()])
+            value = yuan + _parse_cents(s[m.end() :])
+        elif re.search(f"[{_JIAO}]", s):
+            value = _parse_cents(s)
+        else:
+            value = _parse_yuan_part(s)
+    except (_Bad, InvalidOperation, ValueError):
+        return None
+    # 超过两位小数（"1.234"）不是合法金额；"2000.500" 这类末尾补零的可以
+    if not value.is_finite() or value <= 0 or value != value.quantize(TWO_PLACES):
+        return None
+    return value.quantize(TWO_PLACES)
+
+
+# ---- 从一句话里找出所有金额 ----
+
+_AMOUNT_CHARS = "零〇一壹幺二贰两俩三叁四肆五伍六陆七柒八捌九玖十拾百佰千仟万萬亿億点元块圆角毛分整"
+_RUN = re.compile(
+    rf"(?:[￥¥]\s*|人民币\s*|RMB\s*)?"
+    rf"(?:\d+(?:,\d{{3}})*(?:\.\d+)?|(?<=\d)[kKwW](?![A-Za-z])|[{_AMOUNT_CHARS}])+",
+    re.IGNORECASE,
+)
+# 紧跟这些字说明是日期、时间、数量，不是金额
+_NOT_AMOUNT_AFTER = re.compile(
+    r"^\s*(?:个|月|日|号|年|天|周|星期|次|份|人|位|岁|小时|钟|分钟|秒|笔|张|期|名|户|层|楼|辆|台|倍"
+    r"|条|项|%|％|折|下|起|些|直|样|共|定|般|边|会|切|旦|点(?![\d零一二三四五六七八九])|[-/:：.]\d)"
+)
+_NOT_AMOUNT_BEFORE = re.compile(r"(?:第|周|星期|礼拜|尾号|[A-Za-z_\-/:：])\s*$")
+
+
+_NUMERIC = frozenset("0123456789.,")
+
+
+def _is_bare_cn_digit(piece: str) -> bool:
+    """单个中文数字（"张三""李四"里的"三""四"）不当金额。"""
+    return len(piece) == 1 and piece in _CN_NUM
+
+
+@dataclass(frozen=True)
+class AmountMention:
+    value: Decimal
+    start: int
+    end: int
+    text: str
+
+
+def extract_amounts(text: str) -> list[AmountMention]:
+    """找出文本里所有可能的金额。宁可多收（只用作来源候选），不认识的写法跳过。"""
+    text = to_halfwidth(text)
+    found: list[AmountMention] = []
+    for m in _RUN.finditer(text):
+        start, run = m.start(), m.group(0)
+        if not any(c.isdigit() or c in _CN_NUM for c in run):
+            continue
+        if _NOT_AMOUNT_BEFORE.search(text[:start]):
+            continue
+        # 从最长一段往短试，取能解析的最长一段，剩下的继续找；不在阿拉伯数字中间切开
+        cuts = [
+            i
+            for i in range(len(run) + 1)
+            if i in (0, len(run)) or not (run[i - 1] in _NUMERIC and run[i] in _NUMERIC)
+        ]
+        ci = 0
+        while ci < len(cuts) - 1:
+            pos = cuts[ci]
+            for cj in range(len(cuts) - 1, ci, -1):
+                end = cuts[cj]
+                piece = run[pos:end]
+                value = parse_amount(piece)
+                if value is None or _is_bare_cn_digit(piece):
+                    continue
+                if _NOT_AMOUNT_AFTER.match(run[end:] + text[start + len(run) :]):
+                    continue
+                found.append(AmountMention(value, start + pos, start + end, piece))
+                ci = cj
+                break
+            else:
+                ci += 1
+    return found
+
+
+# ---- 来源校验 ----
+
+
+class AmountOrigin(StrEnum):
+    USER = "user"
+    CALC = "calc"
+    TOOL = "tool"
+
+
+@dataclass(frozen=True)
+class AmountSource:
+    origin: AmountOrigin
+    detail: str  # 哪一轮 / 哪个算式 / 哪个工具的哪个字段
+
+
+class AmountProvenanceError(Exception):
+    code = "AMOUNT_UNSOURCED"
+
+
+# 工具返回里可作为金额来源的字段名
+_MONEY_KEY = re.compile(
+    r"(amount|balance|available|limit|remaining|price|fee|total|transferred_out|principal|value|cost)",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class AmountSources:
+    _values: dict[Decimal, list[AmountSource]] = field(default_factory=dict)
+
+    def _add(self, value: Decimal, src: AmountSource) -> None:
+        self._values.setdefault(value.quantize(TWO_PLACES), []).append(src)
+
+    def add_user_text(self, text: str, turn: int) -> list[AmountMention]:
+        mentions = extract_amounts(text)
+        for m in mentions:
+            self._add(m.value, AmountSource(AmountOrigin.USER, f"turn={turn}:{m.text}"))
+        return mentions
+
+    def add_calc(self, values: Iterable[Decimal], expression: str) -> None:
+        for v in values:
+            self._add(v, AmountSource(AmountOrigin.CALC, expression))
+
+    def add_tool_data(self, tool: str, data: Any) -> None:
+        for key, value in _walk_money(data):
+            self._add(value, AmountSource(AmountOrigin.TOOL, f"{tool}.{key}"))
+
+    def sources(self, amount: Decimal | str) -> list[AmountSource]:
+        try:
+            value = Decimal(str(amount)).quantize(TWO_PLACES)
+        except InvalidOperation:
+            return []
+        return list(self._values.get(value, []))
+
+    def check(self, amount: Decimal | str) -> list[AmountSource]:
+        found = self.sources(amount)
+        if not found:
+            raise AmountProvenanceError(
+                "金额必须来自用户原话、calc 计算结果或工具返回；请用 calc 计算或向用户确认"
+            )
+        return found
+
+
+def _walk_money(data: Any, key: str = "") -> Iterable[tuple[str, Decimal]]:
+    if isinstance(data, Mapping):
+        for k, v in data.items():
+            yield from _walk_money(v, str(k))
+    elif isinstance(data, list):
+        for v in data:
+            yield from _walk_money(v, key)
+    elif key and _MONEY_KEY.search(key) and not isinstance(data, bool):
+        if isinstance(data, int | str):
+            try:
+                value = Decimal(str(data))
+            except InvalidOperation:
+                return
+            if value.is_finite() and value > 0:
+                yield key, value
