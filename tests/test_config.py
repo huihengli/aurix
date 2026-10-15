@@ -50,3 +50,24 @@ def test_agent_token_rejects_other_tokens(bad: str) -> None:
 def test_executor_settings_have_no_agent_token() -> None:
     s = ExecutorSettings(_env_file=None, lantai_agent_token="lt_a_abc")  # type: ignore[call-arg]
     assert not hasattr(s, "lantai_agent_token")
+
+
+def test_ref_vault_key() -> None:
+    from cryptography.fernet import Fernet
+
+    assert runtime().ref_vault_key is None
+    key = Fernet.generate_key().decode()
+    got = runtime(ref_vault_key=f" {key} ").ref_vault_key
+    assert got is not None and got.get_secret_value() == key
+    assert key not in repr(runtime(ref_vault_key=key))
+
+
+@pytest.mark.parametrize("bad", ["short", "not base64 !!!", "QUJD"])
+def test_ref_vault_key_rejects_bad(bad: str) -> None:
+    with pytest.raises(ValidationError) as e:
+        runtime(ref_vault_key=bad)
+    assert bad not in str(e.value)
+
+
+def test_executor_settings_have_no_vault_key() -> None:
+    assert not hasattr(ExecutorSettings(_env_file=None), "ref_vault_key")  # type: ignore[call-arg]

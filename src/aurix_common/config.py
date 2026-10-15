@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import re
 from datetime import timedelta, timezone
 from enum import StrEnum
@@ -69,6 +71,12 @@ class RuntimeSettings(CommonSettings):
     # 模型 / 服务商不支持工具的 strict 字段时设为 false
     llm_strict_tools: bool = True
 
+    # 运行时本地数据目录（Ref Vault 加密存储等 SQLite 文件）
+    data_dir: str = "var"
+    # Ref Vault 加密密钥（Fernet：32 字节的 urlsafe base64）。不填则每次启动生成临时密钥，
+    # 重启后断线恢复不可用（旧记录无法解密，按不存在处理）
+    ref_vault_key: SecretStr | None = None
+
     @field_validator("lantai_agent_token")
     @classmethod
     def _check_agent_token(cls, v: SecretStr | None) -> SecretStr | None:
@@ -79,6 +87,20 @@ class RuntimeSettings(CommonSettings):
             # 错误信息里不回显令牌
             raise ValueError("LANTAI_AGENT_TOKEN 只能填 Agent 令牌（lt_a_ 前缀）")
         return SecretStr(token)
+
+    @field_validator("ref_vault_key")
+    @classmethod
+    def _check_vault_key(cls, v: SecretStr | None) -> SecretStr | None:
+        if v is None or not v.get_secret_value().strip():
+            return None
+        key = v.get_secret_value().strip()
+        try:
+            ok = len(base64.urlsafe_b64decode(key.encode("ascii"))) == 32
+        except (binascii.Error, UnicodeEncodeError, ValueError):
+            ok = False
+        if not ok:
+            raise ValueError("REF_VAULT_KEY 应为 32 字节的 urlsafe base64（Fernet 密钥）")
+        return SecretStr(key)
 
 
 class ExecutorSettings(CommonSettings):
