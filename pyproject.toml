@@ -29,6 +29,9 @@ packages = ["src/aurix_common", "src/aurix_agent", "src/aurix_executor"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+markers = [
+    "lantai: 对本地澜台的联调测试；设置 LANTAI_IT=1 且 .env 配好 LANTAI_AGENT_TOKEN 后运行",
+]
 filterwarnings = ["ignore:Using `httpx` with `starlette.testclient`:UserWarning"]
 
 [tool.ruff]
