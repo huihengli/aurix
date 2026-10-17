@@ -12,7 +12,7 @@ Agent 侧确认（`agent_action` / `plan_approval` / `memory_write`）同理；�
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Any, Literal
 
@@ -29,6 +29,7 @@ from aurix_agent.confirm_client.models import (
     Expected,
     OutcomeError,
     OutcomeStatus,
+    WitnessReceipt,
     payload_hash,
 )
 from aurix_agent.runtime.credentials import CredentialStore
@@ -37,6 +38,9 @@ log = logging.getLogger(__name__)
 
 Tier = Literal["green", "yellow", "red"]
 RequiredMin = Literal["confirm", "otp"]
+
+# 确认会话一建好就把编号交给调用方：用户在对话里说"算了"时，计划执行器凭它请执行器关框
+OnSubmitted = Callable[[str], None]
 
 POLL_SECONDS = 30.0
 # 银行操作 5 分钟过期；再留一点余量给执行器写回
@@ -76,6 +80,7 @@ class ConfirmClient:
         plan_id: str | None = None,
         node_id: str | None = None,
         max_wait_seconds: float = MAX_TOTAL_WAIT_SECONDS,
+        on_submitted: OnSubmitted | None = None,
     ) -> ConfirmationOutcome:
         """发起确认并等到结果。任何情况下都返回一个结果，不抛异常。"""
         entry = pending.get(operation_id)
@@ -100,6 +105,8 @@ class ConfirmClient:
         if data is None:
             return _local(operation_id, OutcomeStatus.EXECUTOR_UNAVAILABLE)
         cid = str(data.get("confirmation_id", ""))
+        if on_submitted is not None:
+            on_submitted(cid)
         waited = 0.0
         while data.get("status") != "done" and waited < max_wait_seconds:
             step = min(POLL_SECONDS, max_wait_seconds - waited)
@@ -136,6 +143,7 @@ class ConfirmClient:
         memory: Mapping[str, str] | None = None,
         urgent: bool = False,
         ttl_seconds: int = 120,
+        on_submitted: OnSubmitted | None = None,
     ) -> AgentConfirmationOutcome:
         """`payload` 是要绑定的内容（节点参数 / 整个计划 / 记忆条目），凭证绑定它的哈希。"""
         cred = self._credentials.current()
@@ -163,6 +171,8 @@ class ConfirmClient:
                 kind=kind, status=AgentOutcomeStatus.EXECUTOR_UNAVAILABLE
             )
         cid = str(data.get("confirmation_id", ""))
+        if on_submitted is not None:
+            on_submitted(cid)
         waited = 0.0
         while data.get("status") != "done" and waited <= ttl_seconds:
             polled = await self._get(f"/agent-confirmations/{cid}", {"wait": POLL_SECONDS})
@@ -176,6 +186,10 @@ class ConfirmClient:
             return AgentConfirmationOutcome(
                 kind=kind, status=AgentOutcomeStatus.EXECUTOR_UNAVAILABLE
             )
+
+    async def abort_agent(self, confirmation_id: str) -> None:
+        """计划被中断时关闭 Agent 侧确认框（计划确认、单个操作确认）。"""
+        await self._post(f"/agent-confirmations/{confirmation_id}/abort", {})
 
     async def verify_approval(
         self,
@@ -201,10 +215,18 @@ class ConfirmClient:
         )
         return data is not None and data.get("valid") is True
 
-    async def witness_audit(self, seq: int, head: str) -> bool:
-        """请执行器见证运行时审计链头（序号 + 哈希）：之后这段历史即使运行时被攻破也改不了。"""
+    async def witness_audit(self, seq: int, head: str) -> WitnessReceipt | None:
+        """请执行器见证运行时审计链头（序号 + 哈希）：之后这段历史即使运行时被攻破也改不了。
+
+        回执里的公钥指纹与检查点哈希用于外部锚定（展示给用户记下）。执行器不可用时返回 None。
+        """
         data = await self._post("/audit/witness", {"source": "runtime", "seq": seq, "head": head})
-        return data is not None and data.get("witnessed") is True
+        if data is None or data.get("witnessed") is not True:
+            return None
+        try:
+            return WitnessReceipt.model_validate(data)
+        except ValidationError:
+            return None
 
     async def lock_session(self, session_id: str, reason: str) -> bool:
         """运行时熔断器升到会话锁定：执行器拒绝本会话一切新确认并释放未终态操作。"""

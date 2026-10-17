@@ -121,6 +121,18 @@ class AgentStep(BaseModel):
     fund_from: FundFrom | None = None
 
 
+class WitnessReceipt(BaseModel):
+    """执行器见证运行时审计链头后的回执：外部锚定要展示给用户记下的值。"""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    witnessed: bool
+    executor_seq: int | None = None
+    key_id: str | None = None  # 执行器本段审计的公钥指纹（授权接入时也给用户看过）
+    checkpoint_seq: int | None = None
+    checkpoint_hash: str | None = None  # 这次见证后签的检查点记录的哈希
+
+
 def payload_hash(payload: Any) -> str:
     """规范化 JSON 的 sha256（与执行器同一算法）。核销时对**当前**参数重新计算。"""
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
