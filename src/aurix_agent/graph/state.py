@@ -1,7 +1,8 @@
 """会话状态（`docs/Agent详细设计.md` §2）与计划运行状态（`docs/Agent架构设计.md` §5.3）。
 
 全部由确定性代码维护；大模型只能读到经过脱敏、引用替换的摘要。
-号码原文只在 Ref Vault 与 `NodeRun.bank_args` 里，后者不进入任何报告、审计或上下文。
+号码原文只在 Ref Vault 与 `NodeRun.bank_args` 里，后者不进入任何报告、审计或上下文；
+持久化时整份快照加密落盘（`graph/persist.py`）。
 """
 
 from __future__ import annotations
@@ -77,6 +78,7 @@ class PlanStatus(StrEnum):
 class SuspendReason(StrEnum):
     EXECUTOR_UNAVAILABLE = "executor_unavailable"
     AUTH = "auth"
+    INTERRUPTED = "interrupted"  # 运行时重启打断了进行中的计划（`graph/persist.py`）
 
 
 @dataclass
