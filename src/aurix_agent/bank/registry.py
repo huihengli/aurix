@@ -13,6 +13,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal
 from enum import StrEnum
 from typing import Any
 
@@ -128,6 +129,7 @@ class PendingOperation:
     node_id: str | None = None
     request_id: str | None = None
     reason_codes: tuple[str, ...] = field(default=())
+    amount: Decimal | None = None  # 请求里的金额（转账、支付等），日累计与 Aurix 可用余额用
 
     @property
     def is_terminal(self) -> bool:
@@ -153,6 +155,7 @@ class PendingOperations:
         plan_id: str | None = None,
         node_id: str | None = None,
         request_id: str | None = None,
+        amount: Decimal | None = None,
     ) -> PendingOperation:
         """prepare 成功（含 BLOCKED）后登记。幂等重放返回同一操作时覆盖为最新状态。"""
         entry = PendingOperation(
@@ -170,6 +173,7 @@ class PendingOperations:
             node_id=node_id,
             request_id=request_id,
             reason_codes=tuple(r.code for r in view.risk.reasons),
+            amount=amount,
         )
         self._ops[view.operation_id] = entry
         return entry

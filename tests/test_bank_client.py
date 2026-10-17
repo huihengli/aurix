@@ -726,6 +726,7 @@ async def test_prepare_registers_pending_operation() -> None:
         assert entry.status is OperationStatus.PREPARED and not entry.is_terminal
         assert entry.idempotency_key == bank.requests[0].headers["idempotency-key"]
         assert entry.request_id == "req_prep"
+        assert entry.amount == Decimal("1500.00")  # 日累计与 Aurix 可用余额用
         assert entry.expires_at == datetime(2026, 10, 12, 20, 10, tzinfo=PLUS1)
         assert entry.is_expired(datetime(2026, 10, 12, 20, 10, tzinfo=PLUS1))
         assert c.pending.active() == [entry]

@@ -289,6 +289,7 @@ class BankClient:
                     plan_id=context.plan_id if context else None,
                     node_id=context.node_id if context else None,
                     request_id=request_id,
+                    amount=Decimal(content["amount"]) if "amount" in content else None,
                 )
             else:
                 self.pending.update(operation)
