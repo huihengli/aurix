@@ -316,6 +316,8 @@ def test_breaker_throttle_interval() -> None:
     clock.advance(timedelta(seconds=30))
     assert not b.allows("prepare_transfer", Tier.YELLOW).allowed
     assert b.allows("get_balance", Tier.GREEN).allowed
+    # 已在执行的计划里的后续节点不按计划限流；只允许绿色 / 锁定仍然生效
+    assert b.allows("prepare_transfer", Tier.YELLOW, new_plan=False).allowed
     clock.advance(timedelta(seconds=31))
     assert b.allows("prepare_transfer", Tier.YELLOW).allowed
 
