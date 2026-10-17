@@ -131,6 +131,7 @@ class PlanExecutor:
         self.gateway = gateway
         self.audit = audit
         self.witness = witness
+        self._executing: set[str] = set()  # 同一计划不能被两处同时推进（用户"继续"与事件同步）
 
     # ======================================================================
     # 入口
@@ -138,6 +139,9 @@ class PlanExecutor:
 
     async def execute(self, run: PlanRun) -> None:
         """从当前状态推进计划，直到结束、挂起或被取消。"""
+        if run.plan_id in self._executing:
+            return
+        self._executing.add(run.plan_id)
         try:
             if run.status is PlanStatus.VALIDATED:
                 if not await self._plan_approval(run):
@@ -153,6 +157,7 @@ class PlanExecutor:
                 raise
             self._suspend(run, SuspendReason.AUTH)
         finally:
+            self._executing.discard(run.plan_id)
             run.open_confirmation = None
             self.audit.append(AuditEvent.OPERATION, {"plan": run.report()})
             if self.witness is not None and (
@@ -255,17 +260,22 @@ class PlanExecutor:
     # 节点
     # ======================================================================
 
+    def is_executing(self, run: PlanRun) -> bool:
+        return run.plan_id in self._executing
+
     async def _run_nodes(self, run: PlanRun) -> None:
         v = run.validated
         failed = False
+        bad: set[str] = set()  # 没有完成的节点：依赖它们的节点不再执行
         for nid in v.order:
             if run.cancel_requested:
                 break
             node = v.plan.node(nid)
             if node is None:
                 continue
-            if failed:
+            if failed or bad & set(node.depends_on):
                 self._skip(run, node, "前面的步骤没有完成")
+                bad.add(nid)
                 continue
             existing = [nr for nr in run.nodes.values() if nr.node_id == nid]
             if existing and all(
@@ -282,6 +292,7 @@ class PlanExecutor:
                 nr = self._node(run, node, None)
                 self._fail(nr, "REF_INVALID", str(e))
                 failed = node.on_failure is not OnFailure.SKIP
+                bad.add(nid)
                 continue
             outputs: list[Any] = []
             node_failed = False
@@ -302,6 +313,8 @@ class PlanExecutor:
             run.outputs[nid] = (
                 outputs if node.for_each is not None else (outputs[0] if outputs else None)
             )
+            if node_failed:
+                bad.add(nid)
             if node_failed and node.on_failure is not OnFailure.SKIP:
                 failed = True
                 if node.on_failure is OnFailure.COMPENSATE:
@@ -367,6 +380,9 @@ class PlanExecutor:
         meta = tool_meta(node.tool)
         if meta is None:
             self._fail(nr, "UNKNOWN_TOOL")
+            return
+        if run.cancel_requested:
+            nr.status = NodeStatus.CANCELLED
             return
         if nr.status.waiting and nr.operation_id:
             # 挂起后恢复：先看银行这笔操作现在怎样了
@@ -528,6 +544,10 @@ class PlanExecutor:
             return
         if op.status.is_terminal:
             self._apply_view(run, nr, op)
+            return
+        if run.cancel_requested:  # "算了"在 prepare 途中到达：撤销刚建的操作，不再弹框
+            await self._cancel_op(op.operation_id)
+            nr.status = NodeStatus.CANCELLED
             return
         if node.tool in DEBIT_TOOLS:
             try:
@@ -738,6 +758,9 @@ class PlanExecutor:
         else:
             payload = {"tool": node.tool, "args": args}
 
+        if run.cancel_requested:
+            nr.status = NodeStatus.CANCELLED
+            return
         if run.plan_token is not None:
             ok = await self.confirm.verify_approval(
                 run.plan_token,

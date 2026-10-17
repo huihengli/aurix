@@ -354,6 +354,8 @@ class Session:
         if not finished:
             return []
         async with self._lock:
+            if run.status is not PlanStatus.SUSPENDED or self.executor.is_executing(run):
+                return []  # 用户已经说了"继续"，由那一轮推进
             with trace_scope(run.trace_id):
                 self.audit.append(AuditEvent.OPERATION, {"synced_from_events": sorted(finished)})
                 if await self.executor.sync_from_bank(run, finished):
@@ -409,6 +411,9 @@ class Session:
         )
         lines = [plan_header(run.status.value, rejected)]
         for nr in run.nodes.values():
+            meta = tool_meta(nr.tool)
+            if meta is None or not meta.is_write:
+                continue  # 计划里的查询节点不单独报告
             lines.append(
                 node_line(
                     tool=nr.tool,

@@ -396,3 +396,58 @@ async def test_harness_sanity(tmp_path: object) -> None:
     async with agent_harness() as a:
         assert isinstance(a, AgentHarness)
         await asyncio.sleep(0)
+
+
+async def test_blocked_node_with_skip_policy_skips_only_dependents() -> None:
+    async with agent_harness() as a:
+        acct = {
+            "from_account_id": "acc_001",
+            "payee_account_ref": "sec_acct_01",
+            "payee_name": "刘某某",
+            "amount": "100.00",
+        }
+        li4 = {"from_account_id": "acc_001", "payee_id": "pye_001"}
+        nodes = [
+            {"id": "n1", "tool": "prepare_transfer", "args": acct, "on_failure": "skip"},
+            {"id": "n2", "tool": "prepare_transfer", "args": {**li4, "amount": "200.00"}},
+            {
+                "id": "n3",
+                "tool": "prepare_transfer",
+                "args": {**li4, "amount": "50.00"},
+                "depends_on": ["n1"],
+            },
+        ]
+        a.script([C("submit_plan", goal="三笔转账", nodes=nodes)])
+        task = a.say_later(
+            "给刘某某转100，账号6222000088886666；给李四转200；刘某某那笔成功后再给李四转50"
+        )
+        await a.click("confirm")  # 计划确认
+        await a.click("confirm")  # n2 的银行确认框
+        r = await task
+        assert r.plan is not None and r.plan["status"] == PlanStatus.PARTIAL
+        status = {n["node"]: n["status"] for n in r.plan["nodes"]}
+        assert status == {"n1": "BLOCKED", "n2": "DONE", "n3": "SKIPPED"}
+        assert "涉诈风险名单" in r.text  # 拦截原因引用澜台 message 原文
+        assert a.exec_calls("/confirm") == 1
+        events = [x["data"]["event"] for x in a.audit.records() if x["event"] == "breaker"]
+        assert "BANK_BLOCKED" in events
+
+
+async def test_cancel_arriving_during_prepare_never_opens_dialog() -> None:
+    async with agent_harness() as a:
+        a.script([transfer_plan("200.00")])
+        bank = a.session.executor.bank
+        real_call = bank.call
+
+        async def call_then_user_cancels(tool: str, *args: object, **kw: object) -> object:
+            result = await real_call(tool, *args, **kw)  # type: ignore[arg-type]
+            run = a.session.state.active_run
+            if tool == "prepare_transfer" and run is not None:
+                await a.session.executor.cancel(run)  # 用户在 prepare 途中说了"算了"
+            return result
+
+        bank.call = call_then_user_cancels  # type: ignore[method-assign]
+        r = await a.say("给李四转200")
+        assert r.plan is not None and r.plan["status"] == PlanStatus.CANCELLED
+        assert a.exec_calls() == 0  # 执行器从未被请求弹框
+        assert next(iter(a.bank.ops.values())).status == "CANCELLED"
