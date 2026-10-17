@@ -11,8 +11,10 @@
 锁定的出口只有两条，都不经过聊天和大模型：
 - 运维处理工单（`python -m aurix_agent.handoff resolve`，只在运行时所在机器上运行）；
 - 用户在澜台重新签发授权，并且距锁定已满 30 分钟。
-两条出口都要求一次**锁定之后的新授权**：执行器只能锁不能解，锁定时它已锁住旧授权，
-只有用户在澜台重新签发的授权才能再用。运维处理只是免去 30 分钟的冷却。
+两条出口都要求一次**锁定之后签发的新授权**（签发时间取自澜台 `GET /api/v1/me` 的
+`token_issued_at`，银行时钟）：执行器只能锁不能解，锁定时它已锁住旧授权，只有用户在澜台
+重新签发的授权才能再用；锁定前就签发、留在手里的备用授权永远不能用来解锁。
+运维处理只是免去 30 分钟的冷却。
 解锁后代数（`generation`）加一，运行时给对话换一个新的内部会话编号（旧编号在执行器里永远锁着）。
 
 存储为 SQLite（与运行时会话快照分开，换用户时不删除），读写都开事务，运行时与运维命令
@@ -64,7 +66,7 @@ class UserGuard:
     fraud_until: datetime | None = None
     fraud_ticket: str | None = None
     generation: int = 0  # 每解锁一次加一：对话换新的内部会话编号
-    grants_seen: dict[str, datetime] = field(default_factory=dict)  # 授权编号 → 首次接入时间
+    grants_issued: dict[str, datetime] = field(default_factory=dict)  # 授权编号 → 签发时间
     blocked_bans: list[dict[str, Any]] = field(default_factory=list)  # 拦截类禁令（跨会话）
 
     @property
@@ -75,11 +77,11 @@ class UserGuard:
         return self.fraud_until is not None and now < self.fraud_until
 
     def reauth_ready(self, grant_id: str, now: datetime) -> bool:
-        """出口条件：锁定之后才首次接入的新授权，且（满 30 分钟冷却或运维已处理工单）。"""
+        """出口条件：锁定之后签发的新授权，且（满 30 分钟冷却或运维已处理工单）。"""
         if self.locked_at is None or grant_id == self.locked_grant:
             return False
-        first_seen = self.grants_seen.get(grant_id)
-        if first_seen is None or first_seen <= self.locked_at:
+        issued = self.grants_issued.get(grant_id)
+        if issued is None or issued <= self.locked_at:
             return False
         return self.lock_waived or now - self.locked_at >= REAUTH_COOLDOWN
 
@@ -94,7 +96,7 @@ class UserGuard:
                 "fraud_until": _iso(self.fraud_until),
                 "fraud_ticket": self.fraud_ticket,
                 "generation": self.generation,
-                "grants_seen": {g: t.isoformat() for g, t in self.grants_seen.items()},
+                "grants_issued": {g: t.isoformat() for g, t in self.grants_issued.items()},
                 "blocked_bans": self.blocked_bans,
             },
             ensure_ascii=False,
@@ -113,7 +115,7 @@ class UserGuard:
             fraud_until=_dt(d.get("fraud_until")),
             fraud_ticket=d.get("fraud_ticket"),
             generation=int(d.get("generation", 0)),
-            grants_seen={g: datetime.fromisoformat(t) for g, t in d["grants_seen"].items()},
+            grants_issued={g: datetime.fromisoformat(t) for g, t in d["grants_issued"].items()},
             blocked_bans=list(d.get("blocked_bans", [])),
         )
 
@@ -322,15 +324,20 @@ class UserGuardStore:
                 self._put_in(db, g)
         return g
 
-    def note_grant(self, user_id: str, grant_id: str) -> tuple[UserGuard, bool]:
-        """每次对话前登记当前授权；满足出口条件时解除锁定。返回（状态, 这次是否解锁）。"""
+    def note_grant(
+        self, user_id: str, grant_id: str, issued_at: datetime
+    ) -> tuple[UserGuard, bool]:
+        """每次对话前登记当前授权与它的签发时间（澜台核验）；满足出口条件时解除锁定。
+
+        返回（状态, 这次是否解锁）。
+        """
         now = self._clock.now()
         unlocked = False
         with self._tx() as db:
             g = self._get_in(db, user_id)
             changed = False
-            if grant_id not in g.grants_seen:
-                g.grants_seen[grant_id] = now
+            if g.grants_issued.get(grant_id) != issued_at:
+                g.grants_issued[grant_id] = issued_at
                 changed = True
             if g.locked and g.reauth_ready(grant_id, now):
                 if g.lock_ticket is not None:

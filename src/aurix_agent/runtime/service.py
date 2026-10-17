@@ -129,10 +129,10 @@ class AgentRuntime:
     def _internal_id(self, session_id: str, cred: AgentCredential) -> str:
         """对话编号 → 内部会话编号（执行器与快照用）。
 
-        先登记当前授权：满足出口条件（锁定之后的新授权 + 满 30 分钟或运维已处理工单）时解锁。
+        先登记当前授权：满足出口条件（锁定之后签发的新授权 + 满 30 分钟或运维已处理工单）时解锁。
         每解锁一次代数加一，对话换一个新的内部会话编号——旧编号在执行器里永远锁着。
         """
-        g, unlocked = self.guard.note_grant(cred.user_id, cred.grant_id)
+        g, unlocked = self.guard.note_grant(cred.user_id, cred.grant_id, cred.issued_at)
         if unlocked:
             self.audit.append(
                 AuditEvent.HANDOFF,
