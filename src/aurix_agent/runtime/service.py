@@ -6,7 +6,10 @@
   BankClient；换了用户的授权会清掉旧用户的会话（内存与落盘的都清）；
 - 会话快照与 Ref Vault 加密存在 `DATA_DIR/sessions.sqlite3`（密钥 `REF_VAULT_KEY`）：
   内存里没有的会话先从库里恢复；重启后首次有授权时恢复所有有未结束计划的会话，
-  事件轮询才能把等澜台确认中心处理的计划推进下去。令牌不落盘，重启后要重新授权接入。
+  事件轮询才能把等澜台确认中心处理的计划推进下去。令牌不落盘，重启后要重新授权接入；
+- 用户级安全状态与工单在 `DATA_DIR/guard.sqlite3`（`policy/user_guard.py`）：锁定、反诈挂起、
+  拦截类禁令按用户生效，换会话编号也绕不开；每轮对话前登记当前授权，满足出口条件时解锁，
+  解锁后对话换一个新的内部会话编号。
 """
 
 from __future__ import annotations
@@ -18,13 +21,14 @@ from typing import Any
 
 import httpx
 
-from aurix_agent.audit import AuditLog
+from aurix_agent.audit import AuditEvent, AuditLog
 from aurix_agent.audit.witness import AuditWitness
 from aurix_agent.bank import BankClient, RetryPolicy
 from aurix_agent.confirm_client import ConfirmClient
 from aurix_agent.graph import Session
 from aurix_agent.graph.persist import SessionStore
 from aurix_agent.llm import LLMClient, LLMError, create_llm_client
+from aurix_agent.policy.user_guard import UserGuardStore
 from aurix_agent.refs import RefVault, new_key
 from aurix_agent.reserve import ReservationLedger
 from aurix_agent.runtime.credentials import AgentCredential, CredentialStore
@@ -74,6 +78,8 @@ class AgentRuntime:
             log.warning("未配置 REF_VAULT_KEY：使用临时密钥，重启后无法恢复会话与挂起的计划")
             key = new_key()
         self.store = SessionStore(root / "sessions.sqlite3", key, clock)
+        # 用户级安全状态与工单：与会话快照分开存，换用户时也不删
+        self.guard = UserGuardStore(root / "guard.sqlite3", clock)
         self.confirm = ConfirmClient(
             settings.executor_url,
             credentials,
@@ -93,6 +99,7 @@ class AgentRuntime:
         await self.confirm.aclose()
         self.ledger.close()
         self.store.close()
+        self.guard.close()
 
     def llm(self) -> LLMClient:
         if self._llm is None:
@@ -108,15 +115,31 @@ class AgentRuntime:
         if cred is None:
             raise RuntimeNotReady("NOT_AUTHORIZED", "尚未完成授权接入，或授权已过期")
         self._switch_user(cred)
-        s = self.sessions.get(session_id)
+        internal = self._internal_id(session_id, cred)
+        s = self.sessions.get(internal)
         if s is None:
             if len(self.sessions) >= MAX_SESSIONS:
                 oldest = next(iter(self.sessions))
                 self.sessions.pop(oldest)  # 状态每轮都已落盘，再次访问时从库里恢复
-            s = self._open_session(session_id, cred.user_id)
-            self.sessions[session_id] = s
+            s = self._open_session(internal, cred.user_id)
+            self.sessions[internal] = s
         s.bank.set_token(cred.agent_token)  # 重新授权后自动换上新令牌
         return s
+
+    def _internal_id(self, session_id: str, cred: AgentCredential) -> str:
+        """对话编号 → 内部会话编号（执行器与快照用）。
+
+        先登记当前授权：满足出口条件（锁定之后的新授权 + 满 30 分钟或运维已处理工单）时解锁。
+        每解锁一次代数加一，对话换一个新的内部会话编号——旧编号在执行器里永远锁着。
+        """
+        g, unlocked = self.guard.note_grant(cred.user_id, cred.grant_id)
+        if unlocked:
+            self.audit.append(
+                AuditEvent.HANDOFF,
+                {"unlocked": True, "generation": g.generation, "grant_id": cred.grant_id},
+            )
+            log.info("用户锁定已解除（重新授权）")
+        return session_id if g.generation == 0 else f"{session_id}-g{g.generation}"
 
     def _switch_user(self, cred: AgentCredential) -> None:
         if self._user_id != cred.user_id:
@@ -189,7 +212,13 @@ class AgentRuntime:
             on_handoff=self.handoffs.append,
             vault=vault,
             store=self.store,
+            guard=self.guard,
+            grant_id=self._current_grant,
         )
+
+    def _current_grant(self) -> str | None:
+        cred = self.credentials.current()
+        return cred.grant_id if cred is not None else None
 
     async def poll_events(self) -> None:
         """事件轮询：有计划在等用户去澜台确认中心确认时，同步结果并推进计划。"""

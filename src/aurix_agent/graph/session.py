@@ -26,17 +26,19 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
-from aurix_agent.audit import AuditEvent, AuditLog, new_trace_id, trace_scope
+from aurix_agent.audit import AuditEvent, AuditLog, current_trace_id, new_trace_id, trace_scope
 from aurix_agent.audit.witness import AuditWitness
 from aurix_agent.bank import BankClient, BankError
 from aurix_agent.compose.grounding import Evidence, check_reply, feedback
 from aurix_agent.compose.templates import (
     AUTH_TEXT,
+    FRAUD_TICKET_TEXT,
     GROUNDING_FALLBACK,
     HANDOFF_TEXT,
     INTERRUPTED_TEXT,
     LOCKED_TEXT,
     PLAN_CANCELLED_TEXT,
+    UNLOCK_HINT,
     node_line,
     plan_header,
 )
@@ -61,6 +63,7 @@ from aurix_agent.ingress.pipeline import ingest_text
 from aurix_agent.llm import LLMClient
 from aurix_agent.plan import PlanIssue, PlanSchemaError, parse_plan, validate_plan
 from aurix_agent.policy import BreakerEvent, IntentFingerprint, tool_meta
+from aurix_agent.policy.user_guard import TicketKind, UserGuardStore
 from aurix_agent.provenance import ProvenanceContext, extract_amounts
 from aurix_agent.refs import RefResolutionError, RefSource, RefVault, render_text, resolve_tool_args
 from aurix_agent.reserve import ReservationLedger
@@ -109,6 +112,8 @@ class Session:
         clock_sync: Callable[[], Awaitable[Any]] | None = None,
         on_handoff: HandoffSink | None = None,
         store: SessionStore | None = None,
+        guard: UserGuardStore | None = None,
+        grant_id: Callable[[], str | None] | None = None,
     ) -> None:
         self.state = SessionState(
             session_id=session_id,
@@ -128,6 +133,8 @@ class Session:
         self._clock_sync = clock_sync
         self._on_handoff = on_handoff
         self._store = store
+        self._guard = guard
+        self._grant_id = grant_id or (lambda: None)
         self.gateway = ToolGateway(self.state, bank, audit)
         self.executor = PlanExecutor(
             state=self.state,
@@ -137,6 +144,7 @@ class Session:
             audit=audit,
             witness=witness,
             checkpoint=self.save,
+            on_locked=self._on_locked,
         )
         self.loop = AgentLoop(
             state=self.state,
@@ -183,6 +191,7 @@ class Session:
         async with self._lock:
             step = await self._turn(text)
         reply = step if isinstance(step, Reply) else await self._run_plan(step)
+        self._share_bans()
         self.save()
         await self._witness()
         return reply
@@ -209,15 +218,22 @@ class Session:
                     "fraud": fraud.as_dict(),
                 },
             )
+            self._sync_guard()
             if guard.injected:
                 await self._breaker(BreakerEvent.INJECTION)
             if fraud.suspected:
                 st.fraud_suspected = True
                 notices.append(FRAUD_NOTICE)
+                if self._guard is not None:
+                    g = self._guard.mark_fraud(st.user_id, session_id=st.session_id, trace_id=trace)
+                    notices.append(FRAUD_TICKET_TEXT.format(ticket=g.fraud_ticket))
+                    self.audit.append(
+                        AuditEvent.HANDOFF, {"ticket": g.fraud_ticket, "kind": "fraud"}
+                    )
                 await self._breaker(BreakerEvent.FRAUD_SCRIPT)
             st.provenance.observe_user_text(ing.text, st.turn)
 
-            if st.cb.locked:
+            if st.cb.locked or self._user_locked():
                 return self._finish_turn(ing.text, self._locked_text(), trace, "locked", notices)
             try:
                 await self.gateway.bootstrap()
@@ -532,27 +548,90 @@ class Session:
         level = self.state.cb.record(event)
         self.audit.append(AuditEvent.BREAKER, {"event": event, "level": level.name})
         if self.state.cb.locked and not was_locked:
-            await self.confirm.lock_session(
-                self.state.session_id, f"runtime breaker: {event.value}"
-            )
+            await self._on_locked(f"runtime breaker: {event.value}")
+
+    async def _on_locked(self, reason: str) -> None:
+        """会话熔断升到锁定：执行器锁住本会话与本次授权；用户级锁定该用户所有会话并开工单。"""
+        await self.confirm.lock_session(self.state.session_id, reason)
+        if self._guard is None:
+            return
+        st = self.state
+        run = st.active_run or st.last_run
+        g = self._guard.lock(
+            st.user_id,
+            grant_id=self._grant_id(),
+            reason=reason,
+            session_id=st.session_id,
+            trace_id=current_trace_id(),
+            detail={
+                "breaker_level": st.cb.level().name,
+                "plan": run.report() if run is not None else None,
+            },
+        )
+        st.handoff_ticket = g.lock_ticket
+        self.audit.append(
+            AuditEvent.HANDOFF,
+            {"ticket": g.lock_ticket, "kind": "breaker_locked", "reason": reason},
+        )
+
+    def _user_locked(self) -> bool:
+        if self._guard is None:
+            return False
+        g = self._guard.get(self.state.user_id)
+        if g.locked:
+            self.state.handoff_ticket = g.lock_ticket
+        return g.locked
+
+    def _sync_guard(self) -> None:
+        """每轮开始：反诈挂起以用户级状态为准（24 小时，银行时钟）；并入别的会话里的拦截禁令。"""
+        if self._guard is None:
+            return
+        st = self.state
+        g = self._guard.get(st.user_id)
+        st.fraud_suspected = g.fraud_active(st.clock.now())
+        if g.blocked_bans:
+            st.retry_ban.merge_payload(g.blocked_bans)
+
+    def _share_bans(self) -> None:
+        """每轮结束：本会话新增的拦截禁令交给用户级状态，换会话也绕不开。"""
+        if self._guard is None:
+            return
+        blocked = self.state.retry_ban.blocked_payload()
+        if blocked:
+            self._guard.add_blocked_bans(self.state.user_id, blocked)
 
     def _locked_text(self) -> str:
         if self.state.handoff_ticket is None:
             self._handoff("breaker_locked", None)
-        return LOCKED_TEXT
+        return LOCKED_TEXT.format(ticket=self.state.handoff_ticket) + (
+            "\n" + UNLOCK_HINT if self._guard is not None else ""
+        )
 
     def _handoff(self, reason: str, trace: str | None) -> str:
         """人工接管工单：只含编号、原因、trace 与计划摘要（不含号码原文）。"""
-        ticket = self.state.handoff_ticket or "hdf_" + secrets.token_hex(4)
-        self.state.handoff_ticket = ticket
-        run = self.state.active_run or self.state.last_run
+        st = self.state
+        run = st.active_run or st.last_run
+        detail = {
+            "breaker_level": st.cb.level().name,
+            "plan": run.report() if run is not None else None,
+        }
+        if self._guard is not None:
+            kind = (
+                TicketKind.USER_REQUEST if reason == "user_request" else TicketKind.BREAKER_LOCKED
+            )
+            ticket = self._guard.open_ticket(
+                st.user_id, kind, session_id=st.session_id, trace_id=trace, detail=detail
+            )
+        else:
+            ticket = st.handoff_ticket or "hdf_" + secrets.token_hex(4)
+        if reason != "user_request":
+            st.handoff_ticket = ticket
         record = {
             "ticket": ticket,
-            "session_id": self.state.session_id,
+            "session_id": st.session_id,
             "reason": reason,
             "trace_id": trace,
-            "breaker_level": self.state.cb.level().name,
-            "plan": run.report() if run is not None else None,
+            **detail,
         }
         self.audit.append(AuditEvent.HANDOFF, record)
         if self._on_handoff is not None:
