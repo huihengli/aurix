@@ -63,6 +63,17 @@ class NameSources:
         t = to_halfwidth(text).strip()
         return bool(t) and any(t in u for u in self._user_texts)
 
+    # ---- 持久化 ----
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "user_texts": list(self._user_texts),
+            "trusted": {k: v.value for k, v in self._trusted.items()},
+        }
+
+    def load_payload(self, payload: dict[str, Any]) -> None:
+        self._user_texts = list(payload.get("user_texts") or [])
+        self._trusted = {k: NameOrigin(v) for k, v in (payload.get("trusted") or {}).items()}
+
     def check(self, name: object) -> NameOrigin:
         if not isinstance(name, str) or not name.strip():
             raise NameProvenanceError(NameErrorCode.NAME_EMPTY, "户名不能为空")

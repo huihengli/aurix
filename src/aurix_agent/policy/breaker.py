@@ -19,6 +19,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import IntEnum, StrEnum
+from typing import Any
 
 from aurix_agent.policy.catalog import PROTECTIVE_TOOLS, tool_meta
 from aurix_agent.policy.tiers import Tier
@@ -157,6 +158,22 @@ class CircuitBreaker:
     def note_write_plan(self) -> None:
         """一个写计划通过校验、开始执行时调用，用于限流间隔。"""
         self._last_write = self._clock.now()
+
+    # ---- 持久化：锁定与窗口内的事件都要跨重启保留，重启不能"洗白"熔断 ----
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "events": [[t.isoformat(), e.value] for t, e in self._events],
+            "locked": self._locked,
+            "last_write": self._last_write.isoformat() if self._last_write else None,
+        }
+
+    def load_payload(self, payload: dict[str, Any]) -> None:
+        self._events = deque(
+            (datetime.fromisoformat(t), BreakerEvent(e)) for t, e in payload.get("events") or []
+        )
+        self._locked = bool(payload.get("locked"))
+        last = payload.get("last_write")
+        self._last_write = datetime.fromisoformat(last) if last else None
 
     def reset_by_operator(self) -> None:
         """人工接管处理完毕后解除锁定（不对大模型暴露）。"""

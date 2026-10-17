@@ -100,6 +100,18 @@ class IdRegistry:
     def __len__(self) -> int:
         return len(self._records)
 
+    # ---- 持久化（会话快照，由 `graph/persist.py` 加密后落盘） ----
+    def to_payload(self) -> list[list[str | None]]:
+        return [[r.id, r.kind.value, r.tool, r.request_id] for r in self._records.values()]
+
+    def load_payload(self, payload: list[list[str | None]]) -> None:
+        """就地恢复：BankClient 与会话共用同一个登记表对象。"""
+        self._records.clear()
+        for rid, kind, tool, request_id in payload:
+            if rid is None or kind is None or tool is None:
+                continue
+            self._records[rid] = IdRecord(rid, IdKind(kind), tool, request_id)
+
 
 def _walk_ids(data: Any) -> Iterator[str]:
     if isinstance(data, dict):
@@ -199,3 +211,49 @@ class PendingOperations:
 
     def all(self) -> list[PendingOperation]:
         return list(self._ops.values())
+
+    # ---- 持久化：确认执行器 P1 只认这里登记过的操作，重启后要能继续确认 ----
+    def to_payload(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "operation_id": op.operation_id,
+                "tool": op.tool,
+                "op_type": op.op_type,
+                "status": op.status.value,
+                "required_action": op.required_action.value,
+                "expires_at": op.expires_at.isoformat(),
+                "created_at": op.created_at.isoformat(),
+                "idempotency_key": op.idempotency_key,
+                "args_hash": op.args_hash,
+                "step_up": op.step_up,
+                "plan_id": op.plan_id,
+                "node_id": op.node_id,
+                "request_id": op.request_id,
+                "reason_codes": list(op.reason_codes),
+                "amount": None if op.amount is None else str(op.amount),
+            }
+            for op in self._ops.values()
+        ]
+
+    def load_payload(self, payload: list[dict[str, Any]]) -> None:
+        """就地恢复：BankClient 与会话共用同一个待处理操作表对象。"""
+        self._ops.clear()
+        for d in payload:
+            amount = d.get("amount")
+            self._ops[d["operation_id"]] = PendingOperation(
+                operation_id=d["operation_id"],
+                tool=d["tool"],
+                op_type=d["op_type"],
+                status=OperationStatus(d["status"]),
+                required_action=RequiredAction(d["required_action"]),
+                expires_at=datetime.fromisoformat(d["expires_at"]),
+                created_at=datetime.fromisoformat(d["created_at"]),
+                idempotency_key=d["idempotency_key"],
+                args_hash=d["args_hash"],
+                step_up=d.get("step_up"),
+                plan_id=d.get("plan_id"),
+                node_id=d.get("node_id"),
+                request_id=d.get("request_id"),
+                reason_codes=tuple(d.get("reason_codes") or ()),
+                amount=None if amount is None else Decimal(amount),
+            )

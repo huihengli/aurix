@@ -378,6 +378,22 @@ class AmountSources:
             )
             self._add(value, src)
 
+    # ---- 持久化 ----
+    def to_payload(self) -> list[list[Any]]:
+        """只存用户原话、calc 与交易金额类来源；余额、限额等工具字段不落盘，恢复后按需重查。"""
+        out: list[list[Any]] = []
+        for value, sources in self._values.items():
+            for s in sources:
+                if s.origin is AmountOrigin.TOOL and not s.debit_ok:
+                    continue
+                out.append([str(value), s.origin.value, s.detail, s.debit_ok])
+        return out
+
+    def load_payload(self, payload: list[list[Any]]) -> None:
+        self._values = {}
+        for value, origin, detail, debit_ok in payload:
+            self._add(Decimal(value), AmountSource(AmountOrigin(origin), detail, bool(debit_ok)))
+
     def sources(self, amount: Decimal | str) -> list[AmountSource]:
         try:
             value = Decimal(str(amount)).quantize(TWO_PLACES)
