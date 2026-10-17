@@ -16,6 +16,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _TZ_OFFSET = re.compile(r"^([+-])(\d{2}):(\d{2})$")
 AGENT_TOKEN_PREFIX = "lt_a_"  # noqa: S105 澜台 Agent 令牌前缀，不是密钥
+EXECUTOR_TOKEN_PREFIX = "lt_x_"  # noqa: S105 澜台执行器令牌前缀，不是密钥
 
 
 class AppEnv(StrEnum):
@@ -104,5 +105,13 @@ class RuntimeSettings(CommonSettings):
 
 
 class ExecutorSettings(CommonSettings):
+    """执行器配置。不含任何令牌：执行器令牌只经授权接入页交付，只存在于进程内存。"""
+
     executor_host: str = "127.0.0.1"
     executor_port: int = 8200
+    # 授权接入后把 Agent 令牌转交给运行时的地址（运行时的内部接口，只接受本机连接）
+    runtime_url: str = "http://127.0.0.1:8100"
+    # /api/exec 请求超时
+    exec_timeout_seconds: float = 10.0
+    # 执行器本地数据目录：确认会话（不含令牌与验证码）、审计链
+    executor_data_dir: str = "var/executor"
