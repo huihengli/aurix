@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from aurix_common.clock import Clock
-from aurix_common.redact import redact
+from aurix_common.redact import redact, redact_field
 
 GENESIS = "0" * 64
 DROPPED_KEYS = frozenset({"balance_after"})
@@ -80,7 +80,11 @@ def sanitize(value: Any) -> Any:
     if isinstance(value, Decimal):
         return str(value)
     if isinstance(value, Mapping):
-        return {str(k): sanitize(v) for k, v in value.items() if str(k) not in DROPPED_KEYS}
+        return {
+            str(k): redact_field(str(k), v) if isinstance(v, str) else sanitize(v)
+            for k, v in value.items()
+            if str(k) not in DROPPED_KEYS
+        }
     if isinstance(value, list | tuple | set | frozenset):
         return [sanitize(v) for v in value]
     if isinstance(value, StrEnum):
