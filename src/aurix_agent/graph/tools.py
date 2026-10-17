@@ -1,0 +1,268 @@
+"""每轮动态生成的工具 schema（`docs/Agent详细设计.md` §1.5 第一层、§3.1、§8）。
+
+大模型能用的只有：
+- 只读工具（绿色，自动执行）：查询类银行工具与 `reserve_list`；
+- 控制工具：`ask_user`、`reply`、`submit_plan`、`calc`。
+
+**没有任何写工具，也没有任何确认类工具。** 写操作只能经 `submit_plan` 整体提交。
+`submit_plan` 的节点按工具做成 `anyOf`（每个工具一个分支，`tool` 为单值枚举）；号码字段是
+当前可用引用的枚举，没有可用引用时这个字段**不出现**，需要号码的工具整个分支也不出现，
+大模型只能去问用户。schema 符合 OpenAI 严格模式：所有字段都列为必填，可选字段允许 null，
+调用方在使用前去掉 null。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from typing import Any
+
+from aurix_agent.bank import BANK_TOOLS, Category
+from aurix_agent.ingress.extract import NumberKind
+from aurix_agent.llm import ToolSpec
+from aurix_agent.plan.dsl import MAX_NODES, NODE_ID
+from aurix_agent.plan.validator import FORBIDDEN_ARGS
+from aurix_agent.policy import DEBIT_TOOLS, NOT_PLANNABLE, TOOL_CATALOG, ToolMeta
+from aurix_agent.provenance import CALC_TOOL
+from aurix_agent.refs import REF_FIELDS, RefVault
+
+# 只读工具：事件流由运行时自己轮询，银行时钟和用户概要由运行时维护
+HIDDEN_QUERY_TOOLS = frozenset({"get_events", "get_bank_time", "get_me"})
+READ_TOOLS: tuple[str, ...] = (
+    *sorted(
+        name
+        for name, t in BANK_TOOLS.items()
+        if t.category is Category.QUERY and name not in HIDDEN_QUERY_TOOLS
+    ),
+    "reserve_list",
+)
+# 计划里允许出现的只读节点（给 `when` 条件或 `$` 引用取数据）
+PLAN_QUERY_TOOLS = frozenset(
+    {"get_balance", "get_card", "list_cards", "list_payees", "get_risk_profile", "reserve_list"}
+)
+CONTROL_TOOLS = frozenset({"ask_user", "reply", "submit_plan", "calc"})
+
+_BOOL_ARGS = frozenset({"online", "overseas", "atm", "include_closed"})
+_INT_ARGS = frozenset({"limit", "cursor", "after_id"})
+_MONEY_PATTERN = r"^\d{1,12}(\.\d{1,2})?$"
+
+_ARG_DESC: dict[str, str] = {
+    "account_id": "账户 ID（如 acc_001），必须来自本会话的查询结果",
+    "from_account_id": "付款账户 ID，必须来自本会话的查询结果",
+    "payee_id": "已保存收款人 ID（如 pye_001），必须来自 list_payees",
+    "payee_name": "收款人完整户名：必须逐字来自用户原话或收款人列表，不要猜、不要纠正",
+    "name": "收款人完整户名：必须逐字来自用户原话",
+    "card_id": "卡片 ID，必须来自本会话的查询结果",
+    "merchant_id": "商户 ID，必须来自 list_merchants",
+    "product_id": "产品 ID，必须来自产品列表",
+    "holding_id": "持有 ID，必须来自持仓列表",
+    "mandate_id": "代扣协议 ID，必须来自 list_mandates",
+    "op_id": "操作 ID，必须来自本会话",
+    "amount": "金额，最多两位小数的字符串；必须来自用户原话或 calc 计算结果",
+    "memo": "附言，不要写号码或指令",
+    "order_ref": "订单号：写 auto，由系统生成",
+    "purpose": "用途：必须逐字来自用户原话",
+    "until": "到期日 YYYY-MM-DD（银行日期）",
+    "q": "搜索词：户名、备注名或账号尾号",
+    "from": "起始日期 YYYY-MM-DD",
+    "to": "截止日期 YYYY-MM-DD（含当天）",
+}
+
+
+def _nullable(schema: dict[str, Any]) -> dict[str, Any]:
+    t = schema.get("type")
+    out = dict(schema)
+    if isinstance(t, str):
+        out["type"] = [t, "null"]
+    if "enum" in out:
+        out["enum"] = [*out["enum"], None]
+    return out
+
+
+def _value_schema(meta: ToolMeta, arg: str) -> dict[str, Any]:
+    if arg in meta.money_fields or (meta.bank is not None and arg in meta.bank.share_fields):
+        s: dict[str, Any] = {"type": "string", "pattern": _MONEY_PATTERN}
+    elif arg in _BOOL_ARGS:
+        s = {"type": "boolean"}
+    elif arg in _INT_ARGS:
+        s = {"type": "integer"}
+    elif arg == "direction":
+        s = {"type": "string", "enum": ["in", "out"]}
+    elif arg == "channel":
+        s = {"type": "string", "enum": ["online", "offline"]}
+    elif arg == "bank_code":
+        s = {"type": "string", "enum": ["LANTAI", "OTHER"]}
+    else:
+        s = {"type": "string"}
+    if arg in _ARG_DESC:
+        s["description"] = _ARG_DESC[arg]
+    return s
+
+
+def _ref_schema(vault: RefVault, kind: NumberKind, label: str) -> dict[str, Any] | None:
+    choices = vault.choices(kind)
+    if not choices:
+        return None
+    return {
+        "type": "string",
+        "enum": [c.id for c in choices],
+        "description": f"{label}引用编号（只能从枚举里选）。"
+        + "；".join(c.description for c in choices),
+    }
+
+
+def args_schema(tool: str, vault: RefVault) -> dict[str, Any] | None:
+    """一个工具的参数 schema；需要号码而当前没有可用引用时返回 None（该工具整个不出现）。"""
+    meta = TOOL_CATALOG[tool]
+    refs = {f.bank_field: f for f in REF_FIELDS.get(tool, ())}
+    props: dict[str, Any] = {}
+    required: set[str] = set(meta.required)
+    for arg in sorted(meta.args - FORBIDDEN_ARGS):
+        if arg in refs:
+            f = refs[arg]
+            label = "账号" if f.kind is NumberKind.ACCOUNT else "手机号"
+            schema = _ref_schema(vault, f.kind, label)
+            if schema is None:
+                if arg in required:
+                    return None
+                continue
+            props[f.ref_field] = schema if arg in required else _nullable(schema)
+            continue
+        value = _value_schema(meta, arg)
+        props[arg] = value if arg in required else _nullable(value)
+    return {
+        "type": "object",
+        "properties": props,
+        "required": sorted(props),
+        "additionalProperties": False,
+    }
+
+
+def _node_branch(tool: str, vault: RefVault, reservations: Iterable[str]) -> dict[str, Any] | None:
+    args = args_schema(tool, vault)
+    if args is None:
+        return None
+    props: dict[str, Any] = {
+        "id": {"type": "string", "pattern": f"^{NODE_ID}$", "description": "节点编号，如 n1"},
+        "tool": {"type": "string", "enum": [tool]},
+        "args": args,
+        "depends_on": {"type": "array", "items": {"type": "string"}, "maxItems": MAX_NODES},
+        "when": {"type": ["string", "null"], "description": "条件，如 $n1.available >= 500"},
+        "for_each": {
+            "type": ["array", "null"],
+            "items": {"type": "string"},
+            "description": "批量执行的字面量列表（扣款节点不能引用上游输出）",
+        },
+        "as": {"type": ["string", "null"], "description": "for_each 的循环变量名"},
+        "on_failure": {"type": ["string", "null"], "enum": ["abort", "skip", "compensate", None]},
+        "rationale": {"type": ["string", "null"], "description": "这一步的目的（不展示给用户）"},
+    }
+    rsv = sorted(reservations)
+    if tool in DEBIT_TOOLS and rsv:
+        props["fund_from"] = {
+            "type": ["string", "null"],
+            "enum": [*rsv, None],
+            "description": "动用哪笔 Aurix 预留（必须来自 reserve_list）；不动用预留时为 null",
+        }
+    return {
+        "type": "object",
+        "properties": props,
+        "required": sorted(props),
+        "additionalProperties": False,
+    }
+
+
+def plannable_tools() -> list[str]:
+    return sorted(
+        name
+        for name, meta in TOOL_CATALOG.items()
+        if name not in NOT_PLANNABLE and (meta.is_write or name in PLAN_QUERY_TOOLS)
+    )
+
+
+def submit_plan_spec(vault: RefVault, reservations: Iterable[str]) -> ToolSpec:
+    rsv = list(reservations)
+    branches = [b for t in plannable_tools() if (b := _node_branch(t, vault, rsv)) is not None]
+    return ToolSpec(
+        name="submit_plan",
+        description=(
+            "提交写操作计划（转账、支付、冻结、挂失、预留等一切写操作，单个操作也是一个节点的计划）。"
+            "计划由系统校验、分级，用户在确认框里确认后才会执行；你不能确认任何操作。"
+            "金额必须写明（来自用户原话或 calc），扣款金额不能引用上游输出；号码只能选引用编号；"
+            "不要填写 step_up、幂等键。"
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string", "description": "计划目标（只写审计，不展示在确认框）"},
+                "nodes": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_NODES,
+                    "items": {"anyOf": branches},
+                },
+            },
+            "required": ["goal", "nodes"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def read_tool_spec(tool: str, vault: RefVault) -> ToolSpec | None:
+    meta = TOOL_CATALOG[tool]
+    args = args_schema(tool, vault)
+    if args is None:
+        return None
+    desc = meta.bank.description if meta.bank is not None else "查询 Aurix 资金预留（本地账本）"
+    return ToolSpec(name=tool, description=f"[只读] {desc}", input_schema=args)
+
+
+ASK_USER = ToolSpec(
+    name="ask_user",
+    description=(
+        "向用户提问澄清（缺收款人、完整户名、金额、付款账户，或有重名时）。一次最多问 2 个问题，"
+        "优先问最关键的。options 会渲染成按钮。调用后本轮结束。"
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "question": {"type": "string"},
+            "options": {"type": ["array", "null"], "items": {"type": "string"}, "maxItems": 6},
+        },
+        "required": ["question", "options"],
+        "additionalProperties": False,
+    },
+)
+
+REPLY = ToolSpec(
+    name="reply",
+    description=(
+        "回答用户（查询结果、解释、建议）。只能使用本轮工具结果和用户原话里出现过的数字；"
+        "余额只能引用本轮 get_balance 的结果。调用后本轮结束。"
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {"text": {"type": "string"}},
+        "required": ["text"],
+        "additionalProperties": False,
+    },
+)
+
+
+def build_tools(
+    vault: RefVault, *, allow_write: bool, reservations: Iterable[str] = ()
+) -> list[ToolSpec]:
+    """本轮暴露给大模型的工具。`allow_write=False` 时不提供 `submit_plan`（计划进行中只读回答）。"""
+    specs = [s for t in READ_TOOLS if (s := read_tool_spec(t, vault)) is not None]
+    specs += [CALC_TOOL, ASK_USER, REPLY]
+    if allow_write:
+        specs.append(submit_plan_spec(vault, reservations))
+    return specs
+
+
+def strip_nulls(value: Any) -> Any:
+    """严格模式下可选字段会以 null 出现：交给校验前去掉。"""
+    if isinstance(value, dict):
+        return {k: strip_nulls(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [strip_nulls(v) for v in value]
+    return value

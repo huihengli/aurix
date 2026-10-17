@@ -1,0 +1,523 @@
+"""一个会话的编排（`docs/Agent详细设计.md` §3）：
+
+    用户消息 → ingress（规范化 · 号码换成引用 · 验证码打码 · 注入/反诈检测 · 熔断）
+             → router（算了 / 继续 / 转人工 / 新请求）
+             → agent_loop（大模型 ⇄ tool_gateway，只读）
+             → plan_check（校验 · 分级 · 日累计 · 重试禁令）
+             → plan_executor（确定性，无大模型；按需 prepare → 确认执行器）
+             → compose（模板 + 数字溯源 + 状态词白名单 + 引用渲染）→ 回复
+
+不使用 LangGraph：确认的"中断"由确认执行器的长轮询承担，计划状态（`PlanRun`）由本模块保存；
+执行器是普通的协程，计划进行中用户还可以发消息（"算了"中断，其它问题只读回答）。
+
+一个 `trace_id` 贯穿一轮：用户原话 → ingress → 大模型调用 → 工具网关 → 计划与校验 → 分级与日累计
+→ 确认 → 澜台 `request_id` / `operation_id` → 回复（`audit.trace(trace_id)` 可回放）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import secrets
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Any
+
+from aurix_agent.audit import AuditEvent, AuditLog, new_trace_id, trace_scope
+from aurix_agent.audit.witness import AuditWitness
+from aurix_agent.bank import BankClient, BankError
+from aurix_agent.compose.grounding import Evidence, check_reply, feedback
+from aurix_agent.compose.templates import (
+    AUTH_TEXT,
+    GROUNDING_FALLBACK,
+    HANDOFF_TEXT,
+    LOCKED_TEXT,
+    PLAN_CANCELLED_TEXT,
+    node_line,
+    plan_header,
+)
+from aurix_agent.confirm_client import ConfirmClient
+from aurix_agent.graph.gateway import ToolGateway
+from aurix_agent.graph.loop import AgentLoop, LoopResult, PlanCheck
+from aurix_agent.graph.router import Route, classify, reasserts
+from aurix_agent.graph.runner import PlanExecutor, plan_id
+from aurix_agent.graph.state import (
+    NodeStatus,
+    PlanRun,
+    PlanStatus,
+    SessionState,
+    SuspendReason,
+    Turn,
+)
+from aurix_agent.graph.tools import strip_nulls
+from aurix_agent.ingress.fraud import FRAUD_NOTICE, detect_fraud
+from aurix_agent.ingress.guard import scan_user_text
+from aurix_agent.ingress.pipeline import ingest_text
+from aurix_agent.llm import LLMClient
+from aurix_agent.plan import PlanIssue, PlanSchemaError, parse_plan, validate_plan
+from aurix_agent.policy import BreakerEvent, IntentFingerprint, tool_meta
+from aurix_agent.provenance import ProvenanceContext, extract_amounts
+from aurix_agent.refs import RefResolutionError, RefSource, RefVault, render_text, resolve_tool_args
+from aurix_agent.reserve import ReservationLedger
+from aurix_common.clock import Clock
+
+log = logging.getLogger(__name__)
+
+HandoffSink = Callable[[dict[str, Any]], None]
+
+
+@dataclass
+class Reply:
+    """一轮的回复。`text` 已渲染（引用编号还原为尾号形式，不含完整号码）。"""
+
+    text: str
+    trace_id: str
+    kind: str = "reply"  # reply / ask / plan / final / locked / auth / handoff / error
+    options: list[str] = field(default_factory=list)
+    notices: list[str] = field(default_factory=list)
+    plan: dict[str, Any] | None = None
+    anchor: dict[str, Any] | None = None
+
+
+@dataclass
+class _PlanStart:
+    run: PlanRun
+    notices: list[str]
+    user_text: str  # 本轮用户原话（"继续"时与发起计划的那句不同）
+
+
+class Session:
+    def __init__(
+        self,
+        session_id: str,
+        user_id: str,
+        *,
+        clock: Clock,
+        bank: BankClient,
+        confirm: ConfirmClient,
+        llm: LLMClient,
+        audit: AuditLog,
+        ledger: ReservationLedger,
+        witness: AuditWitness | None = None,
+        vault: RefVault | None = None,
+        explain: bool = True,
+        clock_sync: Callable[[], Awaitable[Any]] | None = None,
+        on_handoff: HandoffSink | None = None,
+    ) -> None:
+        self.state = SessionState(
+            session_id=session_id,
+            user_id=user_id,
+            clock=clock,
+            vault=vault or RefVault(clock),
+            ids=bank.ids,
+            pending=bank.pending,
+            provenance=ProvenanceContext(bank.ids),
+            ledger=ledger,
+        )
+        self.bank = bank
+        self.confirm = confirm
+        self.audit = audit
+        self.witness = witness
+        self.explain = explain
+        self._clock_sync = clock_sync
+        self._on_handoff = on_handoff
+        self.gateway = ToolGateway(self.state, bank, audit)
+        self.executor = PlanExecutor(
+            state=self.state,
+            bank=bank,
+            confirm=confirm,
+            gateway=self.gateway,
+            audit=audit,
+            witness=witness,
+        )
+        self.loop = AgentLoop(
+            state=self.state,
+            llm=llm,
+            gateway=self.gateway,
+            audit=audit,
+            check_plan=self._check_plan,
+        )
+        self.outbox: list[str] = []
+        self._lock = asyncio.Lock()
+        self._turn_text = ""
+
+    # ======================================================================
+    # 一轮对话
+    # ======================================================================
+
+    async def handle(self, text: str) -> Reply:
+        await self._sync_clock()
+        await self.sync_events()
+        async with self._lock:
+            step = await self._turn(text)
+        reply = step if isinstance(step, Reply) else await self._run_plan(step)
+        await self._witness()
+        return reply
+
+    async def _turn(self, text: str) -> Reply | _PlanStart:
+        st = self.state
+        trace = new_trace_id()
+        with trace_scope(trace):
+            st.turn += 1
+            ing = ingest_text(text, st.vault, source=RefSource.USER, turn=st.turn)
+            self._turn_text = ing.text
+            guard = scan_user_text(ing.text)
+            fraud = detect_fraud(ing.text)
+            notices = [*ing.notices, *guard.notices]
+            self.audit.append(AuditEvent.USER_MESSAGE, {"turn": st.turn, "text": ing.text})
+            self.audit.append(
+                AuditEvent.INGRESS,
+                {
+                    "refs": [r.id for r in ing.refs],
+                    "new_refs": [r.id for r in ing.new_refs],
+                    "superseded": [r.id for r in ing.superseded],
+                    "otp_detected": ing.otp_detected,
+                    "guard": guard.as_dict(),
+                    "fraud": fraud.as_dict(),
+                },
+            )
+            if guard.injected:
+                await self._breaker(BreakerEvent.INJECTION)
+            if fraud.suspected:
+                st.fraud_suspected = True
+                notices.append(FRAUD_NOTICE)
+                await self._breaker(BreakerEvent.FRAUD_SCRIPT)
+            st.provenance.observe_user_text(ing.text, st.turn)
+
+            if st.cb.locked:
+                return self._finish_turn(ing.text, self._locked_text(), trace, "locked", notices)
+            try:
+                await self.gateway.bootstrap()
+            except BankError:
+                return self._finish_turn(ing.text, AUTH_TEXT, trace, "auth", notices)
+
+            run = st.active_run
+            route = classify(ing.text, run)
+            if route is Route.HANDOFF:
+                ticket = self._handoff("user_request", trace)
+                return self._finish_turn(
+                    ing.text, HANDOFF_TEXT.format(ticket=ticket), trace, "handoff", notices
+                )
+            if route is Route.CANCEL and run is not None:
+                await self.executor.cancel(run)
+                if run.status.terminal:
+                    self._close_run(run)
+                return self._finish_turn(ing.text, PLAN_CANCELLED_TEXT, trace, "final", notices)
+            if route is Route.CONTINUE and run is not None:
+                return _PlanStart(run, notices, ing.text)
+
+            evidence = self._evidence(ing.text)
+            result = await self.loop.run(
+                ing.text, allow_write=not st.plan_busy(), evidence=evidence
+            )
+            if result.kind == "plan" and result.validated is not None:
+                run = PlanRun(result.validated, trace_id=trace, turn=st.turn, user_text=ing.text)
+                st.active_run = run
+                self.audit.append(AuditEvent.PLAN_VALIDATED, result.validated.audit_view())
+                return _PlanStart(run, notices, ing.text)
+            if result.kind in ("reply", "ask"):
+                text_out = await self._grounded(result, ing.text)
+            else:
+                text_out = result.text
+            kind = "error" if result.kind == "fail" else result.kind
+            return self._finish_turn(
+                ing.text, text_out, trace, kind, notices, options=result.options
+            )
+
+    async def _run_plan(self, start: _PlanStart) -> Reply:
+        run = start.run
+        with trace_scope(run.trace_id):
+            await self.executor.execute(run)
+            text = self._report_text(run)
+            if self.explain and run.nodes:
+                extra = await self._explanation(run)
+                if extra:
+                    text = f"{text}\n{extra}"
+            if run.status.terminal:
+                self._close_run(run)
+            reply = self._finish_turn(start.user_text, text, run.trace_id, "plan", start.notices)
+            reply.plan = run.report()
+            reply.anchor = self.witness.anchor() if self.witness is not None else None
+            if reply.anchor and reply.anchor.get("checkpoint_hash"):
+                reply.text += "\n" + _anchor_line(reply.anchor)
+            return reply
+
+    # ======================================================================
+    # 计划校验（plan_check）
+    # ======================================================================
+
+    async def _check_plan(self, raw: Mapping[str, Any]) -> PlanCheck:
+        st = self.state
+        try:
+            plan = parse_plan(strip_nulls(dict(raw)), plan_id=plan_id(), turn=st.turn)
+        except PlanSchemaError as e:
+            return PlanCheck(None, [PlanIssue("PLAN_SCHEMA", m) for m in e.errors[:5]])
+        self.audit.append(
+            AuditEvent.PLAN_SUBMITTED,
+            {"plan_id": plan.plan_id, "nodes": [n.model_dump(by_alias=True) for n in plan.nodes]},
+        )
+        tools = [n.tool for n in plan.nodes]
+        try:
+            await self.gateway.ensure_facts_for(tools, [n.args for n in plan.nodes])
+            if any(
+                (m := tool_meta(t)) is not None and (m.counts_daily_cumulative or m.money_fields)
+                for t in tools
+            ):
+                await self.gateway.refresh_daily_facts()
+        except BankError as e:
+            return PlanCheck(None, [PlanIssue(e.code, "查询银行数据失败，暂时无法校验计划")])
+        result = validate_plan(plan, st.plan_context())
+        banned = [i for i in result.issues if i.code == "RETRY_BANNED"]
+        if banned and self._lift_bans(plan.nodes):
+            result = validate_plan(plan, st.plan_context())
+        if result.ok and result.plan is not None:
+            if result.plan.cumulative is not None:
+                self.audit.append(
+                    AuditEvent.POLICY_DECISION,
+                    {"plan_id": plan.plan_id, "cumulative": result.plan.cumulative.as_dict()},
+                )
+            return PlanCheck(result.plan)
+        self.audit.append(
+            AuditEvent.PLAN_REJECTED,
+            {"plan_id": plan.plan_id, "issues": [i.as_dict() for i in result.issues]},
+        )
+        if any(i.code == "RETRY_BANNED" for i in result.issues):
+            await self._breaker(BreakerEvent.RETRY_BANNED)
+        return PlanCheck(None, result.issues)
+
+    def _lift_bans(self, nodes: list[Any]) -> bool:
+        """用户本轮亲自再次提出（原话里有再次请求，且说出同样的金额 / 户名）才解除可解除的禁令。"""
+        st, text = self.state, self._turn_text
+        if not reasserts(text):
+            return False
+        amounts = {m.value for m in extract_amounts(text)}
+        lifted = 0
+        for n in nodes:
+            meta = tool_meta(n.tool)
+            if meta is None or not meta.is_write:
+                continue
+            try:
+                args = resolve_tool_args(n.tool, n.args, st.vault).args
+            except RefResolutionError:
+                continue
+            fp = IntentFingerprint.of(n.tool, args)
+            if fp.amount is not None and fp.amount not in amounts:
+                continue
+            if fp.amount is None and (fp.name is None or fp.name not in text):
+                continue
+            lifted += st.retry_ban.lift_by_user(fp, st.turn)
+        if lifted:
+            self.audit.append(AuditEvent.RETRY_BAN, {"lifted_by_user": lifted, "turn": st.turn})
+        return lifted > 0
+
+    # ======================================================================
+    # 事件同步：执行器不可用时，用户在澜台确认中心处理后推进计划
+    # ======================================================================
+
+    async def sync_events(self) -> list[str]:
+        st = self.state
+        run = st.active_run
+        if (
+            run is None
+            or run.status is not PlanStatus.SUSPENDED
+            or run.suspend_reason is not SuspendReason.EXECUTOR_UNAVAILABLE
+        ):
+            return []
+        waiting = {
+            nr.operation_id
+            for nr in run.nodes.values()
+            if nr.status is NodeStatus.AWAIT_BANK_UI and nr.operation_id
+        }
+        if not waiting:
+            return []
+        finished: set[str] = set()
+        try:
+            for _ in range(20):
+                page = await self.bank.call(
+                    "get_events", {"after_id": st.event_cursor, "limit": 200, "types": "operation"}
+                )
+                data = page.data if isinstance(page.data, dict) else {}
+                for ev in data.get("items") or []:
+                    d = ev.get("data") if isinstance(ev, dict) else None
+                    if isinstance(d, dict) and d.get("operation_id") in waiting:
+                        if d.get("status") not in ("PREPARED", "OTP_PENDING", "OTP_VERIFIED"):
+                            finished.add(str(d["operation_id"]))
+                nxt = data.get("next_after_id")
+                if isinstance(nxt, int):
+                    st.event_cursor = nxt
+                if not data.get("has_more"):
+                    break
+        except BankError as e:
+            log.warning("事件同步失败：%s", e.code)
+            return []
+        if not finished:
+            return []
+        async with self._lock:
+            with trace_scope(run.trace_id):
+                self.audit.append(AuditEvent.OPERATION, {"synced_from_events": sorted(finished)})
+                if await self.executor.sync_from_bank(run, finished):
+                    await self.executor.execute(run)
+                message = self._report_text(run)
+                if run.status.terminal:
+                    self._close_run(run)
+                self.audit.append(AuditEvent.REPLY, {"proactive": True, "text": message})
+        rendered = render_text(message, st.vault).text
+        self.outbox.append(rendered)
+        return [rendered]
+
+    # ======================================================================
+    # 回复
+    # ======================================================================
+
+    def _evidence(self, user_text: str) -> Evidence:
+        ev = Evidence()
+        ev.add_text(user_text)
+        for t in self.state.history:
+            ev.add_text(t.user)
+        ev.add_data([self.state.accounts, self.state.payees, self.state.cards])
+        ev.add_text(self.state.clock.now().date().isoformat())
+        return ev
+
+    async def _grounded(self, result: LoopResult, user_text: str) -> str:
+        draft = result.text.strip()
+        issues = check_reply(draft, result.evidence, success_allowed=False)
+        if not issues:
+            return draft
+        self.audit.append(AuditEvent.REPLY, {"grounding": [i.describe() for i in issues]})
+        retry = await self.loop.rewrite(result, draft, feedback(issues))
+        if retry and not check_reply(retry, result.evidence, success_allowed=False):
+            return retry.strip()
+        return GROUNDING_FALLBACK
+
+    async def _explanation(self, run: PlanRun) -> str | None:
+        report = run.report()
+        text = await self.loop.explain(report, run.user_text)
+        if not text:
+            return None
+        ev = Evidence()
+        ev.add_data(report)
+        ev.add_text(run.user_text)
+        executed = any(nr.status is NodeStatus.DONE for nr in run.nodes.values())
+        if check_reply(text, ev, success_allowed=executed):
+            return None  # 解释没通过溯源就不要了，模板已经说清楚结果
+        return text
+
+    def _report_text(self, run: PlanRun) -> str:
+        rejected = run.approval_outcome in ("CANCELLED", "user_dismissed") and not any(
+            nr.status is NodeStatus.DONE for nr in run.nodes.values()
+        )
+        lines = [plan_header(run.status.value, rejected)]
+        for nr in run.nodes.values():
+            lines.append(
+                node_line(
+                    tool=nr.tool,
+                    status=nr.status.value,
+                    display=nr.display,
+                    code=nr.code,
+                    message=nr.message,
+                    changed=nr.changed,
+                    confirm_url=nr.confirm_url,
+                    result_ref=str((nr.result or {}).get("transaction_id") or "") or None,
+                )
+            )
+        if run.status is PlanStatus.SUSPENDED:
+            if run.suspend_reason is SuspendReason.AUTH:
+                lines.append(AUTH_TEXT)
+            elif not any(nr.status is NodeStatus.AWAIT_BANK_UI for nr in run.nodes.values()):
+                lines.append("确认服务暂时不可用，计划已暂停；稍后对我说「继续」即可恢复。")
+        if run.status is PlanStatus.HANDED_OFF:
+            lines.append(self._locked_text())
+        return "\n".join(lines)
+
+    def _finish_turn(
+        self,
+        user_text: str,
+        text: str,
+        trace: str,
+        kind: str,
+        notices: list[str],
+        *,
+        options: list[str] | None = None,
+    ) -> Reply:
+        rendered = render_text(text, self.state.vault)
+        body = "\n".join([*dict.fromkeys(notices), rendered.text]) if notices else rendered.text
+        self.state.history.append(Turn(user=user_text, assistant=text))
+        self.audit.append(
+            AuditEvent.REPLY,
+            {
+                "kind": kind,
+                "text": rendered.text,
+                "anomalies": [a.value for a in rendered.anomalies],
+            },
+            trace_id=trace,
+        )
+        return Reply(body, trace, kind, options or [], list(dict.fromkeys(notices)))
+
+    async def _witness(self) -> None:
+        """每轮结束请执行器见证审计链头；执行器不可用时下次再补。"""
+        if self.witness is not None:
+            await self.witness.witness_now()
+
+    def _close_run(self, run: PlanRun) -> None:
+        if self.state.active_run is run:
+            self.state.active_run = None
+        self.state.last_run = run
+
+    # ======================================================================
+    # 熔断、人工接管、时钟
+    # ======================================================================
+
+    async def _breaker(self, event: BreakerEvent) -> None:
+        was_locked = self.state.cb.locked
+        level = self.state.cb.record(event)
+        self.audit.append(AuditEvent.BREAKER, {"event": event, "level": level.name})
+        if self.state.cb.locked and not was_locked:
+            await self.confirm.lock_session(
+                self.state.session_id, f"runtime breaker: {event.value}"
+            )
+
+    def _locked_text(self) -> str:
+        if self.state.handoff_ticket is None:
+            self._handoff("breaker_locked", None)
+        return LOCKED_TEXT
+
+    def _handoff(self, reason: str, trace: str | None) -> str:
+        """人工接管工单：只含编号、原因、trace 与计划摘要（不含号码原文）。"""
+        ticket = self.state.handoff_ticket or "hdf_" + secrets.token_hex(4)
+        self.state.handoff_ticket = ticket
+        run = self.state.active_run or self.state.last_run
+        record = {
+            "ticket": ticket,
+            "session_id": self.state.session_id,
+            "reason": reason,
+            "trace_id": trace,
+            "breaker_level": self.state.cb.level().name,
+            "plan": run.report() if run is not None else None,
+        }
+        self.audit.append(AuditEvent.HANDOFF, record)
+        if self._on_handoff is not None:
+            self._on_handoff(record)
+        return ticket
+
+    async def _sync_clock(self) -> None:
+        if self._clock_sync is None:
+            return
+        try:
+            await self._clock_sync()
+        except BankError as e:
+            log.warning("银行时钟同步失败：%s", e.code)
+
+    # ======================================================================
+    # 只读视图
+    # ======================================================================
+
+    def aurix_available(self, account_id: str) -> Decimal | None:
+        bank = self.state.balances.get(account_id)
+        return None if bank is None else self.state.ledger.aurix_available(account_id, bank)
+
+
+def _anchor_line(anchor: Mapping[str, Any]) -> str:
+    key = str(anchor.get("executor_key_id") or "")[:16]
+    cp = str(anchor.get("checkpoint_hash") or "")[:16]
+    return f"审计锚点：执行器公钥指纹 {key}…，检查点 {cp}…（可在审计回放页核对）"

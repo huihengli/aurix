@@ -68,6 +68,7 @@ class AuditEvent(StrEnum):
     RESERVATION = "reservation"
     BREAKER = "breaker"
     RETRY_BAN = "retry_ban"
+    HANDOFF = "handoff"
     REPLY = "reply"
 
 

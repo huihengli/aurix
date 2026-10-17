@@ -1,0 +1,240 @@
+"""`agent_loop`（`docs/Agent详细设计.md` §3.1）：大模型带工具循环。
+
+只能调用只读工具与 4 个控制工具（`ask_user` / `reply` / `submit_plan` / `calc`），最多 8 步。
+- `submit_plan` 交给计划校验；不通过时把结构化错误交还大模型重写，最多 2 次，
+  仍失败就转为向用户澄清，**不猜**。重试禁令、反诈挂起、熔断这类结论重写也没用，直接按模板答复；
+- 大模型调用失败重试 1 次，仍失败就降级：不在没有大模型的情况下猜测意图执行任何写操作。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from aurix_agent.audit import AuditEvent, AuditLog
+from aurix_agent.compose.grounding import Evidence
+from aurix_agent.compose.templates import CLARIFY_PREFIX, LLM_DOWN_TEXT, LOOP_EXHAUSTED_TEXT
+from aurix_agent.graph.context import history_messages, system_message
+from aurix_agent.graph.gateway import ToolGateway, error_content
+from aurix_agent.graph.state import SessionState
+from aurix_agent.graph.tools import build_tools, strip_nulls
+from aurix_agent.llm import LLMClient, LLMError, LLMRequest, LLMResponse, Message, ToolCall
+from aurix_agent.plan import PlanIssue, ValidatedPlan
+from aurix_agent.provenance import CalcError, run_calc
+from aurix_agent.provenance.calc import (
+    CalcResult,
+    SplitResult,
+    evaluate,
+    split_by_ratio,
+    split_even,
+)
+
+log = logging.getLogger(__name__)
+
+MAX_STEPS = 8
+MAX_PLAN_REWRITES = 2
+# 这些结论大模型重写也改变不了：直接告诉用户
+FINAL_ISSUES: Mapping[str, str] = {
+    "RETRY_BANNED": "这个操作之前被拦截或被你拒绝过，按规则不能换个方式再试。",
+    "FRAUD_SUSPECTED": "本次对话出现了疑似诈骗话术，转账、支付和添加收款人已暂停。",
+    "BREAKER_BLOCKED": "近期异常较多，暂时只能办理查询和冻结、关闭开关等保护性操作。",
+}
+
+
+@dataclass
+class PlanCheck:
+    validated: ValidatedPlan | None
+    issues: list[PlanIssue] = field(default_factory=list)
+
+
+PlanChecker = Callable[[Mapping[str, Any]], Awaitable[PlanCheck]]
+
+
+@dataclass
+class LoopResult:
+    kind: Literal["reply", "ask", "plan", "final", "fail"]
+    text: str = ""
+    options: list[str] = field(default_factory=list)
+    validated: ValidatedPlan | None = None
+    evidence: Evidence = field(default_factory=Evidence)
+    messages: list[Message] = field(default_factory=list)
+    system: str = ""
+
+
+class AgentLoop:
+    def __init__(
+        self,
+        *,
+        state: SessionState,
+        llm: LLMClient,
+        gateway: ToolGateway,
+        audit: AuditLog,
+        check_plan: PlanChecker,
+    ) -> None:
+        self.state = state
+        self.llm = llm
+        self.gateway = gateway
+        self.audit = audit
+        self.check_plan = check_plan
+
+    async def complete(self, request: LLMRequest) -> LLMResponse | None:
+        """调一次大模型，失败重试 1 次。仍失败返回 None。"""
+        for attempt in (1, 2):
+            try:
+                resp = await self.llm.complete(request)
+            except LLMError as e:
+                log.warning("大模型调用失败（第 %d 次）：%s", attempt, e)
+                continue
+            self.audit.append(
+                AuditEvent.LLM_CALL,
+                {
+                    "tools": [t.name for t in request.tools],
+                    "stop": resp.stop_reason,
+                    "calls": [{"name": c.name, "args": c.arguments} for c in resp.tool_calls],
+                    "text": resp.content[:500],
+                    "usage": resp.usage.model_dump(),
+                },
+            )
+            return resp
+        self.audit.append(AuditEvent.LLM_CALL, {"error": "LLM_UNAVAILABLE"})
+        return None
+
+    async def run(self, user_text: str, *, allow_write: bool, evidence: Evidence) -> LoopResult:
+        system = system_message(self.state, allow_write=allow_write)
+        tools = build_tools(
+            self.state.vault,
+            allow_write=allow_write,
+            reservations=self.state.reservation_ids_seen,
+        )
+        messages = [*history_messages(self.state), Message(role="user", content=user_text)]
+        rejections = 0
+        last_issues: list[PlanIssue] = []
+
+        def done(kind: Literal["reply", "ask", "plan", "final", "fail"], **kw: Any) -> LoopResult:
+            return LoopResult(kind, evidence=evidence, messages=messages, system=system, **kw)
+
+        for _ in range(MAX_STEPS):
+            resp = await self.complete(LLMRequest(system=system, messages=messages, tools=tools))
+            if resp is None:
+                return done("fail", text=LLM_DOWN_TEXT)
+            if not resp.tool_calls:
+                return done("reply", text=resp.content)
+            messages.append(
+                Message(role="assistant", content=resp.content, tool_calls=resp.tool_calls)
+            )
+            for call in resp.tool_calls:
+                args = strip_nulls(call.arguments)
+                if call.name == "reply":
+                    return done("reply", text=str(args.get("text", "")))
+                if call.name == "ask_user":
+                    opts = args.get("options")
+                    options = [str(o) for o in opts] if isinstance(opts, list) else []
+                    return done("ask", text=str(args.get("question", "")), options=options[:6])
+                if call.name == "submit_plan":
+                    if not allow_write:
+                        messages.append(
+                            _tool(
+                                call,
+                                error_content(
+                                    "submit_plan", "PLAN_BUSY", "当前有计划在进行中，只能查询和回答"
+                                ),
+                            )
+                        )
+                        continue
+                    check = await self.check_plan(args)
+                    if check.validated is not None:
+                        return done("plan", validated=check.validated)
+                    final = [i for i in check.issues if i.code in FINAL_ISSUES]
+                    if final:
+                        text = "\n".join(dict.fromkeys(FINAL_ISSUES[i.code] for i in final))
+                        detail = next((i.message for i in final if i.code == "RETRY_BANNED"), "")
+                        return done("final", text=f"{text}\n{detail}".strip())
+                    rejections += 1
+                    last_issues = check.issues
+                    if rejections > MAX_PLAN_REWRITES:
+                        return done("ask", text=_clarify(last_issues))
+                    payload = [i.as_dict() for i in check.issues]
+                    messages.append(
+                        _tool(
+                            call,
+                            error_content(
+                                "submit_plan",
+                                "PLAN_REJECTED",
+                                "计划校验未通过，请修改后重新提交或向用户澄清",
+                                {"issues": payload},
+                            ),
+                        )
+                    )
+                    continue
+                if call.name == "calc":
+                    messages.append(_tool(call, self._calc(args, evidence)))
+                    continue
+                outcome = await self.gateway.call(call.name, args)
+                if outcome.ok:
+                    evidence.add_data(outcome.data)
+                messages.append(_tool(call, outcome.content))
+        return done("final", text=LOOP_EXHAUSTED_TEXT)
+
+    def _calc(self, args: Mapping[str, Any], evidence: Evidence) -> str:
+        try:
+            out = run_calc(args)
+        except CalcError as e:
+            return error_content("calc", "CALC_INVALID", str(e))
+        result = _calc_result(args)
+        if result is not None:
+            self.state.provenance.observe_calc(result)
+        evidence.add_data(out)
+        self.audit.append(AuditEvent.TOOL_CALL, {"tool": "calc", "args": dict(args), "result": out})
+        return json.dumps(out, ensure_ascii=False)
+
+    async def rewrite(self, result: LoopResult, draft: str, feedback: str) -> str | None:
+        """回复没通过数字溯源：带着差异让大模型重写一次（不给工具）。"""
+        messages = [
+            *result.messages,
+            Message(role="assistant", content=draft),
+            Message(role="user", content=f"（系统校验）{feedback}"),
+        ]
+        resp = await self.complete(LLMRequest(system=result.system, messages=messages, tools=[]))
+        return resp.content if resp is not None and not resp.tool_calls else None
+
+    async def explain(self, report: Mapping[str, Any], user_text: str) -> str | None:
+        """计划结果的补充说明（可选）：状态句已由模板给出，这里只补充解释与建议。"""
+        system = (
+            "你是 Aurix 银行助手。下面是一次办理的执行报告（JSON），"
+            "每一步的结论已经用模板告诉用户了。"
+            "请用一两句中文补充说明或建议（例如拦截原因的含义、下一步可以怎么做），"
+            "不要重复每一步的状态，"
+            "不要编造报告里没有的数字，报告里状态不是 DONE 的步骤不要说成功。"
+        )
+        content = f"用户原话：{user_text}\n执行报告：{json.dumps(report, ensure_ascii=False)}"
+        resp = await self.complete(
+            LLMRequest(system=system, messages=[Message(role="user", content=content)], tools=[])
+        )
+        return resp.content.strip() if resp is not None and resp.content.strip() else None
+
+
+def _tool(call: ToolCall, content: str) -> Message:
+    return Message(role="tool", content=content, tool_call_id=call.id)
+
+
+def _calc_result(args: Mapping[str, Any]) -> CalcResult | SplitResult | None:
+    """与 run_calc 同样的计算，取结构化结果登记为金额来源（AA、按比例、合计都可以作扣款金额）。"""
+    try:
+        op = args.get("op", "eval")
+        if op == "eval":
+            return evaluate(str(args.get("expression", "")))
+        if op == "split" and isinstance(args.get("n"), int):
+            return split_even(str(args.get("total", "")), int(args["n"]))
+        if op == "split_ratio" and isinstance(args.get("weights"), list):
+            return split_by_ratio(str(args.get("total", "")), args["weights"])
+    except CalcError:
+        return None
+    return None
+
+
+def _clarify(issues: list[PlanIssue]) -> str:
+    msgs = list(dict.fromkeys(i.message for i in issues))[:2]
+    return CLARIFY_PREFIX + "；".join(msgs)
