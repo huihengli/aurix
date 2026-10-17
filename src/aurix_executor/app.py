@@ -334,9 +334,14 @@ def create_app(
             body = LockBody.model_validate(await request.json())
         except (ValidationError, ValueError):
             body = LockBody()
-        state.breaker.lock(session_id, body.reason or "运行时要求锁定")
+        reason = body.reason or "运行时要求锁定"
+        state.breaker.lock(session_id, reason)
+        # 同时锁住这次授权（取自通道密钥绑定，不信运行时自报）：换会话编号也弹不出确认框
+        state.breaker.lock_grant(binding.grant_id, reason)
         await state.bank.drain()
-        return JSONResponse({"session_id": session_id, "locked": True})
+        return JSONResponse(
+            {"session_id": session_id, "grant_id": binding.grant_id, "locked": True}
+        )
 
     # ---------------- 确认 UI 通道 ----------------
 

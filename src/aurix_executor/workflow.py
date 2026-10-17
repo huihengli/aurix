@@ -182,6 +182,7 @@ class ConfirmationManager:
         self._by_op: dict[str, ConfirmationSession] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         breaker.add_listener(self._on_locked)
+        breaker.add_grant_listener(self._on_grant_locked)
 
     # ---------------- 运行时 → 执行器 ----------------
 
@@ -217,7 +218,7 @@ class ConfirmationManager:
         )
         async with session.lock:
             # P4：会话已锁定 → 释放操作，不弹框
-            if self._breaker.is_locked(req.session_id):
+            if self._breaker.is_locked(req.session_id, req.grant_id):
                 self._precheck_audit(session, "P4", passed=False)
                 await self._best_effort_reject(session)
                 self._close(session, OutcomeStatus.SESSION_LOCKED, error=error_of("SESSION_LOCKED"))
@@ -253,6 +254,17 @@ class ConfirmationManager:
         task = asyncio.get_running_loop().create_task(self.release_session(session_id))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    def _on_grant_locked(self, grant_id: str, reason: str) -> None:
+        """授权被锁定：释放该授权下所有会话的操作。"""
+        self._audit.append("grant_locked", grant_id=grant_id, reason=reason)
+        sessions = {
+            s.request.session_id for s in self._by_id.values() if s.request.grant_id == grant_id
+        }
+        for sid in sessions:
+            task = asyncio.get_running_loop().create_task(self.release_session(sid))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
 
     async def release_session(self, session_id: str) -> None:
         """reject 本会话所有未终态的操作并关框，写回 SESSION_LOCKED。"""
