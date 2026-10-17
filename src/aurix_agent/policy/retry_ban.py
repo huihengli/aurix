@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -217,6 +218,23 @@ class RetryBanLedger:
             )
             for d in payload
         ]
+
+    def blocked_payload(self) -> list[dict[str, Any]]:
+        """拦截类禁令（永不解除）：跨会话共享给同一用户。"""
+        return [d for d in self.to_payload() if d["reason"] == BanReason.BLOCKED.value]
+
+    def merge_payload(self, payload: list[dict[str, Any]]) -> int:
+        """并入别处的禁令（按内容去重，轮次不参与比较）。返回新增条数。"""
+
+        def key(d: dict[str, Any]) -> str:
+            return json.dumps({k: v for k, v in d.items() if k != "turn"}, sort_keys=True)
+
+        known = {key(d) for d in self.to_payload()}
+        fresh = [d for d in payload if key(d) not in known]
+        if fresh:
+            current = self.to_payload()
+            self.load_payload([*current, *fresh])
+        return len(fresh)
 
     def lift_by_user(self, fp: IntentFingerprint, turn: int) -> int:
         """用户在之后的轮次里**亲自**再次提出（由 router 判定）：解除可解除的禁令。
