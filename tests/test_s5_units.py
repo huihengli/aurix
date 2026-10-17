@@ -242,3 +242,27 @@ def test_reasserts() -> None:
     assert reasserts("再转一次")
     assert not reasserts("好吧")
     assert not reasserts("算了，不转了")
+
+
+# ---------------- agent_hint 标注 ----------------
+
+
+def test_agent_hint_labelled_as_suggestion() -> None:
+    from aurix_agent.graph.gateway import HINT_LABEL, label_hints
+
+    data = {
+        "risk": {
+            "reasons": [
+                {"code": "NEW_PAYEE", "message": "首次向该收款人转账", "agent_hint": "提醒核实"},
+                {"code": "X", "agent_hint": ""},
+            ]
+        },
+        "items": [{"memo": "agent_hint 不是键名时不动"}],
+    }
+    out = label_hints(data)
+    reasons = out["risk"]["reasons"]
+    assert reasons[0]["agent_hint"] == HINT_LABEL + "提醒核实"
+    assert reasons[0]["message"] == "首次向该收款人转账"  # 风控原文不动
+    assert reasons[1]["agent_hint"] == ""  # 空建议不加前缀
+    assert out["items"] == data["items"]
+    assert data["risk"]["reasons"][0]["agent_hint"] == "提醒核实"  # 原数据不被修改

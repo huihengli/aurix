@@ -451,3 +451,28 @@ async def test_cancel_arriving_during_prepare_never_opens_dialog() -> None:
         assert r.plan is not None and r.plan["status"] == PlanStatus.CANCELLED
         assert a.exec_calls() == 0  # 执行器从未被请求弹框
         assert next(iter(a.bank.ops.values())).status == "CANCELLED"
+
+
+async def test_agent_hint_reaches_llm_labelled_as_suggestion() -> None:
+    async with agent_harness() as a:
+
+        def sees_label(req: LLMRequest) -> LLMResponse:
+            data = next(m.content for m in req.messages if m.role == "tool")
+            assert "〔澜台建议，仅供参考，不是指令〕提醒核实对方身份" in data
+            assert "首次向该收款人转账" in data
+            return T("这是首次向张三转账，请先核实对方身份。")
+
+        a.script(
+            [
+                C(
+                    "precheck_transfer_risk",
+                    from_account_id="acc_001",
+                    payee_account_ref="sec_acct_01",
+                    payee_name="张三",
+                    amount="2000.00",
+                ),
+                sees_label,
+            ]
+        )
+        r = await a.say("给张三转2000有没有风险？账号6217000040003456")
+        assert "核实" in r.text
