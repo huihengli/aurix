@@ -137,7 +137,16 @@ SessionState {
 }
 ```
 
-持久化：审计（JSONL 哈希链）与 Aurix 预留账本（SQLite）已落盘；Ref Vault 有加密存储（`refs/store.py`）。会话状态与计划状态（`graph/state.py` 的 `SessionState` / `PlanRun`）S5 先放在运行时内存里，运行时重启后挂起的计划需要用户重新发起；接上持久化留到 S10。
+### 2.1 持久化
+
+审计（JSONL 哈希链）与 Aurix 预留账本（SQLite）各自落盘。会话状态与计划状态（`graph/state.py` 的 `SessionState` / `PlanRun` / `NodeRun`）由 `graph/persist.py` 存在 `DATA_DIR/sessions.sqlite3`，运行时重启后挂起的计划能恢复：
+
+- **加密**：一个会话一行，整份快照 JSON 用 Fernet 加密（`NodeRun.bank_args` 里的号码原文、户名、收款人列表都只在密文里）；Ref Vault 交给 `refs/store.py` 的 `EncryptedVaultStore` 存在同一个库里。两者用同一把 `REF_VAULT_KEY`；未配置时用进程内临时密钥，重启后旧记录无法解密，按不存在处理。
+- **存什么**：轮次与历史（已替换引用）、ID 登记表、待处理操作表（执行器 P1 只认这里的操作）、户名与金额来源、重试禁令、熔断器（窗口内事件与锁定标记，重启不能"洗白"熔断）、账户 / 收款人 / 卡片事实（账户已去掉余额字段）、事件游标、人工工单、当前与上一个计划（`ValidatedPlan` 连同每个节点的决定）。
+- **不存什么**：令牌（Agent 令牌只在 `CredentialStore` 内存里，重启后要重新授权接入；`plan_approval` 的放行凭证也不存）、验证码（入口已打码）、余额（`balances`、日累计基线、查询节点的结果、余额 / 限额类金额来源），恢复后按需重新查询。
+- **何时存**：每轮结束、事件同步后，以及计划执行的关键点（计划确认前、prepare 拿到操作交给执行器前、确认结果写回后、挂起、结束）。落盘失败只记日志，不打断用户已确认的操作。
+- **恢复时收敛**：确认框一律视为已关闭。进行中的计划（`VALIDATED` / `AWAIT_PLAN_APPROVAL` / `RUNNING` / `AWAIT_CONFIRM`）改为挂起（`suspend_reason=interrupted`）：已 prepare 的节点改为 `AWAIT_BANK_UI`（操作还在澜台，事件同步或"继续"按澜台状态推进；执行器还开着原确认框时，"继续"会接回同一个确认会话），尚未 prepare 的节点回到 `PENDING`（同一节点编号 → 同一幂等键，重启前已到达澜台的 prepare 会被幂等重放），查询节点重新查询。需要计划确认、还没有放行凭证且一个节点都没开始的计划，恢复执行时先重新请求计划确认；已有节点开始后凭证丢失，其余直接生效节点逐个走 `agent_action` 确认（只会更严）。
+- **生命周期**：与 Ref Vault 相同，自首次保存起 24 小时（银行时钟）过期；快照绑定 `user_id`，换了用户的授权时删除旧用户的全部快照。运行时首次拿到授权时恢复当前用户所有有未结束计划的会话，事件轮询才能把等澜台确认中心处理的计划推进下去；其它会话在下次访问时按需恢复。
 
 ---
 
@@ -197,6 +206,7 @@ SessionState {
 | `plan_check` | `Session._check_plan`：按需拉取卡片 / 测评 / 商户事实与当日余额、商户支付（`refresh_daily_facts`），再 `validate_plan` |
 | `plan_preview` | `graph/runner.py` `_plan_approval`：≥2 个写节点时弹计划确认框；单个黄色直接生效节点弹 `agent_action` |
 | `plan_executor` | `graph/runner.py` `PlanExecutor`：复核 → prepare（红色带 `step_up`）→ `ensure_enforced` → 预留账本 `track_debit` → 确认执行器 → 结果计入熔断、禁令、账本 |
+| 状态持久化 | `graph/persist.py` `SessionStore`：会话快照与 Ref Vault 加密落盘，`restore_session` 恢复并把进行中的计划收敛为挂起（§2.1）；`runtime/service.py` 启动后首次有授权时 `restore_sessions` |
 | `compose` | `compose/templates.py`（状态句模板）+ `compose/grounding.py`（数字溯源、状态词白名单）+ `refs/render.py`；计划结果的补充说明由大模型写，溯源不过就丢弃 |
 
 ---

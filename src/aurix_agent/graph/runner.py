@@ -10,7 +10,9 @@
 - 确认结果计入熔断器（升到会话锁定时通知执行器锁会话）、重试禁令与预留账本；
 - 执行器不可用时计划挂起，给出澜台确认中心的 `confirm_url`，之后由事件同步推进；
 - 授权失效时挂起，重新授权后用户说"继续"恢复；操作已过期就重新 prepare（视为用户再次确认继续）；
-- 用户说"算了"：关闭确认框、取消本计划所有未终态的操作。
+- 用户说"算了"：关闭确认框、取消本计划所有未终态的操作；
+- 关键状态变化（prepare 拿到操作、交给执行器、挂起、结束）时调用 `checkpoint` 落盘，
+  运行时重启后挂起的计划能恢复（`graph/persist.py`）。
 
 "用户同意"只来自确认框的点击：这里没有任何根据聊天文字放行的分支。
 """
@@ -19,7 +21,7 @@ from __future__ import annotations
 
 import logging
 import secrets
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import date
 from decimal import Decimal
 from typing import Any, Literal
@@ -124,6 +126,7 @@ class PlanExecutor:
         gateway: ToolGateway,
         audit: AuditLog,
         witness: AuditWitness | None = None,
+        checkpoint: Callable[[], None] | None = None,
     ) -> None:
         self.state = state
         self.bank = bank
@@ -132,6 +135,7 @@ class PlanExecutor:
         self.audit = audit
         self.witness = witness
         self._executing: set[str] = set()  # 同一计划不能被两处同时推进（用户"继续"与事件同步）
+        self._checkpoint = checkpoint or (lambda: None)
 
     # ======================================================================
     # 入口
@@ -149,8 +153,13 @@ class PlanExecutor:
                 run.status = PlanStatus.RUNNING
                 self.state.cb.note_write_plan()
             elif run.status is PlanStatus.SUSPENDED:
-                run.status = PlanStatus.RUNNING
                 run.suspend_reason = None
+                if self._approval_missing(run):
+                    # 计划确认没有完成（执行器不可用、重启打断）或放行凭证没有保留：重新请求
+                    if not await self._plan_approval(run):
+                        return
+                    self.state.cb.note_write_plan()
+                run.status = PlanStatus.RUNNING
             await self._run_nodes(run)
         except BankError as e:
             if not e.is_auth_error:
@@ -159,6 +168,7 @@ class PlanExecutor:
         finally:
             self._executing.discard(run.plan_id)
             run.open_confirmation = None
+            self._checkpoint()
             self.audit.append(AuditEvent.OPERATION, {"plan": run.report()})
             if self.witness is not None and (
                 run.status.terminal or run.status is PlanStatus.SUSPENDED
@@ -209,11 +219,21 @@ class PlanExecutor:
     # 计划确认
     # ======================================================================
 
+    @staticmethod
+    def _approval_missing(run: PlanRun) -> bool:
+        """需要计划确认、却还没有放行凭证，且一个节点都没开始：恢复时先补计划确认。
+
+        已有节点开始执行后凭证丢失（重启不保留凭证）时不再补：其余直接生效节点逐个走
+        `agent_action` 确认，prepare 节点照常由用户在确认框里确认，只会更严。
+        """
+        return run.validated.needs_plan_approval and run.plan_token is None and not run.nodes
+
     async def _plan_approval(self, run: PlanRun) -> bool:
         v = run.validated
         if not v.needs_plan_approval:
             return True
         run.status = PlanStatus.AWAIT_PLAN_APPROVAL
+        self._checkpoint()
         steps = [
             self._agent_step(
                 run, v.plan.node(nid), v.decisions[nid], nid, dict(v.decisions[nid].bank_args)
@@ -365,6 +385,7 @@ class PlanExecutor:
     def _suspend(self, run: PlanRun, reason: SuspendReason) -> None:
         run.status = PlanStatus.SUSPENDED
         run.suspend_reason = reason
+        self._checkpoint()
 
     def _opened(self, run: PlanRun, kind: str, cid: str) -> None:
         run.open_confirmation = (kind, cid)
@@ -571,6 +592,7 @@ class PlanExecutor:
             return
         nr.status = NodeStatus.CONFIRMING
         run.status = PlanStatus.AWAIT_CONFIRM
+        self._checkpoint()  # 操作已在澜台：重启后要能找回它（事件同步 / "继续"）
         tier = Tier(nr.tier)
         outcome = await self.confirm.confirm_operation(
             self.state.pending,
@@ -589,6 +611,7 @@ class PlanExecutor:
         if run.status is PlanStatus.AWAIT_CONFIRM:
             run.status = PlanStatus.RUNNING
         await self._apply_outcome(run, nr, outcome)
+        self._checkpoint()
 
     async def _apply_outcome(self, run: PlanRun, nr: NodeRun, outcome: ConfirmationOutcome) -> None:
         self.audit.append(

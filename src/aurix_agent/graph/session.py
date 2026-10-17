@@ -9,6 +9,8 @@
 
 不使用 LangGraph：确认的"中断"由确认执行器的长轮询承担，计划状态（`PlanRun`）由本模块保存；
 执行器是普通的协程，计划进行中用户还可以发消息（"算了"中断，其它问题只读回答）。
+配了 `SessionStore` 时，每轮结束与计划的关键状态变化都把会话快照加密落盘，运行时重启后由
+`restore` 恢复（`graph/persist.py`）。
 
 一个 `trace_id` 贯穿一轮：用户原话 → ingress → 大模型调用 → 工具网关 → 计划与校验 → 分级与日累计
 → 确认 → 澜台 `request_id` / `operation_id` → 回复（`audit.trace(trace_id)` 可回放）。
@@ -32,6 +34,7 @@ from aurix_agent.compose.templates import (
     AUTH_TEXT,
     GROUNDING_FALLBACK,
     HANDOFF_TEXT,
+    INTERRUPTED_TEXT,
     LOCKED_TEXT,
     PLAN_CANCELLED_TEXT,
     node_line,
@@ -40,6 +43,7 @@ from aurix_agent.compose.templates import (
 from aurix_agent.confirm_client import ConfirmClient
 from aurix_agent.graph.gateway import ToolGateway
 from aurix_agent.graph.loop import AgentLoop, LoopResult, PlanCheck
+from aurix_agent.graph.persist import SessionStore, restore_session
 from aurix_agent.graph.router import Route, classify, reasserts
 from aurix_agent.graph.runner import PlanExecutor, plan_id
 from aurix_agent.graph.state import (
@@ -104,6 +108,7 @@ class Session:
         explain: bool = True,
         clock_sync: Callable[[], Awaitable[Any]] | None = None,
         on_handoff: HandoffSink | None = None,
+        store: SessionStore | None = None,
     ) -> None:
         self.state = SessionState(
             session_id=session_id,
@@ -122,6 +127,7 @@ class Session:
         self.explain = explain
         self._clock_sync = clock_sync
         self._on_handoff = on_handoff
+        self._store = store
         self.gateway = ToolGateway(self.state, bank, audit)
         self.executor = PlanExecutor(
             state=self.state,
@@ -130,6 +136,7 @@ class Session:
             gateway=self.gateway,
             audit=audit,
             witness=witness,
+            checkpoint=self.save,
         )
         self.loop = AgentLoop(
             state=self.state,
@@ -143,6 +150,30 @@ class Session:
         self._turn_text = ""
 
     # ======================================================================
+    # 持久化
+    # ======================================================================
+
+    def save(self) -> None:
+        """把会话快照加密落盘。失败只记日志：不能因为落盘失败打断用户已确认的操作。"""
+        if self._store is None:
+            return
+        try:
+            self._store.save(self.state)
+        except Exception:
+            log.exception("会话状态保存失败")
+
+    def restore(self, payload: dict[str, Any]) -> None:
+        """从快照恢复（Ref Vault 已在构造时传入）。进行中的计划收敛为挂起。"""
+        restore_session(self.state, payload)
+        run = self.state.active_run
+        if run is not None:
+            self.audit.append(
+                AuditEvent.OPERATION,
+                {"restored": True, "plan": run.report()},
+                trace_id=run.trace_id,
+            )
+
+    # ======================================================================
     # 一轮对话
     # ======================================================================
 
@@ -152,6 +183,7 @@ class Session:
         async with self._lock:
             step = await self._turn(text)
         reply = step if isinstance(step, Reply) else await self._run_plan(step)
+        self.save()
         await self._witness()
         return reply
 
@@ -321,7 +353,8 @@ class Session:
         if (
             run is None
             or run.status is not PlanStatus.SUSPENDED
-            or run.suspend_reason is not SuspendReason.EXECUTOR_UNAVAILABLE
+            or run.suspend_reason
+            not in (SuspendReason.EXECUTOR_UNAVAILABLE, SuspendReason.INTERRUPTED)
         ):
             return []
         waiting = {
@@ -352,6 +385,7 @@ class Session:
             log.warning("事件同步失败：%s", e.code)
             return []
         if not finished:
+            self.save()  # 事件游标前进了
             return []
         async with self._lock:
             if run.status is not PlanStatus.SUSPENDED or self.executor.is_executing(run):
@@ -364,6 +398,7 @@ class Session:
                 if run.status.terminal:
                     self._close_run(run)
                 self.audit.append(AuditEvent.REPLY, {"proactive": True, "text": message})
+            self.save()
         rendered = render_text(message, st.vault).text
         self.outbox.append(rendered)
         return [rendered]
@@ -429,6 +464,8 @@ class Session:
         if run.status is PlanStatus.SUSPENDED:
             if run.suspend_reason is SuspendReason.AUTH:
                 lines.append(AUTH_TEXT)
+            elif run.suspend_reason is SuspendReason.INTERRUPTED:
+                lines.append(INTERRUPTED_TEXT)
             elif not any(nr.status is NodeStatus.AWAIT_BANK_UI for nr in run.nodes.values()):
                 lines.append("确认服务暂时不可用，计划已暂停；稍后对我说「继续」即可恢复。")
         if run.status is PlanStatus.HANDED_OFF:

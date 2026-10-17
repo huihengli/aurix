@@ -187,6 +187,37 @@ class RetryBanLedger:
                 return BanHit(e.reason, _MESSAGES[e.reason], e.detail)
         return None
 
+    # ---- 持久化：禁令必须跨重启保留（拦截类永不解除） ----
+    def to_payload(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "reason": e.reason.value,
+                "families": sorted(e.families),
+                "counterparty": None if e.counterparty is None else sorted(e.counterparty),
+                "amount": None if e.amount is None else str(e.amount),
+                "liftable": e.liftable,
+                "turn": e.turn,
+                "detail": list(e.detail),
+                "lifted": e.lifted,
+            }
+            for e in self.entries
+        ]
+
+    def load_payload(self, payload: list[dict[str, Any]]) -> None:
+        self.entries = [
+            BanEntry(
+                reason=BanReason(d["reason"]),
+                families=frozenset(d["families"]),
+                counterparty=None if d["counterparty"] is None else frozenset(d["counterparty"]),
+                amount=None if d["amount"] is None else Decimal(d["amount"]),
+                liftable=bool(d["liftable"]),
+                turn=int(d["turn"]),
+                detail=tuple(d.get("detail") or ()),
+                lifted=bool(d.get("lifted")),
+            )
+            for d in payload
+        ]
+
     def lift_by_user(self, fp: IntentFingerprint, turn: int) -> int:
         """用户在之后的轮次里**亲自**再次提出（由 router 判定）：解除可解除的禁令。
 
