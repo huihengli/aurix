@@ -52,11 +52,18 @@ LANTAI_IT=1 .venv/Scripts/python -m pytest tests/integration
 .venv/Scripts/python -m aurix_executor.cli
 ```
 
-执行器联调（执行器令牌不写进任何文件，只放在当前 shell 的环境变量里）：
+执行器联调（执行器令牌不写进任何文件，只放在当前 shell 的环境变量里；`.env` 里照常要有 Agent 令牌）。
+PowerShell 里 `VAR=值 命令` 的写法不会设置环境变量，要先用 `$env:` 赋值：
 
-```bash
-LANTAI_EXECUTOR_TOKEN=lt_x_… LANTAI_GRANT_ID=grt_… LANTAI_IT=1 .venv/Scripts/python -m pytest tests/integration/test_executor_live.py
+```powershell
+$env:LANTAI_EXECUTOR_TOKEN="lt_x_…"; $env:LANTAI_GRANT_ID="grt_…"; $env:LANTAI_IT="1"
 ```
+
+```powershell
+.venv/Scripts/python -m pytest tests/integration/test_executor_live.py -rs
+```
+
+`-rs` 会打印跳过原因：缺哪个环境变量、或 `.env` 里没有 Agent 令牌。
 
 ## 约定
 

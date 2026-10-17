@@ -8,7 +8,10 @@
 
 为了能在同一批数据上重复运行：转账只转 0.01 元给已转过的李四（pye_001），
 拒绝 / 关闭 / 锁定 / 意图不一致的用例不动钱。每次运行留下的改动：acc_001 向李四转出 0.02 元。
-运行：LANTAI_EXECUTOR_TOKEN=lt_x_… LANTAI_GRANT_ID=grt_… LANTAI_IT=1 pytest tests/integration
+运行（PowerShell）：
+    $env:LANTAI_EXECUTOR_TOKEN="lt_x_…"; $env:LANTAI_GRANT_ID="grt_…"; $env:LANTAI_IT="1"
+    .venv/Scripts/python -m pytest tests/integration/test_executor_live.py -rs
+运行（bash）：LANTAI_EXECUTOR_TOKEN=lt_x_… LANTAI_GRANT_ID=grt_… LANTAI_IT=1 pytest …
 """
 
 from __future__ import annotations
@@ -32,9 +35,14 @@ EXECUTOR_TOKEN = os.environ.get("LANTAI_EXECUTOR_TOKEN", "")
 GRANT_ID = os.environ.get("LANTAI_GRANT_ID", "")
 FIXED_OTP = os.environ.get("LANTAI_FIXED_OTP", "123456")
 
+_MISSING = [
+    name
+    for name, value in (("LANTAI_EXECUTOR_TOKEN", EXECUTOR_TOKEN), ("LANTAI_GRANT_ID", GRANT_ID))
+    if not value
+]
 pytestmark = pytest.mark.skipif(
-    not (EXECUTOR_TOKEN and GRANT_ID),
-    reason="未在环境变量中提供 LANTAI_EXECUTOR_TOKEN / LANTAI_GRANT_ID，跳过执行器联调",
+    bool(_MISSING),
+    reason=f"当前 shell 环境变量缺少 {', '.join(_MISSING)}（不读 .env），跳过执行器联调",
 )
 
 
