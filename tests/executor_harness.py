@@ -101,7 +101,7 @@ class Harness:
         """等确认框出现（用户的确认 UI 轮询）。"""
         for _ in range(int(timeout / 0.01)):
             r = await self.user.get("/ui/dialogs")
-            dialogs = r.json()["dialogs"]
+            dialogs = [d for d in r.json()["dialogs"] if d["state"] == "awaiting_user"]
             if dialogs:
                 d: dict[str, Any] = dialogs[0]
                 return d

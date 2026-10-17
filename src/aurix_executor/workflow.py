@@ -94,6 +94,17 @@ class SessionState(StrEnum):
     CLOSED = "CLOSED"
 
 
+# 确认框已经展示给用户的状态（含处理中的请求在途）
+_SHOWN_STATES = frozenset(
+    {
+        SessionState.AWAITING_USER,
+        SessionState.VERIFYING,
+        SessionState.CONFIRMING,
+        SessionState.REJECTING,
+    }
+)
+
+
 class DialogActionError(Exception):
     """确认框操作被拒绝（nonce 无效、框已关闭、参数不对）。错误信息是给 UI 的固定文案。"""
 
@@ -262,10 +273,12 @@ class ConfirmationManager:
         return self._render(s)
 
     def open_dialogs(self, user_id: str) -> list[Dialog]:
+        """已弹出的确认框。还在预检 / 加载完整视图（或等待重新授权）的会话不列出：
+        此时框里没有内容也没有 nonce，UI 拿到也无法操作。"""
         return [
             self._render(s)
             for s in self._by_id.values()
-            if s.user_id == user_id and s.is_open and s.state is not SessionState.SUSPENDED
+            if s.user_id == user_id and s.state in _SHOWN_STATES
         ]
 
     async def act(

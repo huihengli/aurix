@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 from datetime import timedelta
+from typing import Any
 
 import pytest
 
@@ -572,3 +573,26 @@ async def test_no_executor_token_otp_or_balance_leaks(caplog: pytest.LogCaptureF
 
 async def _no_sleep(_: float) -> None:
     return None
+
+
+async def test_dialog_not_listed_while_loading() -> None:
+    """真实澜台的 GET 有延迟：加载中的会话不能出现在待确认列表里（此时没有内容、没有 nonce）。"""
+    async with harness() as h:
+        gate = asyncio.Event()
+        real_get = h.executor.exec_client.get_operation
+
+        async def slow_get(token: Any, op_id: str) -> Any:
+            await gate.wait()
+            return await real_get(token, op_id)
+
+        h.executor.exec_client.get_operation = slow_get  # type: ignore[method-assign]
+        op = h.bank.add_op()
+        h.register(op)
+        task = h.start(op)
+        await asyncio.sleep(0.05)
+        assert (await h.user.get("/ui/dialogs")).json()["dialogs"] == []
+        gate.set()
+        d = await h.dialog()
+        assert d["state"] == "awaiting_user" and d["nonce"] and d["rows"]
+        await h.act(d, "confirm")
+        assert (await task).status is OutcomeStatus.EXECUTED

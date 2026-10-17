@@ -47,7 +47,11 @@ class LiveApps:
 
     async def dialog(self, timeout: float = 10) -> dict[str, Any]:
         for _ in range(int(timeout / 0.05)):
-            dialogs = (await self.user.get("/ui/dialogs")).json()["dialogs"]
+            dialogs = [
+                d
+                for d in (await self.user.get("/ui/dialogs")).json()["dialogs"]
+                if d["state"] == "awaiting_user"
+            ]
             if dialogs:
                 d: dict[str, Any] = dialogs[0]
                 return d
