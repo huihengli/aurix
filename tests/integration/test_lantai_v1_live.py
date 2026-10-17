@@ -77,6 +77,11 @@ async def test_get_me(bank: BankClient) -> None:
     assert me["user_id"] == "usr_001"
     assert me["token_kind"] == "agent_token"
     assert set(me["scopes"]) == {"read", "prepare", "protect"}
+    # 授权编号与签发时间（Aurix 核对授权编号、判断"锁定之后签发"用）
+    assert str(me["grant_id"]).startswith("grt_")
+    issued = datetime.fromisoformat(me["token_issued_at"])
+    expires = datetime.fromisoformat(me["token_expires_at"])
+    assert issued.utcoffset() is not None and issued < expires
 
 
 async def test_get_bank_time_and_clock_sync(bank: BankClient) -> None:

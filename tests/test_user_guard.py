@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -46,33 +47,33 @@ def _lock(store: UserGuardStore, grant: str = "grt_a") -> str:
 
 def test_reauth_unlocks_only_with_new_grant_after_cooldown(tmp_path: Path) -> None:
     store, clock = _store(tmp_path)
-    store.note_grant(U, "grt_a")
+    a_issued, b_issued = T0 - timedelta(minutes=5), T0 + timedelta(minutes=10)
+    store.note_grant(U, "grt_a", a_issued)
     ticket = _lock(store)
     assert store.get(U).locked
     # 同一授权：无论过多久都不解锁（执行器已锁住它）
     clock.advance(timedelta(hours=2))
-    assert store.note_grant(U, "grt_a")[1] is False
+    assert store.note_grant(U, "grt_a", a_issued)[1] is False
     # 锁定之后签发的新授权，但冷却未满：不解锁
-    clock.set(T0 + timedelta(minutes=10))
-    g, unlocked = store.note_grant(U, "grt_b")
+    clock.set(b_issued)
+    g, unlocked = store.note_grant(U, "grt_b", b_issued)
     assert not unlocked and g.locked
     # 满 30 分钟：解锁，代数加一，工单记为"重新授权"处理
     clock.set(T0 + timedelta(minutes=30))
-    g, unlocked = store.note_grant(U, "grt_b")
+    g, unlocked = store.note_grant(U, "grt_b", b_issued)
     assert unlocked and not g.locked and g.generation == 1
     t = store.ticket(ticket)
     assert t is not None and t.status is TicketStatus.RESOLVED and t.resolved_by == "reauth"
 
 
 def test_spare_grant_from_before_the_lock_cannot_unlock(tmp_path: Path) -> None:
-    """用户锁定前手里留着的另一枚授权：首次接入早于锁定，永远不能用来解锁。"""
+    """用户锁定前就签发、留在手里的另一枚授权：锁定后才第一次拿来用也不能解锁。"""
     store, clock = _store(tmp_path)
-    store.note_grant(U, "grt_a")
-    store.note_grant(U, "grt_spare")
-    clock.advance(timedelta(minutes=1))
+    store.note_grant(U, "grt_a", T0 - timedelta(minutes=5))
     _lock(store)
     clock.advance(timedelta(hours=3))
-    assert store.note_grant(U, "grt_spare")[1] is False
+    # 签发时间以澜台为准（早于锁定），不看 Aurix 第一次见到它的时间
+    assert store.note_grant(U, "grt_spare", T0 - timedelta(minutes=2))[1] is False
     assert store.get(U).locked
 
 
@@ -81,12 +82,12 @@ def test_spare_grant_from_before_the_lock_cannot_unlock(tmp_path: Path) -> None:
 
 def test_operator_resolution_waives_cooldown_but_still_needs_new_grant(tmp_path: Path) -> None:
     store, clock = _store(tmp_path)
-    store.note_grant(U, "grt_a")
+    store.note_grant(U, "grt_a", T0 - timedelta(minutes=5))
     ticket = _lock(store)
     store.resolve(ticket, operator="张经理", note="电话核实本人")
     clock.advance(timedelta(minutes=1))
-    assert store.note_grant(U, "grt_a")[1] is False  # 旧授权仍不行
-    g, unlocked = store.note_grant(U, "grt_b")  # 新授权：免冷却
+    assert store.note_grant(U, "grt_a", T0 - timedelta(minutes=5))[1] is False  # 旧授权仍不行
+    g, unlocked = store.note_grant(U, "grt_b", clock.now())  # 新授权：免冷却
     assert unlocked and not g.locked
 
 
@@ -243,8 +244,12 @@ async def test_runtime_switches_internal_session_after_reauth_unlock(tmp_path: P
     clock = FixedClock(T0)
     creds = CredentialStore(clock)
 
-    async def ok(_: SecretStr) -> AgentIdentity:
-        return AgentIdentity(U, ("read", "prepare", "protect"), T0 + timedelta(days=1))
+    def identity(grant: str, issued: datetime) -> Callable[[SecretStr], Awaitable[AgentIdentity]]:
+        async def ok(_: SecretStr) -> AgentIdentity:
+            scopes = ("read", "prepare", "protect")
+            return AgentIdentity(U, scopes, T0 + timedelta(days=1), grant, issued)
+
+        return ok
 
     rt = AgentRuntime(
         RuntimeSettings(_env_file=None),  # type: ignore[call-arg]
@@ -254,13 +259,16 @@ async def test_runtime_switches_internal_session_after_reauth_unlock(tmp_path: P
         data_dir=tmp_path,
     )
     try:
-        await creds.accept("lt_a_first_token", "grt_a", "rk_first", ok)
+        first = identity("grt_a", T0 - timedelta(minutes=5))
+        await creds.accept("lt_a_first_token", "grt_a", "rk_first", first)
         assert rt.session("cli").state.session_id == "cli"
         rt.guard.lock(
             U, grant_id="grt_a", reason="test", session_id="cli", trace_id=None, detail={}
         )
         clock.advance(timedelta(minutes=5))
-        await creds.accept("lt_a_second_token", "grt_b", "rk_second", ok)  # 重新授权，冷却未满
+        # 锁定之后重新签发授权，但冷却未满
+        second = identity("grt_b", clock.now())
+        await creds.accept("lt_a_second_token", "grt_b", "rk_second", second)
         assert rt.session("cli").state.session_id == "cli"
         assert rt.guard.get(U).locked
         clock.advance(timedelta(minutes=30))

@@ -70,7 +70,13 @@ async def test_chat_endpoint_end_to_end(tmp_path: Path) -> None:
             assert cred is not None
 
             async def ok(_: SecretStr) -> AgentIdentity:
-                return AgentIdentity(USER_ID, ("read", "prepare", "protect"), cred.expires_at)
+                return AgentIdentity(
+                    USER_ID,
+                    ("read", "prepare", "protect"),
+                    cred.expires_at,
+                    GRANT_ID,
+                    cred.issued_at,
+                )
 
             await app.state.credentials.accept(
                 AGENT_TOKEN, GRANT_ID, cred.executor_key.get_secret_value(), ok

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -16,9 +17,23 @@ from aurix_common.config import ExecutorSettings, RuntimeSettings
 from aurix_common.link import sign
 from aurix_executor.app import ExecutorState
 from aurix_executor.app import create_app as create_executor
-from aurix_executor.intake import HttpRuntimeLink, IntakeError, RuntimeCredentialInfo
+from aurix_executor.intake import (
+    ExecIdentity,
+    HttpRuntimeLink,
+    IntakeError,
+    RuntimeCredentialInfo,
+)
 from executor_harness import LINK_KEY, T0, harness
 from fake_lantai import AGENT_TOKEN, EXECUTOR_TOKEN, GRANT_ID, TEST_OTP, FakeLantai
+
+_IDENT = ExecIdentity(
+    token_kind="executor_token",
+    user_id="usr_001",
+    grant_id=GRANT_ID,
+    scopes=["confirm", "otp"],
+    issued_at=T0,
+    expires_at=T0.replace(hour=23),
+)
 
 
 async def test_authorize_hands_only_agent_token_to_runtime() -> None:
@@ -64,6 +79,58 @@ async def test_authorize_fails_when_bank_rejects_agent_token() -> None:
         assert h.credentials.current() is None
 
 
+def _form(**over: str) -> dict[str, str]:
+    return {
+        "grant_id": GRANT_ID,
+        "agent_token": AGENT_TOKEN,
+        "executor_token": EXECUTOR_TOKEN,
+        **over,
+    }
+
+
+async def test_executor_verifies_its_own_token_before_handing_over_agent_token() -> None:
+    """执行器令牌无效：Agent 令牌根本不交给运行时。"""
+    async with harness(authorize=False) as h:
+        r = await h.user.post("/ui/authorize", json=_form(executor_token="lt_x_wrong"))
+        assert r.status_code == 400 and r.json()["code"] == "AUTH_INVALID"
+        assert not any(p == "/api/v1/me" for _, p in h.bank.calls)
+        assert h.credentials.current() is None and h.executor.vault.get(GRANT_ID) is None
+
+
+async def test_executor_token_must_belong_to_the_pasted_grant() -> None:
+    async with harness(authorize=False) as h:
+        h.bank.exec_identity_override = {"grant_id": "grt_other01"}
+        r = await h.user.post("/ui/authorize", json=_form())
+        assert r.status_code == 400 and r.json()["code"] == "GRANT_MISMATCH"
+        assert not any(p == "/api/v1/me" for _, p in h.bank.calls)
+        assert h.credentials.current() is None
+
+
+async def test_two_tokens_must_come_from_one_issuance_of_one_user() -> None:
+    """执行器令牌与 Agent 令牌身份不一致（不同用户、不同签发）：两枚令牌都丢弃。"""
+    for override in (
+        {"user_id": "usr_009"},
+        {"issued_at": (T0 - timedelta(hours=1)).isoformat()},
+    ):
+        async with harness(authorize=False) as h:
+            h.bank.exec_identity_override = override
+            r = await h.user.post("/ui/authorize", json=_form())
+            assert r.status_code == 400 and r.json()["code"] == "IDENTITY_MISMATCH", override
+            assert h.credentials.current() is None
+            assert h.executor.vault.get(GRANT_ID) is None
+
+
+async def test_executor_scope_and_kind_checked() -> None:
+    for override, code in (
+        ({"token_kind": "agent_token"}, "TOKEN_KIND_INVALID"),
+        ({"scopes": ["confirm", "otp", "read"]}, "SCOPE_INVALID"),
+    ):
+        async with harness(authorize=False) as h:
+            h.bank.exec_identity_override = override
+            r = await h.user.post("/ui/authorize", json=_form())
+            assert r.json()["code"] == code
+
+
 async def test_runtime_credentials_endpoint_guards() -> None:
     bank = FakeLantai(FixedClock(T0))
     app = create_runtime(
@@ -77,7 +144,17 @@ async def test_runtime_credentials_endpoint_guards() -> None:
         bank_transport=httpx.MockTransport(bank),
     )
     key = SecretStr(LINK_KEY)
-    good = {"agent_token": AGENT_TOKEN, "grant_id": GRANT_ID, "runtime_key": "rk_abc"}
+    issued = bank.token_issued_at
+    assert issued is not None
+    good = {
+        "agent_token": AGENT_TOKEN,
+        "grant_id": GRANT_ID,
+        "runtime_key": "rk_abc",
+        # 执行器用执行器令牌核验出的身份
+        "expected_user_id": "usr_001",
+        "issued_at": issued.isoformat(),
+        "expires_at": bank._expires().isoformat(),
+    }
 
     def signed(body: dict[str, Any], k: SecretStr = key) -> dict[str, Any]:
         raw = json.dumps(body).encode()
@@ -99,6 +176,15 @@ async def test_runtime_credentials_endpoint_guards() -> None:
         assert r.status_code == 400 and r.json()["code"] == "TOKEN_KIND_INVALID"
         r = await c.post("/internal/credentials", **signed({**good, "runtime_key": "x"}))
         assert r.status_code == 400
+        # 用户填的授权编号与令牌不符；两枚令牌不是同一次签发 / 不属于同一用户：一律拒绝
+        r = await c.post("/internal/credentials", **signed({**good, "grant_id": "grt_other"}))
+        assert r.json()["code"] == "GRANT_MISMATCH"
+        r = await c.post("/internal/credentials", **signed({**good, "expected_user_id": "usr_009"}))
+        assert r.json()["code"] == "IDENTITY_MISMATCH"
+        later = (issued + timedelta(minutes=1)).isoformat()
+        r = await c.post("/internal/credentials", **signed({**good, "issued_at": later}))
+        assert r.json()["code"] == "IDENTITY_MISMATCH"
+        assert app.state.credentials.current() is None
         ok = signed(good)
         r = await c.post("/internal/credentials", **ok)
         assert r.status_code == 200 and r.json()["user_id"] == "usr_001"
@@ -144,7 +230,7 @@ async def test_simple_cross_site_posts_rejected() -> None:
 async def test_executor_refuses_authorize_without_link_key() -> None:
     link = HttpRuntimeLink("http://rt", None, transport=httpx.MockTransport(lambda r: None))  # type: ignore[arg-type, return-value]
     try:
-        await link.deliver(SecretStr(AGENT_TOKEN), GRANT_ID, "rk_1")
+        await link.deliver(SecretStr(AGENT_TOKEN), GRANT_ID, "rk_1", _IDENT)
     except IntakeError as e:
         assert e.code == "LINK_KEY_MISSING"
     else:
@@ -157,7 +243,7 @@ async def test_runtime_link_maps_errors() -> None:
 
     link = HttpRuntimeLink("http://rt", SecretStr(LINK_KEY), transport=httpx.MockTransport(down))
     try:
-        await link.deliver(SecretStr(AGENT_TOKEN), GRANT_ID, "rk_1")
+        await link.deliver(SecretStr(AGENT_TOKEN), GRANT_ID, "rk_1", _IDENT)
     except IntakeError as e:
         assert e.code == "RUNTIME_UNAVAILABLE"
     else:
@@ -191,10 +277,15 @@ async def test_executor_unavailable_outcome() -> None:
 
 class _StaticLink:
     async def deliver(
-        self, agent_token: SecretStr, grant_id: str, runtime_key: str
+        self, agent_token: SecretStr, grant_id: str, runtime_key: str, expected: ExecIdentity
     ) -> RuntimeCredentialInfo:
+        """运行时核验结果与执行器核验出的身份一致（正常情况）。"""
         return RuntimeCredentialInfo(
-            user_id="usr_001", scopes=["read"], expires_at=T0.replace(hour=23)
+            user_id=expected.user_id,
+            grant_id=expected.grant_id,
+            scopes=["read"],
+            issued_at=expected.issued_at,
+            expires_at=expected.expires_at,
         )
 
 
