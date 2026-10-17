@@ -49,3 +49,17 @@ def test_runtime_never_references_other_channels() -> None:
         text = path.read_text(encoding="utf-8")
         for banned in ("/ui/", "/admin/", "/api/exec"):
             assert banned not in text, f"{path.name} 引用了 {banned}"
+
+
+def test_executor_only_references_exec_channel() -> None:
+    """执行器只调 /api/exec/*：执行器源码里不得出现 /api/v1/、/admin/ 路径。"""
+    for path in (SRC / "aurix_executor").rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        for banned in ("/api/v1", "/admin/"):
+            assert banned not in text, f"{path.name} 引用了 {banned}"
+
+
+def test_no_executor_token_literal_in_runtime() -> None:
+    """运行时不处理执行器令牌：源码不引用 EXECUTOR_TOKEN_PREFIX（只认 lt_a_，其它一律拒绝）。"""
+    for path in (SRC / "aurix_agent").rglob("*.py"):
+        assert "EXECUTOR_TOKEN_PREFIX" not in path.read_text(encoding="utf-8"), path.name

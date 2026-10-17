@@ -29,6 +29,8 @@ packages = ["src/aurix_common", "src/aurix_agent", "src/aurix_executor"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# tests/ 下的共享测试替身（假澜台、装配）供 tests/integration 一起使用
+pythonpath = ["tests"]
 asyncio_mode = "auto"
 markers = [
     "lantai: 对本地澜台的联调测试；设置 LANTAI_IT=1 且 .env 配好 LANTAI_AGENT_TOKEN 后运行",
