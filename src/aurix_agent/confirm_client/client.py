@@ -201,6 +201,11 @@ class ConfirmClient:
         )
         return data is not None and data.get("valid") is True
 
+    async def witness_audit(self, seq: int, head: str) -> bool:
+        """请执行器见证运行时审计链头（序号 + 哈希）：之后这段历史即使运行时被攻破也改不了。"""
+        data = await self._post("/audit/witness", {"source": "runtime", "seq": seq, "head": head})
+        return data is not None and data.get("witnessed") is True
+
     async def lock_session(self, session_id: str, reason: str) -> bool:
         """运行时熔断器升到会话锁定：执行器拒绝本会话一切新确认并释放未终态操作。"""
         data = await self._post(f"/sessions/{session_id}/lock", {"reason": reason[:100]})

@@ -116,6 +116,11 @@ class AuditLog:
         """最新一条的哈希。可以定期抄送到别处，防止整条链被重算。"""
         return self._head
 
+    @property
+    def size(self) -> int:
+        """已写入的记录数，也就是最新一条的序号。"""
+        return len(self._records)
+
     def records(self) -> list[dict[str, Any]]:
         return [dict(r) for r in self._records]
 

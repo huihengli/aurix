@@ -72,6 +72,16 @@ class ActionBody(BaseModel):
     otp: SecretStr | None = None  # 只有用户在确认框里输入的验证码
 
 
+class WitnessBody(BaseModel):
+    """运行时报来的审计链头：序号 + 那一条的哈希。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source: Literal["runtime"]
+    seq: int = Field(ge=1)
+    head: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class LockBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -288,6 +298,24 @@ def create_app(
             return _error(422, "REQUEST_INVALID", "核销请求结构不合法")
         result = state.agent.verify(req, binding.grant_id)
         return JSONResponse(result.model_dump())
+
+    @app.post("/audit/witness")
+    async def witness_audit(request: Request) -> JSONResponse:
+        """见证运行时审计：记下（序号, 链头哈希）并立即签检查点。之后运行时改不了这段历史。"""
+        binding = runtime_binding(request)
+        if binding is None:
+            return _error(401, "RUNTIME_UNAUTHORIZED", "运行时通道密钥无效")
+        try:
+            body = WitnessBody.model_validate(await request.json())
+        except (ValidationError, ValueError):
+            return _error(422, "REQUEST_INVALID", "见证请求结构不合法")
+        record = state.audit.append(
+            "witness", source=body.source, grant_id=binding.grant_id, seq=body.seq, head=body.head
+        )
+        state.audit.checkpoint("witness")
+        return JSONResponse(
+            {"witnessed": True, "executor_seq": record["seq"], "key_id": state.audit.key_id}
+        )
 
     @app.post("/sessions/{session_id}/lock")
     async def lock_session(session_id: str, request: Request) -> JSONResponse:
