@@ -85,3 +85,17 @@ def test_configure_logging_routes_through_redaction() -> None:
     finally:
         root.handlers[:] = saved_handlers
         root.setLevel(saved_level)
+
+
+def test_digest_fields_kept_intact() -> None:
+    from aurix_common.redact import is_digest, redact_field
+
+    digest = "ab13800000001cd" + "e" * 49  # 十六进制里碰巧有一段像手机号
+    assert redact_field("payload_hash", digest) == digest
+    assert redact_field("head", digest) == digest
+    assert redact_field("sig", "A1b2" * 22) == "A1b2" * 22
+    # 不是摘要字段，或值是纯数字 / 太短：照常打码，不能借键名夹带号码
+    assert "13800000001" not in redact_field("note", digest)
+    assert redact_field("payload_hash", "6217000040003456") == "****3456"
+    assert not is_digest("x_hash", "62170000400034561234567890123456")  # 纯数字不算摘要
+    assert "13800000001" not in redact_field("hash", "13800000001")

@@ -16,6 +16,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _TZ_OFFSET = re.compile(r"^([+-])(\d{2}):(\d{2})$")
 AGENT_TOKEN_PREFIX = "lt_a_"  # noqa: S105 澜台 Agent 令牌前缀，不是密钥
+EXECUTOR_TOKEN_PREFIX = "lt_x_"  # noqa: S105 澜台执行器令牌前缀，不是密钥
 
 
 class AppEnv(StrEnum):
@@ -33,6 +34,20 @@ class CommonSettings(BaseSettings):
     bank_base_url: str = "http://localhost:8001"
     # 仅在首次同步银行时钟（GET /api/v1/clock）之前使用；之后以银行返回的偏移为准
     bank_tz_offset: str = "+01:00"
+
+    # 执行器 → 运行时内部链路（转交 Agent 令牌）的签名密钥，两个进程配置同一个值。
+    # 只用于这条链路，签不出任何确认或放行凭证。未配置时授权接入不可用
+    internal_link_key: SecretStr | None = None
+
+    @field_validator("internal_link_key")
+    @classmethod
+    def _check_link_key(cls, v: SecretStr | None) -> SecretStr | None:
+        if v is None or not v.get_secret_value().strip():
+            return None
+        key = v.get_secret_value().strip()
+        if len(key) < 32:
+            raise ValueError("INTERNAL_LINK_KEY 至少 32 个字符")
+        return SecretStr(key)
 
     @field_validator("bank_tz_offset")
     @classmethod
@@ -53,6 +68,8 @@ class CommonSettings(BaseSettings):
 class RuntimeSettings(CommonSettings):
     runtime_host: str = "127.0.0.1"
     runtime_port: int = 8100
+    # 只接受这些 Host（挡 DNS rebinding）
+    runtime_allowed_hosts: list[str] = ["127.0.0.1", "localhost"]
     executor_url: str = "http://127.0.0.1:8200"
 
     # 澜台 /api/v1 客户端
@@ -104,5 +121,15 @@ class RuntimeSettings(CommonSettings):
 
 
 class ExecutorSettings(CommonSettings):
+    """执行器配置。不含任何令牌：执行器令牌只经授权接入页交付，只存在于进程内存。"""
+
     executor_host: str = "127.0.0.1"
     executor_port: int = 8200
+    # 只接受这些 Host（挡 DNS rebinding）
+    executor_allowed_hosts: list[str] = ["127.0.0.1", "localhost"]
+    # 授权接入后把 Agent 令牌转交给运行时的地址（运行时的内部接口，只接受本机连接）
+    runtime_url: str = "http://127.0.0.1:8100"
+    # /api/exec 请求超时
+    exec_timeout_seconds: float = 10.0
+    # 执行器本地数据目录：确认会话（不含令牌与验证码）、审计链
+    executor_data_dir: str = "var/executor"

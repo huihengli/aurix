@@ -59,3 +59,20 @@ def redact(text: str) -> str:
     for pattern, repl in _RULES:
         text = pattern.sub(repl, text)
     return text
+
+
+# 审计里的摘要类字段（哈希、签名、公钥）：十六进制 / base64 串里常会碰巧出现 11 位或 16–19 位
+# 连续数字，被当成手机号、账号打码后，记录就再也校验不了。只有键名表明是摘要、且值的形状
+# 确实像摘要（≥32 位十六进制或 base64、不是纯数字）时才原样保留；纯数字串照样打码，
+# 所以不能借这些键名夹带号码。
+_DIGEST_KEY = re.compile(r"(^|_)(hash|head|sig|signature|public_key|key_id|fingerprint)$")
+_DIGEST_VALUE = re.compile(r"^(?:[0-9a-fA-F]{32,128}|[A-Za-z0-9_\-+/]{32,128}={0,2})$")
+
+
+def is_digest(key: str, value: str) -> bool:
+    return bool(_DIGEST_KEY.search(key) and _DIGEST_VALUE.match(value) and not value.isdigit())
+
+
+def redact_field(key: str, value: str) -> str:
+    """按字段脱敏：摘要类字段原样保留，其余同 redact()。"""
+    return value if is_digest(key, value) else redact(value)

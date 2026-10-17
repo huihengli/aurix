@@ -1,20 +1,461 @@
-"""确认执行器 HTTP 服务。S0 只提供健康检查。"""
+"""确认执行器 HTTP 服务（确认执行器设计 §6）。
+
+两个互相隔离的通道：
+- **运行时通道**（`/confirmations`、`/agent-confirmations`、`/approvals/verify`、
+  `/sessions/*/lock`）：
+  出示授权接入时交给运行时的通道密钥（`Authorization: Bearer rk_…`），只能发起、查询、取消确认，
+  核销放行凭证，不能操作确认框。
+- **确认 UI 通道**（`/ui/*`）：授权接入页签发的 UI 会话（Cookie `aurix_ui` 或请求头
+  `X-Aurix-UI-Session`），只有它能看确认框、提交用户的点击和验证码。运行时拿不到 UI 会话。
+
+服务只应绑定在本机（默认 127.0.0.1）。
+"""
 
 from __future__ import annotations
 
-from fastapi import FastAPI
+import asyncio
+import contextlib
+import logging
+import time
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any, Literal
 
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+
+from aurix_common.clock import BackendSyncedClock, Clock
 from aurix_common.config import ExecutorSettings
+from aurix_common.http_guard import install_local_guards
+from aurix_executor.approvals import (
+    AgentConfirmation,
+    AgentConfirmationManager,
+    ApprovalSigner,
+    Monotonic,
+    VerifyRequest,
+    parse_agent_request,
+)
+from aurix_executor.audit import AuditLog, CheckpointSigner
+from aurix_executor.breaker import ExecutorBreaker
+from aurix_executor.dialog import Dialog
+from aurix_executor.exec_client import ExecClient
+from aurix_executor.intake import (
+    AuthorizeForm,
+    HttpRuntimeLink,
+    IntakeError,
+    RuntimeLink,
+)
+from aurix_executor.models import ConfirmationRequest
+from aurix_executor.store import SessionStore
+from aurix_executor.vault import Binding, CredentialVault
+from aurix_executor.workflow import (
+    ConfirmationManager,
+    ConfirmationSession,
+    DialogActionError,
+)
+
+log = logging.getLogger(__name__)
+
+UI_COOKIE = "aurix_ui"
+UI_HEADER = "x-aurix-ui-session"
+MAX_WAIT_SECONDS = 60.0
+SWEEP_INTERVAL_SECONDS = 1.0
 
 
-def create_app(settings: ExecutorSettings | None = None) -> FastAPI:
+class ActionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    nonce: str = Field(min_length=8, max_length=100)
+    action: Literal["confirm", "reject", "close"]
+    otp: SecretStr | None = None  # 只有用户在确认框里输入的验证码
+
+
+class WitnessBody(BaseModel):
+    """运行时报来的审计链头：序号 + 那一条的哈希。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source: Literal["runtime"]
+    seq: int = Field(ge=1)
+    head: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class LockBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field("", max_length=100)
+
+
+class ExecutorState:
+    """进程内状态：凭据、两类确认管理器、审计、熔断。"""
+
+    def __init__(
+        self,
+        settings: ExecutorSettings,
+        *,
+        clock: Clock,
+        exec_client: ExecClient,
+        runtime_link: RuntimeLink,
+        data_dir: Path | None,
+        monotonic: Monotonic = time.monotonic,
+    ) -> None:
+        self.settings = settings
+        self.clock = clock
+        self.exec_client = exec_client
+        self.runtime_link = runtime_link
+        self.vault = CredentialVault(clock)
+        self.audit = AuditLog(
+            clock, data_dir / "audit.jsonl" if data_dir else None, signer=CheckpointSigner()
+        )
+        self.breaker = ExecutorBreaker(clock)
+        self.store = SessionStore(data_dir / "confirmations.sqlite3") if data_dir else None
+        self.bank = ConfirmationManager(
+            exec_client, self.vault, self.breaker, self.audit, clock, self.store
+        )
+        self.agent = AgentConfirmationManager(
+            ApprovalSigner(clock, monotonic=monotonic), self.breaker, self.audit, clock, monotonic
+        )
+        if self.store is not None:
+            for s in self.store.load():
+                self.bank.restore(s)
+
+
+def _error(status: int, code: str, message: str) -> JSONResponse:
+    return JSONResponse({"ok": False, "code": code, "message": message}, status_code=status)
+
+
+def _bank_status(s: ConfirmationSession) -> dict[str, Any]:
+    out: dict[str, Any] = {"confirmation_id": s.id, "operation_id": s.operation_id}
+    if s.outcome is None:
+        out["status"] = "pending"
+    else:
+        out["status"] = "done"
+        out["outcome"] = s.outcome.model_dump(mode="json")
+    return out
+
+
+def _agent_status(c: AgentConfirmation) -> dict[str, Any]:
+    out: dict[str, Any] = {"confirmation_id": c.id, "kind": c.request.kind}
+    if c.outcome is None:
+        out["status"] = "pending"
+    else:
+        out["status"] = "done"
+        out["outcome"] = c.outcome.model_dump(mode="json")
+    return out
+
+
+def create_app(
+    settings: ExecutorSettings | None = None,
+    *,
+    clock: Clock | None = None,
+    exec_transport: httpx.AsyncBaseTransport | None = None,
+    runtime_link: RuntimeLink | None = None,
+    data_dir: Path | None = None,
+    sweep_interval: float | None = SWEEP_INTERVAL_SECONDS,
+    monotonic: Monotonic = time.monotonic,
+) -> FastAPI:
+    """`data_dir` 为 None 时确认会话与审计只在内存里（测试用）；`__main__` 传入配置的数据目录。"""
     settings = settings or ExecutorSettings()
-    app = FastAPI(
-        title="Aurix Confirmation Executor", docs_url=None, redoc_url=None, openapi_url=None
+    clk: Clock = clock or BackendSyncedClock(settings.bank_tz)
+    state = ExecutorState(
+        settings,
+        clock=clk,
+        exec_client=ExecClient(
+            settings.bank_base_url,
+            timeout_seconds=settings.exec_timeout_seconds,
+            transport=exec_transport,
+        ),
+        runtime_link=runtime_link
+        or HttpRuntimeLink(settings.runtime_url, settings.internal_link_key),
+        data_dir=data_dir,
+        monotonic=monotonic,
     )
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        task: asyncio.Task[None] | None = None
+        if sweep_interval:
+            task = asyncio.create_task(_sweeper(state, sweep_interval))
+        try:
+            yield
+        finally:
+            if task is not None:
+                task.cancel()
+            state.audit.checkpoint("shutdown")
+            await state.exec_client.aclose()
+            if state.store is not None:
+                state.store.close()
+
+    app = FastAPI(
+        title="Aurix Confirmation Executor",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=lifespan,
+    )
+    app.state.executor = state
+    install_local_guards(app, settings.executor_allowed_hosts)
+
+    def runtime_binding(request: Request) -> Binding | None:
+        auth = request.headers.get("authorization", "")
+        key = auth[7:] if auth.lower().startswith("bearer ") else None
+        return state.vault.grant_for_runtime_key(key)
+
+    def ui_user(request: Request) -> str | None:
+        token = request.headers.get(UI_HEADER) or request.cookies.get(UI_COOKIE)
+        return state.vault.user_for_ui_session(token)
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
         return {"status": "ok", "service": "executor", "env": settings.app_env.value}
 
+    # ---------------- 运行时通道：银行操作确认 ----------------
+
+    @app.post("/confirmations")
+    async def create_confirmation(request: Request) -> JSONResponse:
+        binding = runtime_binding(request)
+        if binding is None:
+            return _error(401, "RUNTIME_UNAUTHORIZED", "运行时通道密钥无效")
+        try:
+            req = ConfirmationRequest.model_validate(await request.json())
+        except (ValidationError, ValueError):
+            return _error(422, "REQUEST_INVALID", "确认请求结构不合法")
+        if req.grant_id != binding.grant_id:
+            return _error(403, "GRANT_MISMATCH", "授权编号与运行时通道不符")
+        session = await state.bank.submit(req, binding.user_id)
+        return JSONResponse(_bank_status(session))
+
+    @app.get("/confirmations/{cid}")
+    async def get_confirmation(cid: str, request: Request, wait: float = 0) -> JSONResponse:
+        binding = runtime_binding(request)
+        if binding is None:
+            return _error(401, "RUNTIME_UNAUTHORIZED", "运行时通道密钥无效")
+        s = state.bank.get(cid)
+        if s is None or s.user_id != binding.user_id:
+            return _error(404, "CONFIRMATION_NOT_FOUND", "确认不存在")
+        s = await state.bank.wait(cid, max(0.0, min(wait, MAX_WAIT_SECONDS))) or s
+        return JSONResponse(_bank_status(s))
+
+    @app.post("/confirmations/{cid}/abort")
+    async def abort_confirmation(cid: str, request: Request) -> JSONResponse:
+        binding = runtime_binding(request)
+        if binding is None:
+            return _error(401, "RUNTIME_UNAUTHORIZED", "运行时通道密钥无效")
+        s = state.bank.get(cid)
+        if s is None or s.user_id != binding.user_id:
+            return _error(404, "CONFIRMATION_NOT_FOUND", "确认不存在")
+        s = await state.bank.abort(cid) or s
+        return JSONResponse(_bank_status(s))
+
+    # ---------------- 运行时通道：Agent 侧确认与放行凭证 ----------------
+
+    @app.post("/agent-confirmations")
+    async def create_agent_confirmation(request: Request) -> JSONResponse:
+        binding = runtime_binding(request)
+        if binding is None:
+            return _error(401, "RUNTIME_UNAUTHORIZED", "运行时通道密钥无效")
+        try:
+            req = parse_agent_request(await request.json())
+        except ValueError as e:
+            return _error(422, "REQUEST_INVALID", str(e))
+        if req.grant_id != binding.grant_id:
+            return _error(403, "GRANT_MISMATCH", "授权编号与运行时通道不符")
+        conf = state.agent.submit(req, binding.user_id)
+        return JSONResponse(_agent_status(conf))
+
+    @app.get("/agent-confirmations/{cid}")
+    async def get_agent_confirmation(cid: str, request: Request, wait: float = 0) -> JSONResponse:
+        binding = runtime_binding(request)
+        if binding is None:
+            return _error(401, "RUNTIME_UNAUTHORIZED", "运行时通道密钥无效")
+        c = state.agent.get(cid)
+        if c is None or c.user_id != binding.user_id:
+            return _error(404, "CONFIRMATION_NOT_FOUND", "确认不存在")
+        c = await state.agent.wait(cid, max(0.0, min(wait, MAX_WAIT_SECONDS))) or c
+        return JSONResponse(_agent_status(c))
+
+    @app.post("/agent-confirmations/{cid}/abort")
+    async def abort_agent_confirmation(cid: str, request: Request) -> JSONResponse:
+        binding = runtime_binding(request)
+        if binding is None:
+            return _error(401, "RUNTIME_UNAUTHORIZED", "运行时通道密钥无效")
+        c = state.agent.get(cid)
+        if c is None or c.user_id != binding.user_id:
+            return _error(404, "CONFIRMATION_NOT_FOUND", "确认不存在")
+        c = state.agent.abort(cid) or c
+        return JSONResponse(_agent_status(c))
+
+    @app.post("/approvals/verify")
+    async def verify_approval(request: Request) -> JSONResponse:
+        binding = runtime_binding(request)
+        if binding is None:
+            return _error(401, "RUNTIME_UNAUTHORIZED", "运行时通道密钥无效")
+        try:
+            req = VerifyRequest.model_validate(await request.json())
+        except (ValidationError, ValueError):
+            return _error(422, "REQUEST_INVALID", "核销请求结构不合法")
+        result = state.agent.verify(req, binding.grant_id)
+        return JSONResponse(result.model_dump())
+
+    @app.post("/audit/witness")
+    async def witness_audit(request: Request) -> JSONResponse:
+        """见证运行时审计：记下（序号, 链头哈希）并立即签检查点。之后运行时改不了这段历史。"""
+        binding = runtime_binding(request)
+        if binding is None:
+            return _error(401, "RUNTIME_UNAUTHORIZED", "运行时通道密钥无效")
+        try:
+            body = WitnessBody.model_validate(await request.json())
+        except (ValidationError, ValueError):
+            return _error(422, "REQUEST_INVALID", "见证请求结构不合法")
+        record = state.audit.append(
+            "witness", source=body.source, grant_id=binding.grant_id, seq=body.seq, head=body.head
+        )
+        state.audit.checkpoint("witness")
+        return JSONResponse(
+            {"witnessed": True, "executor_seq": record["seq"], "key_id": state.audit.key_id}
+        )
+
+    @app.post("/sessions/{session_id}/lock")
+    async def lock_session(session_id: str, request: Request) -> JSONResponse:
+        """运行时熔断器升到会话锁定。只能锁，不能解。"""
+        binding = runtime_binding(request)
+        if binding is None:
+            return _error(401, "RUNTIME_UNAUTHORIZED", "运行时通道密钥无效")
+        try:
+            body = LockBody.model_validate(await request.json())
+        except (ValidationError, ValueError):
+            body = LockBody()
+        state.breaker.lock(session_id, body.reason or "运行时要求锁定")
+        await state.bank.drain()
+        return JSONResponse({"session_id": session_id, "locked": True})
+
+    # ---------------- 确认 UI 通道 ----------------
+
+    @app.get("/ui/authorize", response_class=HTMLResponse)
+    def authorize_page() -> str:
+        return AUTHORIZE_PAGE
+
+    @app.post("/ui/authorize")
+    async def authorize(request: Request) -> JSONResponse:
+        try:
+            form = AuthorizeForm.model_validate(await request.json())
+        except (ValidationError, ValueError):
+            return _error(
+                422, "AUTHORIZE_INVALID", "请粘贴澜台签发的 Agent 令牌、执行器令牌和授权编号"
+            )
+        runtime_key = state.vault.new_runtime_key(form.grant_id)
+        try:
+            info = await state.runtime_link.deliver(form.agent_token, form.grant_id, runtime_key)
+        except IntakeError as e:
+            state.vault.remove(form.grant_id)
+            state.audit.append("authorize", grant_id=form.grant_id, ok=False, code=e.code)
+            return _error(400, e.code, e.message)
+        state.vault.add(
+            form.grant_id,
+            form.executor_token,
+            user_id=info.user_id,
+            expires_at=info.expires_at,
+            scopes=tuple(info.scopes),
+        )
+        ui_session = state.vault.new_ui_session(info.user_id)
+        state.audit.append("authorize", grant_id=form.grant_id, user_id=info.user_id, ok=True)
+        resumed = await state.bank.resume_user(info.user_id, form.grant_id)
+        resp = JSONResponse(
+            {
+                "ok": True,
+                "grant_id": form.grant_id,
+                "user_id": info.user_id,
+                "expires_at": info.expires_at.isoformat(),
+                "ui_session": ui_session,
+                "resumed": resumed,
+                # 执行器本次运行的审计公钥指纹：请记下，事后可用来核对审计没有被整段替换
+                "audit_key_id": state.audit.key_id,
+            }
+        )
+        resp.set_cookie(UI_COOKIE, ui_session, httponly=True, samesite="strict")
+        return resp
+
+    @app.get("/ui/dialogs")
+    def list_dialogs(request: Request) -> JSONResponse:
+        user = ui_user(request)
+        if user is None:
+            return _error(401, "UI_UNAUTHORIZED", "请先在授权接入页完成授权")
+        dialogs: list[Dialog] = [*state.bank.open_dialogs(user), *state.agent.open_dialogs(user)]
+        return JSONResponse({"dialogs": [d.model_dump(mode="json") for d in dialogs]})
+
+    @app.get("/ui/dialogs/{cid}")
+    def get_dialog(cid: str, request: Request) -> JSONResponse:
+        user = ui_user(request)
+        if user is None:
+            return _error(401, "UI_UNAUTHORIZED", "请先在授权接入页完成授权")
+        d = (
+            state.agent.dialog(cid, user)
+            if cid.startswith("acf_")
+            else state.bank.dialog(cid, user)
+        )
+        if d is None:
+            return _error(404, "DIALOG_NOT_FOUND", "确认框不存在")
+        return JSONResponse(d.model_dump(mode="json"))
+
+    @app.post("/ui/dialogs/{cid}/action")
+    async def dialog_action(cid: str, request: Request) -> JSONResponse:
+        user = ui_user(request)
+        if user is None:
+            return _error(401, "UI_UNAUTHORIZED", "请先在授权接入页完成授权")
+        try:
+            body = ActionBody.model_validate(await request.json())
+        except (ValidationError, ValueError):
+            return _error(422, "ACTION_INVALID", "操作格式不正确")
+        try:
+            if cid.startswith("acf_"):
+                d = await state.agent.act(cid, user, body.nonce, body.action)
+            else:
+                d = await state.bank.act(cid, user, body.nonce, body.action, body.otp)
+        except DialogActionError as e:
+            return _error(e.http_status, e.code, e.message)
+        await state.bank.drain()
+        return JSONResponse(d.model_dump(mode="json"))
+
     return app
+
+
+async def _sweeper(state: ExecutorState, interval: float) -> None:
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await state.bank.sweep()
+            state.agent.sweep()
+        except Exception:  # 定时器不能因单次异常停掉
+            log.exception("确认到期检查失败")
+
+
+AUTHORIZE_PAGE = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Aurix 授权接入</title>
+<style>body{font-family:system-ui,sans-serif;max-width:560px;margin:40px auto;padding:0 16px}
+label{display:block;margin-top:14px}input{width:100%;padding:8px;box-sizing:border-box}
+button{margin-top:18px;padding:8px 20px}#msg{margin-top:16px;white-space:pre-wrap}</style></head>
+<body><h2>Aurix 授权接入</h2>
+<p>请把澜台“助手授权”页签发的两枚令牌和授权编号粘贴到这里。令牌不要发到聊天里。
+执行器令牌只保存在确认执行器的内存中；Agent 令牌会转交给 Aurix 运行时。</p>
+<form id="f"><label>授权编号（grt_…）<input name="grant_id" autocomplete="off" required></label>
+<label>Agent 令牌（lt_a_…）
+<input name="agent_token" type="password" autocomplete="off" required></label>
+<label>执行器令牌（lt_x_…）<input name="executor_token" type="password" autocomplete="off" required>
+</label><button type="submit">完成授权</button></form><div id="msg"></div>
+<script>
+document.getElementById("f").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const data = Object.fromEntries(new FormData(e.target).entries());
+  const r = await fetch("/ui/authorize", {method: "POST",
+    headers: {"Content-Type": "application/json"}, body: JSON.stringify(data)});
+  const j = await r.json();
+  e.target.reset();
+  document.getElementById("msg").textContent = j.ok
+    ? "授权成功，有效期至 " + j.expires_at + "。确认框会出现在这个浏览器里。"
+    : "授权失败：" + j.message;
+});
+</script></body></html>
+"""

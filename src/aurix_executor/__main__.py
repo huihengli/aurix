@@ -1,5 +1,7 @@
 """启动确认执行器：python -m aurix_executor"""
 
+from pathlib import Path
+
 import uvicorn
 
 from aurix_common.config import ExecutorSettings
@@ -11,7 +13,7 @@ def main() -> None:
     settings = ExecutorSettings()
     configure_logging(settings.log_level)
     uvicorn.run(
-        create_app(settings),
+        create_app(settings, data_dir=Path(settings.executor_data_dir)),
         host=settings.executor_host,
         port=settings.executor_port,
         log_config=None,

@@ -24,6 +24,12 @@ python -m venv .venv
 cp .env.example .env
 ```
 
+`.env` 里除大模型配置外，还要填 `INTERNAL_LINK_KEY`（执行器把 Agent 令牌转交给运行时时的签名密钥，两个进程读同一个值；不填则授权接入不可用）：
+
+```bash
+.venv/Scripts/python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
 ```bash
 .venv/Scripts/python -m pytest
 .venv/Scripts/python -m ruff check src tests
@@ -44,6 +50,26 @@ LANTAI_IT=1 .venv/Scripts/python -m pytest tests/integration
 .venv/Scripts/python -m aurix_agent      # 运行时，默认 127.0.0.1:8100
 .venv/Scripts/python -m aurix_executor   # 执行器，默认 127.0.0.1:8200
 ```
+
+授权接入：在澜台"助手授权"页签发授权（带执行器令牌），然后打开 `http://127.0.0.1:8200/ui/authorize`
+粘贴授权编号和两枚令牌；或用命令行确认框（同时负责显示确认框、输入验证码）：
+
+```bash
+.venv/Scripts/python -m aurix_executor.cli
+```
+
+执行器联调（执行器令牌不写进任何文件，只放在当前 shell 的环境变量里；`.env` 里照常要有 Agent 令牌）。
+PowerShell 里 `VAR=值 命令` 的写法不会设置环境变量，要先用 `$env:` 赋值：
+
+```powershell
+$env:LANTAI_EXECUTOR_TOKEN="lt_x_…"; $env:LANTAI_GRANT_ID="grt_…"; $env:LANTAI_IT="1"
+```
+
+```powershell
+.venv/Scripts/python -m pytest tests/integration/test_executor_live.py -rs
+```
+
+`-rs` 会打印跳过原因：缺哪个环境变量、或 `.env` 里没有 Agent 令牌。
 
 ## 约定
 
