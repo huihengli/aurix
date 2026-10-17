@@ -41,7 +41,13 @@ from aurix_executor.dialog import (
     new_nonce,
     nonce_hash,
 )
-from aurix_executor.dialog.templates import op_rows, op_title, risk_items
+from aurix_executor.dialog.templates import (
+    FREE_TEXT_NOTE,
+    has_free_text,
+    op_rows,
+    op_title,
+    risk_items,
+)
 from aurix_executor.errors import ExecCode, ExecError
 from aurix_executor.exec_client import ExecClient
 from aurix_executor.models import (
@@ -665,12 +671,14 @@ class ConfirmationManager:
                 closed_status=s.outcome.status.value if s.outcome else None,
             )
         requires_otp = op.status is OperationStatus.OTP_PENDING
+        rows = op_rows(op.type, op.summary)
         return Dialog(
             confirmation_id=s.id,
             kind=DialogKind.BANK_OPERATION,
             state=state,
             title=op_title(op.type),
-            rows=op_rows(op.type, op.summary),
+            rows=rows,
+            notes=[FREE_TEXT_NOTE] if has_free_text(rows) else [],
             risks=risk_items(op.risk.reasons),
             requires_otp=requires_otp,
             otp_hint=OTP_HINT if requires_otp else None,

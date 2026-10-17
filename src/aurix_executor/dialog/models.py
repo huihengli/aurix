@@ -37,6 +37,8 @@ class DialogRow(BaseModel):
 
     label: str
     value: str
+    # 助手填写的自由文本（附言、备注名、用途…）：标签已带"（助手填写）"，UI 应另加样式区分
+    free_text: bool = False
 
 
 class DialogRisk(BaseModel):

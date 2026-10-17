@@ -40,6 +40,7 @@ from aurix_executor.breaker import ExecutorBreaker
 from aurix_executor.dialog import (
     Dialog,
     DialogKind,
+    DialogRow,
     DialogState,
     DialogStep,
     content_hash,
@@ -48,6 +49,7 @@ from aurix_executor.dialog import (
 )
 from aurix_executor.dialog.templates import (
     AGENT_ACTION_TOOLS,
+    FREE_TEXT_NOTE,
     MEMORY_LABELS,
     NOTE_BANK_CONFIRM,
     NOTE_BANK_OTP,
@@ -58,6 +60,7 @@ from aurix_executor.dialog.templates import (
     TemplateError,
     check_value,
     format_money,
+    has_free_text,
     param_rows,
 )
 from aurix_executor.workflow import DialogActionError, UserAction
@@ -331,6 +334,10 @@ def _step_rows(step: AgentStep) -> DialogStep:
     return DialogStep(title=title, rows=rows, notes=notes)
 
 
+def _free_text_notes(rows: list[DialogRow]) -> list[str]:
+    return [FREE_TEXT_NOTE] if has_free_text(rows) else []
+
+
 def render_agent_dialog(cid: str, req: AgentConfirmationRequest, expires_at: datetime) -> Dialog:
     """按模板渲染；参数不符合模板时抛 TemplateError（请求被拒绝，不弹框）。"""
     kind = DialogKind(req.kind)
@@ -349,7 +356,7 @@ def render_agent_dialog(cid: str, req: AgentConfirmationRequest, expires_at: dat
             title=f"请确认以下操作：{step.title}",
             style="urgent" if urgent else "normal",
             rows=step.rows,
-            notes=step.notes,
+            notes=[*step.notes, *_free_text_notes(step.rows)],
         )
     if req.kind == "plan_approval":
         steps = [
@@ -360,10 +367,10 @@ def render_agent_dialog(cid: str, req: AgentConfirmationRequest, expires_at: dat
             **common,
             title=f"请确认以下计划（共 {len(steps)} 步）",
             steps=steps,
-            notes=[PLAN_NOTICE],
+            notes=[PLAN_NOTICE, *_free_text_notes([r for s in steps for r in s.rows])],
         )
-    memory = req.memory or {}
-    return Dialog(**common, title="要我记住以下信息吗？", rows=param_rows(memory, MEMORY_LABELS))
+    rows = param_rows(req.memory or {}, MEMORY_LABELS)
+    return Dialog(**common, title="要我记住以下信息吗？", rows=rows, notes=_free_text_notes(rows))
 
 
 class AgentConfirmationManager:

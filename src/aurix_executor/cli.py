@@ -30,11 +30,13 @@ def render_text(d: dict[str, Any]) -> str:
     if d.get("style") == "urgent":
         lines.append("│ ⚡ 紧急操作：一键确认")
     for row in d.get("rows", []):
-        lines.append(f"│ {row['label']}：{row['value']}")
+        mark = "✎ " if row.get("free_text") else ""
+        lines.append(f"│ {mark}{row['label']}：{row['value']}")
     for i, step in enumerate(d.get("steps", [])):
         lines.append(f"│ {step['title']}")
         for row in step.get("rows", []):
-            lines.append(f"│     {row['label']}：{row['value']}")
+            mark = "✎ " if row.get("free_text") else ""
+            lines.append(f"│     {mark}{row['label']}：{row['value']}")
         for note in step.get("notes", []):
             lines.append(f"│     · {note}")
         if i < len(d["steps"]) - 1:

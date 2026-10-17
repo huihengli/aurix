@@ -183,6 +183,22 @@ def op_title(op_type: str) -> str:
     return f"【请确认】{tpl.title}" if tpl else f"【请确认】银行操作（{op_type}）"
 
 
+# 澜台 summary 里由助手填写的字段：原样来自 prepare 请求，不是银行或任何人的核实结论
+BANK_FREE_TEXT_KEYS = frozenset({"memo"})
+FREE_TEXT_SUFFIX = "（助手填写）"
+FREE_TEXT_NOTE = "标有「助手填写」的内容由助手代填，不代表银行或任何人的核实结论，请自行核对"
+
+
+def _row(label: str, value: str, free_text: bool) -> DialogRow:
+    if free_text:
+        return DialogRow(label=label + FREE_TEXT_SUFFIX, value=value, free_text=True)
+    return DialogRow(label=label, value=value)
+
+
+def has_free_text(rows: list[DialogRow]) -> bool:
+    return any(r.free_text for r in rows)
+
+
 def op_rows(op_type: str, summary: Mapping[str, Any]) -> list[DialogRow]:
     """按模板顺序渲染 summary；模板外的字段按"键: 值"追加，不丢任何字段。"""
     tpl = OP_TEMPLATES.get(op_type)
@@ -194,13 +210,13 @@ def op_rows(op_type: str, summary: Mapping[str, Any]) -> list[DialogRow]:
             used.add(key)
             text = _display(key, summary[key])
             if text is not None:
-                rows.append(DialogRow(label=label, value=text))
+                rows.append(_row(label, text, key in BANK_FREE_TEXT_KEYS))
     for key, value in summary.items():
         if key in used:
             continue
         text = _display(key, value)
         if text is not None:
-            rows.append(DialogRow(label=str(key), value=text))
+            rows.append(_row(str(key), text, key in BANK_FREE_TEXT_KEYS))
     return rows
 
 
@@ -297,6 +313,26 @@ NOTE_IRREVERSIBLE = "执行后不可撤销"
 
 _LONG_DIGITS = re.compile(r"\d{9,}")
 MAX_VALUE_LEN = 100
+MAX_FREE_TEXT_LEN = 40
+
+# 能按格式校验的参数：不符合格式直接拒绝。不在表里的参数一律当作助手填写的自由文本显示。
+_MASKED = r"^[^\d*]{0,20}\s?\*{4}\d{4}$"  # "****1001" / "活期账户 ****1001" / "张三 ****3456"
+_MONEY_TEXT = r"^\d{1,12}\.\d{2}$"
+STRUCTURED_FORMATS: Mapping[str, re.Pattern[str]] = {
+    "account": re.compile(_MASKED),
+    "card": re.compile(_MASKED),
+    "payee": re.compile(r"^[^\d*（]{0,20}(\s?\*{4}\d{4}|（尾号 \d{4}）)$"),
+    "amount": re.compile(_MONEY_TEXT),
+    "single_limit": re.compile(_MONEY_TEXT),
+    "daily_limit": re.compile(_MONEY_TEXT),
+    "available_after": re.compile(_MONEY_TEXT),
+    "shares": re.compile(r"^\d{1,12}(\.\d{1,2})?$"),
+    "until": re.compile(r"^\d{4}-\d{2}-\d{2}$"),
+    "birthday": re.compile(r"^(\d{4}-)?\d{2}-\d{2}$"),
+    "holding": re.compile(r"^[a-z]{1,5}_[A-Za-z0-9]{1,40}$"),
+    "mandate": re.compile(r"^[a-z]{1,5}_[A-Za-z0-9]{1,40}$"),
+    "order_ref": re.compile(r"^[A-Za-z0-9_-]{1,60}$"),
+}
 
 
 class TemplateError(ValueError):
@@ -313,13 +349,20 @@ def check_value(key: str, value: str) -> str:
 
 
 def param_rows(params: Mapping[str, str], labels: Mapping[str, str]) -> list[DialogRow]:
+    """格式化参数必须符合格式；其余参数是自由文本：限长 40 字，标签标"（助手填写）"。"""
     rows: list[DialogRow] = []
     for key, value in params.items():
         label = labels.get(key)
         if label is None:
             raise TemplateError(f"不支持的参数 {key}")
         text = check_value(key, value)
-        rows.append(
-            DialogRow(label=label, value=format_money(text) if key in PARAM_MONEY else text)
-        )
+        fmt = STRUCTURED_FORMATS.get(key)
+        if fmt is not None:
+            if not fmt.match(text):
+                raise TemplateError(f"参数 {key} 格式不正确")
+            rows.append(_row(label, format_money(text) if key in PARAM_MONEY else text, False))
+        else:
+            if len(text) > MAX_FREE_TEXT_LEN:
+                raise TemplateError(f"参数 {key} 过长")
+            rows.append(_row(label, text, True))
     return rows
