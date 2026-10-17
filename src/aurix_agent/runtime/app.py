@@ -1,14 +1,22 @@
 """Agent 运行时 HTTP 服务。
 
-目前提供健康检查和授权接入的内部接口：执行器在用户完成授权接入后，把 Agent 令牌交到这里。
-对话接口随 S5 加入。
+- 健康检查；
+- 授权接入的内部接口：执行器在用户完成授权接入后，把 Agent 令牌交到这里；
+- 对话接口（渠道无关的统一消息接口）：`POST /chat`、主动消息 `GET /sessions/{id}/outbox`；
+- 审计回放的只读接口：`GET /audit/anchor`（外部锚定：执行器公钥指纹与最新检查点）、
+  `GET /audit/trace/{trace_id}`（按 trace 回放一轮的决策链路）。
+确认框不在这里：确认只能在执行器的确认 UI 里由用户本人完成。
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import ipaddress
 import time
+from collections.abc import AsyncIterator
 from datetime import datetime
+from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Request
@@ -16,7 +24,9 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from aurix_agent.bank import BankClient, BankError
+from aurix_agent.llm import LLMClient
 from aurix_agent.runtime.credentials import AgentIdentity, CredentialError, CredentialStore
+from aurix_agent.runtime.service import AgentRuntime, RuntimeNotReady
 from aurix_common.clock import BackendSyncedClock, Clock
 from aurix_common.config import RuntimeSettings
 from aurix_common.http_guard import install_local_guards
@@ -33,6 +43,13 @@ class CredentialHandoff(BaseModel):
     runtime_key: str = Field(max_length=200)
 
 
+class ChatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field("default", pattern=r"^[A-Za-z0-9_-]{1,40}$")
+    text: str = Field(min_length=1, max_length=2000)
+
+
 def _is_loopback(request: Request) -> bool:
     host = request.client.host if request.client else ""
     try:
@@ -47,12 +64,62 @@ def create_app(
     clock: Clock | None = None,
     bank_transport: httpx.AsyncBaseTransport | None = None,
     wall: WallClock = time.time,
+    llm: LLMClient | None = None,
+    executor_transport: httpx.AsyncBaseTransport | None = None,
+    data_dir: str | Path | None = None,
+    event_poll_seconds: float | None = 5.0,
+    explain: bool = True,
 ) -> FastAPI:
     settings = settings or RuntimeSettings()
     clk: Clock = clock or BackendSyncedClock(settings.bank_tz)
     credentials = CredentialStore(clk)
-    app = FastAPI(title="Aurix Agent Runtime", docs_url=None, redoc_url=None, openapi_url=None)
+    runtime: AgentRuntime | None = None
+
+    def get_runtime() -> AgentRuntime:
+        """首次对话时才创建（审计文件、预留账本落在数据目录里）。"""
+        nonlocal runtime
+        if runtime is None:
+            runtime = AgentRuntime(
+                settings,
+                clk,
+                credentials,
+                llm=llm,
+                bank_transport=bank_transport,
+                executor_transport=executor_transport,
+                data_dir=data_dir,
+                explain=explain,
+            )
+            app.state.runtime = runtime
+        return runtime
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        poller: asyncio.Task[None] | None = None
+        if event_poll_seconds is not None:
+            poller = asyncio.create_task(_poll(event_poll_seconds))
+        try:
+            yield
+        finally:
+            if poller is not None:
+                poller.cancel()
+            if runtime is not None:
+                await runtime.aclose()
+
+    async def _poll(interval: float) -> None:
+        while True:
+            await asyncio.sleep(interval)
+            if runtime is not None:
+                await runtime.poll_events()
+
+    app = FastAPI(
+        title="Aurix Agent Runtime",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=lifespan,
+    )
     app.state.credentials = credentials
+    app.state.runtime = None
     install_local_guards(app, settings.runtime_allowed_hosts)
     link_key = settings.internal_link_key
     verifier = LinkVerifier(link_key, wall=wall) if link_key is not None else None
@@ -115,5 +182,63 @@ def create_app(
                 "expires_at": cred.expires_at.isoformat(),
             }
         )
+
+    # ---------------- 对话（统一消息接口） ----------------
+
+    @app.post("/chat")
+    async def chat(request: Request) -> JSONResponse:
+        if not _is_loopback(request):
+            return JSONResponse({"code": "FORBIDDEN", "message": "只接受本机连接"}, 403)
+        try:
+            body = ChatRequest.model_validate_json(await request.body())
+        except (ValidationError, ValueError):
+            return JSONResponse({"code": "REQUEST_INVALID", "message": "请求结构不合法"}, 422)
+        try:
+            session = get_runtime().session(body.session_id)
+        except RuntimeNotReady as e:
+            return JSONResponse({"code": e.code, "message": e.message}, 409)
+        reply = await session.handle(body.text)
+        return JSONResponse(
+            {
+                "session_id": body.session_id,
+                "trace_id": reply.trace_id,
+                "kind": reply.kind,
+                "reply": reply.text,
+                "options": reply.options,
+                "notices": reply.notices,
+                "plan": reply.plan,
+                "anchor": reply.anchor,
+            }
+        )
+
+    @app.get("/sessions/{session_id}/outbox")
+    def outbox(session_id: str, request: Request) -> JSONResponse:
+        """主动消息（计划经事件同步推进后的结果等），取走即清空。"""
+        if not _is_loopback(request):
+            return JSONResponse({"code": "FORBIDDEN", "message": "只接受本机连接"}, 403)
+        s = runtime.sessions.get(session_id) if runtime is not None else None
+        messages = list(s.outbox) if s is not None else []
+        if s is not None:
+            s.outbox.clear()
+        return JSONResponse({"messages": messages})
+
+    # ---------------- 审计回放（只读） ----------------
+
+    @app.get("/audit/anchor")
+    def audit_anchor(request: Request) -> JSONResponse:
+        if not _is_loopback(request):
+            return JSONResponse({"code": "FORBIDDEN", "message": "只接受本机连接"}, 403)
+        if runtime is None:
+            return JSONResponse({"code": "NOT_STARTED", "message": "还没有对话"}, 404)
+        return JSONResponse(runtime.anchor())
+
+    @app.get("/audit/trace/{trace_id}")
+    def audit_trace(trace_id: str, request: Request) -> JSONResponse:
+        """一轮对话的完整决策链路（已脱敏；引用编号不还原明文）。"""
+        if not _is_loopback(request):
+            return JSONResponse({"code": "FORBIDDEN", "message": "只接受本机连接"}, 403)
+        if runtime is None:
+            return JSONResponse({"records": []})
+        return JSONResponse({"records": runtime.audit.trace(trace_id)})
 
     return app

@@ -1,0 +1,125 @@
+"""运行时对话接口（`POST /chat`）与审计回放接口：经 HTTP 走一遍编排。"""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import httpx
+from pydantic import SecretStr
+
+from aurix_agent.llm.fake import FakeLLM
+from aurix_agent.runtime.app import create_app
+from aurix_agent.runtime.credentials import AgentIdentity
+from aurix_common.config import RuntimeSettings
+from executor_harness import harness
+from fake_lantai import AGENT_TOKEN, GRANT_ID, USER_ID
+from fake_lantai_v1 import FakeLantaiV1
+
+
+async def test_chat_endpoint_end_to_end(tmp_path: Path) -> None:
+    async with harness(bank_factory=FakeLantaiV1) as h:
+        assert h.exec_transport is not None
+        llm = FakeLLM(
+            [
+                FakeLLM.call("get_balance", account_id="acc_001"),
+                FakeLLM.call("reply", text="活期账户可用余额 50800.00 元。"),
+                FakeLLM.call(
+                    "submit_plan",
+                    goal="转账",
+                    nodes=[
+                        {
+                            "id": "n1",
+                            "tool": "prepare_transfer",
+                            "args": {
+                                "from_account_id": "acc_001",
+                                "payee_id": "pye_001",
+                                "amount": "200.00",
+                            },
+                        }
+                    ],
+                ),
+            ]
+        )
+        app = create_app(
+            RuntimeSettings(  # type: ignore[call-arg]
+                _env_file=None,
+                bank_base_url="http://bank",
+                executor_url="http://executor",
+                runtime_allowed_hosts=["runtime"],
+            ),
+            clock=h.clock,
+            bank_transport=httpx.MockTransport(h.bank),
+            llm=llm,
+            executor_transport=h.exec_transport,
+            data_dir=tmp_path,
+            event_poll_seconds=None,
+            explain=False,
+        )
+        rt = httpx.AsyncClient(
+            base_url="http://runtime",
+            transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 50002)),
+            timeout=30,
+        )
+        try:
+            r = await rt.post("/chat", json={"session_id": "s1", "text": "我还有多少钱"})
+            assert r.status_code == 409 and r.json()["code"] == "NOT_AUTHORIZED"
+
+            # 授权接入：执行器转交的 Agent 令牌与通道密钥（与 harness 中执行器签发的是同一枚）
+            cred = h.credentials.current()
+            assert cred is not None
+
+            async def ok(_: SecretStr) -> AgentIdentity:
+                return AgentIdentity(USER_ID, ("read", "prepare", "protect"), cred.expires_at)
+
+            await app.state.credentials.accept(
+                AGENT_TOKEN, GRANT_ID, cred.executor_key.get_secret_value(), ok
+            )
+
+            r = await rt.post("/chat", json={"session_id": "s1", "text": "我还有多少钱"})
+            assert r.status_code == 200, r.text
+            assert "50800.00" in r.json()["reply"]
+
+            task = asyncio.create_task(
+                rt.post("/chat", json={"session_id": "s1", "text": "给李四转200"})
+            )
+            d = await h.dialog()
+            assert (await h.act(d, "confirm")).status_code == 200
+            body = (await task).json()
+            assert body["kind"] == "plan" and "已执行" in body["reply"]
+            assert body["anchor"]["executor_key_id"] == h.executor.audit.key_id
+
+            trace = (await rt.get(f"/audit/trace/{body['trace_id']}")).json()["records"]
+            assert {x["event"] for x in trace} >= {"user_message", "confirmation", "reply"}
+            anchor = (await rt.get("/audit/anchor")).json()
+            assert anchor["checkpoint_hash"] and anchor["runtime_size"] >= len(trace)
+            assert (await rt.get("/sessions/s1/outbox")).json() == {"messages": []}
+            assert (tmp_path / "audit.jsonl").exists()
+
+            # 本机入口防护：非 JSON 写请求、错误的会话编号
+            r = await rt.post("/chat", content="hi", headers={"content-type": "text/plain"})
+            assert r.status_code == 415
+            r = await rt.post("/chat", json={"session_id": "../x", "text": "hi"})
+            assert r.status_code == 422
+        finally:
+            await rt.aclose()
+            runtime = app.state.runtime
+            if runtime is not None:
+                await runtime.aclose()
+
+
+def test_cli_adapter_round_trip() -> None:
+    from aurix_agent import cli
+
+    def runtime(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/outbox"):
+            return httpx.Response(200, json={"messages": ["计划已完成"]})
+        return httpx.Response(200, json={"reply": "好的", "options": ["李四", "王五"]})
+
+    inputs = iter(["给他转200", "exit"])
+    printed: list[str] = []
+    with httpx.Client(base_url="http://runtime", transport=httpx.MockTransport(runtime)) as http:
+        assert cli.run(http, "cli", read=lambda _: next(inputs), out=printed.append) == 0
+    assert "Aurix：好的" in printed and "  [2] 王五" in printed
+    assert "Aurix（提醒）：计划已完成" in printed
+    assert cli.CHAT_TIMEOUT_SECONDS > 300  # 要能等到用户在确认框里操作完
