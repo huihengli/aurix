@@ -24,6 +24,12 @@ python -m venv .venv
 cp .env.example .env
 ```
 
+`.env` 里除大模型配置外，还要填 `INTERNAL_LINK_KEY`（执行器把 Agent 令牌转交给运行时时的签名密钥，两个进程读同一个值；不填则授权接入不可用）：
+
+```bash
+.venv/Scripts/python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
 ```bash
 .venv/Scripts/python -m pytest
 .venv/Scripts/python -m ruff check src tests
