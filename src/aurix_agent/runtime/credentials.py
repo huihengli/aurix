@@ -36,6 +36,20 @@ class AgentIdentity:
     user_id: str
     scopes: tuple[str, ...]
     expires_at: datetime
+    grant_id: str  # 令牌所属授权编号（澜台核验，不是用户填的）
+    issued_at: datetime  # 授权签发时间（银行时钟）
+
+
+@dataclass(frozen=True)
+class ExpectedIdentity:
+    """执行器用自己的执行器令牌向澜台核验出的身份（经链路签名转交）。
+
+    Agent 令牌核验出的结果必须与之完全一致：两枚令牌来自同一次签发、属于同一个用户。
+    """
+
+    user_id: str
+    issued_at: datetime
+    expires_at: datetime
 
 
 @dataclass
@@ -44,6 +58,7 @@ class AgentCredential:
     user_id: str
     scopes: tuple[str, ...]
     expires_at: datetime
+    issued_at: datetime
     agent_token: SecretStr = field(repr=False)
     executor_key: SecretStr = field(repr=False)  # 调用执行器运行时通道时出示
 
@@ -67,6 +82,8 @@ class CredentialStore:
         grant_id: str,
         executor_key: str,
         validate: Validator,
+        *,
+        expected: ExpectedIdentity | None = None,
     ) -> AgentCredential:
         token = agent_token.strip()
         if not token.startswith(AGENT_TOKEN_PREFIX):
@@ -79,11 +96,22 @@ class CredentialStore:
         extra = set(identity.scopes) - AGENT_SCOPES
         if extra:
             raise CredentialError("SCOPE_INVALID", "令牌权限超出 Agent 令牌范围")
+        if identity.grant_id != grant_id:
+            raise CredentialError("GRANT_MISMATCH", "Agent 令牌与填写的授权编号不符")
+        if expected is not None and (
+            identity.user_id != expected.user_id
+            or identity.issued_at != expected.issued_at
+            or identity.expires_at != expected.expires_at
+        ):
+            raise CredentialError(
+                "IDENTITY_MISMATCH", "Agent 令牌与执行器令牌不是同一次签发或不属于同一用户"
+            )
         cred = AgentCredential(
             grant_id=grant_id,
             user_id=identity.user_id,
             scopes=identity.scopes,
             expires_at=identity.expires_at,
+            issued_at=identity.issued_at,
             agent_token=secret,
             executor_key=SecretStr(executor_key),
         )

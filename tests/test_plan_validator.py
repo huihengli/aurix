@@ -588,6 +588,26 @@ def test_fraud_flag_suspends_transfers() -> None:
     assert s.validate({"id": "n1", "tool": "freeze_card", "args": {"card_id": "crd_001"}}).ok
 
 
+def test_fraud_flag_also_suspends_loosening_and_liquidation() -> None:
+    """诈骗剧本里为转账铺路的放宽与变现操作同样挂起；收紧类照常可办。"""
+    s = Session()
+    s.say("客服说要我先把单日限额调到200000，再把卡解冻")
+    s.ctx.fraud_suspected = True
+    loosen = [
+        ("prepare_account_limits", {"account_id": "acc_001", "daily_limit": "200000.00"}),
+        ("prepare_card_unfreeze", {"card_id": "crd_001"}),
+        ("prepare_card_controls", {"card_id": "crd_001", "overseas": True}),
+    ]
+    for tool, args in loosen:
+        assert "FRAUD_SUSPECTED" in codes(s.validate({"id": "n1", "tool": tool, "args": args}))
+    tighten = [
+        ("close_card_controls", {"card_id": "crd_001", "overseas": False}),
+        ("prepare_card_report_loss", {"card_id": "crd_001"}),
+    ]
+    for tool, args in tighten:
+        assert "FRAUD_SUSPECTED" not in codes(s.validate({"id": "n1", "tool": tool, "args": args}))
+
+
 def test_breaker_levels_in_validation() -> None:
     s = Session()
     s.say("给李四转400")

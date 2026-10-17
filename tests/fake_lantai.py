@@ -1,6 +1,8 @@
 """有状态的假澜台：`GET /api/v1/me` 与 `/api/exec/*` 四个接口，行为对照
 `docs/澜台Agent接口文档.md` §4、§12 与澜台后端实现。只用于测试。
 
+另有 `GET /api/exec/me`（执行器令牌身份）；`/api/v1/me` 带授权编号与签发时间。
+
 `TEST_OTP` 是这个假银行自己的验证码（相当于澜台的保底固定验证码）：测试脚本扮演用户，
 在确认框里输入它，走与真人相同的路径。Aurix 产品代码里没有任何验证码配置。
 """
@@ -56,7 +58,20 @@ class FakeLantai:
     fail_before: dict[str, int] = field(default_factory=dict)  # 处理前就连接失败
     auth_error: str | None = None  # 让 /api/exec 返回 AUTH_*
     token_expires_at: datetime | None = None
+    token_issued_at: datetime | None = None  # 默认取创建时的银行时间
+    exec_identity_override: dict[str, Any] = field(default_factory=dict)  # 篡改 /api/exec/me
     _seq: int = 0
+
+    def __post_init__(self) -> None:
+        if self.token_issued_at is None:
+            self.token_issued_at = self.clock.now() - timedelta(minutes=1)
+
+    def _expires(self) -> datetime:
+        if self.token_expires_at is None:
+            # 与签发时间绑定，不随测试拨钟变化（真实澜台的到期时间是签发时就定下的）
+            issued = self.token_issued_at or self.clock.now()
+            self.token_expires_at = issued + timedelta(minutes=31)
+        return self.token_expires_at
 
     # ---- 造数据 ----
 
@@ -135,7 +150,8 @@ class FakeLantai:
         return [
             c
             for c in self.calls
-            if c[1].startswith("/api/exec/") and (kind is None or c[1].endswith(kind))
+            # 只数操作类调用（确认、验证码、拒绝、详情）；授权接入时的身份查询不算
+            if c[1].startswith("/api/exec/operations/") and (kind is None or c[1].endswith(kind))
         ]
 
     # ---- HTTP ----
@@ -152,7 +168,6 @@ class FakeLantai:
         if path == "/api/v1/me":
             if token != AGENT_TOKEN:
                 return _fail(401, "AUTH_INVALID", "令牌无效")
-            expires = self.token_expires_at or self.clock.now() + timedelta(minutes=30)
             return _ok(
                 {
                     "user_id": USER_ID,
@@ -160,7 +175,26 @@ class FakeLantai:
                     "phone_masked": "138****0001",
                     "token_kind": "agent_token",
                     "scopes": ["prepare", "protect", "read"],
-                    "token_expires_at": expires.isoformat(),
+                    "grant_id": GRANT_ID,
+                    "token_issued_at": (self.token_issued_at or self.clock.now()).isoformat(),
+                    "token_expires_at": self._expires().isoformat(),
+                }
+            )
+        if path == "/api/exec/me":
+            if token != EXECUTOR_TOKEN:
+                code = "CHANNEL_NOT_ALLOWED" if token == AGENT_TOKEN else "AUTH_INVALID"
+                return _fail(403 if token == AGENT_TOKEN else 401, code, "仅限执行器令牌")
+            if self.auth_error:
+                return _fail(401, self.auth_error, "令牌失效")
+            return _ok(
+                {
+                    "token_kind": "executor_token",
+                    "user_id": USER_ID,
+                    "grant_id": GRANT_ID,
+                    "scopes": ["confirm", "otp"],
+                    "issued_at": (self.token_issued_at or self.clock.now()).isoformat(),
+                    "expires_at": self._expires().isoformat(),
+                    **self.exec_identity_override,
                 }
             )
         m = _EXEC.match(path)

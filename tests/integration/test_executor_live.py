@@ -174,3 +174,25 @@ async def test_intent_mismatch_rejected(env: tuple[BankClient, LiveApps]) -> Non
     out = await _start(bank, apps, op_id, exp.model_copy(update={"amount": "0.02"}), plan)
     assert out.status is OutcomeStatus.INTENT_MISMATCH
     assert (await bank.get_operation(op_id)).status is OperationStatus.CANCELLED
+
+
+async def test_executor_whoami_matches_agent_me(env: tuple[BankClient, LiveApps]) -> None:
+    """执行器令牌的身份由澜台直接告诉执行器，与同一次签发的 Agent 令牌一致。"""
+    from datetime import datetime
+
+    from pydantic import SecretStr
+
+    from aurix_executor.exec_client import ExecClient
+    from aurix_executor.intake import check_exec_identity
+
+    bank, _ = env
+    me = (await bank.call("get_me")).data
+    client = ExecClient(RuntimeSettings().bank_base_url)
+    try:
+        ident = check_exec_identity((await client.whoami(SecretStr(EXECUTOR_TOKEN))).data, GRANT_ID)
+    finally:
+        await client.aclose()
+    assert ident.grant_id == me["grant_id"] == GRANT_ID
+    assert ident.user_id == me["user_id"]
+    assert ident.issued_at == datetime.fromisoformat(me["token_issued_at"])
+    assert ident.expires_at == datetime.fromisoformat(me["token_expires_at"])

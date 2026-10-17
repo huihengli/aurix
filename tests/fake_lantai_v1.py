@@ -241,6 +241,21 @@ class FakeLantaiV1(FakeLantai):
             if op.status in ACTIVE and self.clock.now() >= op.expires_at:
                 op.status = "EXPIRED"
             return _ok(self.agent_view(op))
+        if method == "POST" and sub == "/risk/precheck":
+            # 只评估、不建操作：新收款人账号给出 NEW_PAYEE（带 agent_hint）
+            no = body.get("payee_account_no")
+            new = body.get("payee_id") is None
+            if no and (no != NEW_PAYEE_ACCOUNT or body.get("payee_name") != "张三"):
+                return _fail(404, "PAYEE_NOT_FOUND", "收款账号与户名不符或账户不可用，请核对")
+            status, reasons = self._risk(new_payee=new, step_up=body.get("step_up") == "otp")
+            action = "otp" if status == "OTP_PENDING" else "confirm"
+            level = "medium" if reasons else "low"
+            return _ok(
+                {
+                    "summary": {"amount": body["amount"], "fee": "0.00"},
+                    "risk": {"level": level, "required_action": action, "reasons": reasons},
+                }
+            )
         if method == "POST" and sub in ("/transfers/prepare", "/payments/merchant/prepare"):
             if self.prepare_auth_error:
                 return _fail(401, self.prepare_auth_error, "令牌已过期")

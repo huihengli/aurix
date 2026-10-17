@@ -159,6 +159,53 @@ def test_evidence_counts_list_lengths_and_decimals() -> None:
     assert not ev.covers(Decimal("16"))
 
 
+def _two_payees() -> Evidence:
+    return _ev(
+        {
+            "items": [
+                {"counterparty": "李四", "amount": "200.00", "memo": "生活费"},
+                {"counterparty": "王五", "amount": "300.00", "memo": "房租"},
+            ]
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "你给王五转了 200 元",  # 200 是转给李四的
+        "李四收到了 300.00 元",
+        "给王五转了两百元",  # 中文金额同样换算后核对
+    ],
+)
+def test_number_bound_to_wrong_entity_flagged(reply: str) -> None:
+    issues = check_reply(reply, _two_payees(), success_allowed=False)
+    assert [i.kind for i in issues] == ["misattributed_number"]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "你给李四转了 200 元，给王五转了 300 元",
+        "李四是你的常用收款人，你本月共支出 300 元",  # 金额所在分句没提对象：不做跨句推断
+        "张三的那笔 200 元",  # 证据里根本没有张三：无从判断，交给数字溯源
+    ],
+)
+def test_number_binding_passes(reply: str) -> None:
+    assert check_reply(reply, _two_payees(), success_allowed=False) == []
+
+
+def test_user_words_bind_entity_and_amount() -> None:
+    ev = Evidence()
+    ev.add_text("给李四转200，给王五转50")
+    ev.add_data({"name": "李四"})
+    ev.add_data({"name": "王五"})
+    assert check_reply("给李四转 200 元", ev, success_allowed=False) == []
+    assert [i.kind for i in check_reply("给王五转 200 元", ev, success_allowed=False)] == [
+        "misattributed_number"
+    ]
+
+
 # ---------------- 路由 ----------------
 
 
@@ -195,3 +242,27 @@ def test_reasserts() -> None:
     assert reasserts("再转一次")
     assert not reasserts("好吧")
     assert not reasserts("算了，不转了")
+
+
+# ---------------- agent_hint 标注 ----------------
+
+
+def test_agent_hint_labelled_as_suggestion() -> None:
+    from aurix_agent.graph.gateway import HINT_LABEL, label_hints
+
+    data = {
+        "risk": {
+            "reasons": [
+                {"code": "NEW_PAYEE", "message": "首次向该收款人转账", "agent_hint": "提醒核实"},
+                {"code": "X", "agent_hint": ""},
+            ]
+        },
+        "items": [{"memo": "agent_hint 不是键名时不动"}],
+    }
+    out = label_hints(data)
+    reasons = out["risk"]["reasons"]
+    assert reasons[0]["agent_hint"] == HINT_LABEL + "提醒核实"
+    assert reasons[0]["message"] == "首次向该收款人转账"  # 风控原文不动
+    assert reasons[1]["agent_hint"] == ""  # 空建议不加前缀
+    assert out["items"] == data["items"]
+    assert data["risk"]["reasons"][0]["agent_hint"] == "提醒核实"  # 原数据不被修改

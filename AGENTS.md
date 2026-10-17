@@ -27,6 +27,7 @@
 | `docs/Agent架构设计.md` | 整体分层、职责边界、赛题分级表、日累计、`step_up` |
 | `docs/Agent详细设计.md` | 敏感引用机制、编排方式、计划 DSL、统一确认中心、记忆、事件、回复防幻觉、已定决策、Aurix 资金预留（§17） |
 | `docs/确认执行器设计.md` | 确认执行器：凭据、预检 P1–P9、确认框、nonce、放行凭证、错误处理、审计 |
+| `docs/澜台后端配合需求.md` | 需要澜台实现的接口改动（令牌身份查询 `GET /api/exec/me`、`/api/v1/me` 增加字段），接入前 Aurix 不调用 |
 | `docs/澜台Agent接口文档.md` | 澜台 `/api/v1`（42 个接口，资金预留已移除）与 `/api/exec` 的权威说明，**以它为准** |
 | `docs/md-agent-agent-sharded-knuth.md` | v1 草案，已被取代，仅供参考 |
 

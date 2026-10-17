@@ -390,6 +390,7 @@ class AgentConfirmationManager:
         self._by_id: dict[str, AgentConfirmation] = {}
         self._by_key: dict[tuple[str, ...], AgentConfirmation] = {}
         breaker.add_listener(lambda session_id, _reason: self.lock_session(session_id))
+        breaker.add_grant_listener(lambda grant_id, _reason: self.lock_grant(grant_id))
 
     def submit(self, req: AgentConfirmationRequest, user_id: str) -> AgentConfirmation:
         key = (req.session_id, req.kind, req.plan_id or "", req.node_id or "", req.payload_hash)
@@ -408,7 +409,7 @@ class AgentConfirmationManager:
         self._audit.append(
             "request_received", **conf.audit_ctx(), steps=[s.tool for s in req.steps]
         )
-        if self._breaker.is_locked(req.session_id):
+        if self._breaker.is_locked(req.session_id, req.grant_id):
             self._audit.append("precheck", **conf.audit_ctx(), check="P4", passed=False)
             self._close(conf, AgentOutcomeStatus.SESSION_LOCKED)
             return conf
@@ -439,6 +440,11 @@ class AgentConfirmationManager:
     def lock_session(self, session_id: str) -> None:
         for conf in self._by_id.values():
             if conf.request.session_id == session_id and conf.is_open:
+                self._close(conf, AgentOutcomeStatus.SESSION_LOCKED)
+
+    def lock_grant(self, grant_id: str) -> None:
+        for conf in self._by_id.values():
+            if conf.grant_id == grant_id and conf.is_open:
                 self._close(conf, AgentOutcomeStatus.SESSION_LOCKED)
 
     def get(self, cid: str) -> AgentConfirmation | None:

@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -20,9 +20,10 @@ from aurix_agent.bank import BankClient
 from aurix_agent.confirm_client import ConfirmClient
 from aurix_agent.graph import Reply, Session
 from aurix_agent.llm.fake import FakeLLM, Step
+from aurix_agent.policy.user_guard import UserGuardStore
 from aurix_agent.reserve import ReservationLedger
 from executor_harness import Harness, harness
-from fake_lantai import AGENT_TOKEN, TEST_OTP
+from fake_lantai import AGENT_TOKEN, GRANT_ID, TEST_OTP
 from fake_lantai_v1 import FakeLantaiV1
 
 
@@ -52,6 +53,13 @@ class AgentHarness:
     audit: AuditLog
     ledger: ReservationLedger
     exec_switch: Switch
+    guard: UserGuardStore | None = None
+    make_session: Callable[[str], Session] | None = None
+
+    def other_session(self, session_id: str) -> Session:
+        """同一用户、同一授权下的另一个会话（换会话编号）。"""
+        assert self.make_session is not None
+        return self.make_session(session_id)
 
     def script(self, steps: Iterable[Step]) -> None:
         self.llm._script.extend(steps)
@@ -86,35 +94,51 @@ class AgentHarness:
 
 
 @asynccontextmanager
-async def agent_harness(*, explain: bool = False) -> AsyncIterator[AgentHarness]:
+async def agent_harness(
+    *, explain: bool = False, guard: bool = False
+) -> AsyncIterator[AgentHarness]:
     async with harness(bank_factory=FakeLantaiV1) as h:
         bank = h.bank
         assert isinstance(bank, FakeLantaiV1) and h.exec_transport is not None
         switch = Switch(h.exec_transport)
         confirm = ConfirmClient("http://executor", h.credentials, transport=switch)
-        bank_client = BankClient(
-            "http://bank", AGENT_TOKEN, transport=httpx.MockTransport(bank), sleep=_no_sleep
-        )
         audit = AuditLog(h.clock)
         ledger = ReservationLedger(h.clock)
         llm = FakeLLM([])
         cred = h.credentials.current()
         assert cred is not None
-        session = Session(
-            "ses_e2e",
-            cred.user_id,
-            clock=h.clock,
-            bank=bank_client,
-            confirm=confirm,
-            llm=llm,
-            audit=audit,
-            ledger=ledger,
-            witness=AuditWitness(audit, confirm),
-            explain=explain,
-        )
+        user_id = cred.user_id
+        guard_store = UserGuardStore(":memory:", h.clock) if guard else None
+        clients: list[BankClient] = []
+
+        def make(session_id: str) -> Session:
+            bank_client = BankClient(
+                "http://bank", AGENT_TOKEN, transport=httpx.MockTransport(bank), sleep=_no_sleep
+            )
+            clients.append(bank_client)
+            return Session(
+                session_id,
+                user_id,
+                clock=h.clock,
+                bank=bank_client,
+                confirm=confirm,
+                llm=llm,
+                audit=audit,
+                ledger=ledger,
+                witness=AuditWitness(audit, confirm),
+                explain=explain,
+                guard=guard_store,
+                grant_id=lambda: GRANT_ID,
+            )
+
         try:
-            yield AgentHarness(h, bank, llm, session, audit, ledger, switch)
+            yield AgentHarness(
+                h, bank, llm, make("ses_e2e"), audit, ledger, switch, guard_store, make
+            )
         finally:
-            await bank_client.aclose()
+            for c in clients:
+                await c.aclose()
             await confirm.aclose()
             ledger.close()
+            if guard_store is not None:
+                guard_store.close()

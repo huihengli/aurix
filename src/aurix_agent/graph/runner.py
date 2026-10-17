@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 import secrets
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import date
 from decimal import Decimal
 from typing import Any, Literal
@@ -127,7 +127,9 @@ class PlanExecutor:
         audit: AuditLog,
         witness: AuditWitness | None = None,
         checkpoint: Callable[[], None] | None = None,
+        on_locked: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
+        self.on_locked = on_locked  # 熔断升到会话锁定时由会话层处理（执行器锁定 + 用户级锁定）
         self.state = state
         self.bank = bank
         self.confirm = confirm
@@ -911,10 +913,13 @@ class PlanExecutor:
         level = self.state.cb.record(event)
         self.audit.append(AuditEvent.BREAKER, {"event": event, "level": level.name})
         if self.state.cb.locked and not was_locked:
-            # 运行时熔断升到会话锁定：执行器拒绝本会话一切新确认、释放未终态操作
-            await self.confirm.lock_session(
-                self.state.session_id, f"runtime breaker: {event.value}"
-            )
+            # 运行时熔断升到会话锁定：执行器拒绝本会话（及本次授权）一切新确认、释放未终态操作；
+            # 会话层再把锁定提到用户级并开工单
+            reason = f"runtime breaker: {event.value}"
+            if self.on_locked is not None:
+                await self.on_locked(reason)
+            else:
+                await self.confirm.lock_session(self.state.session_id, reason)
 
     # ---------------- 展示 / 期望值 ----------------
 

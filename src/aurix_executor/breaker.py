@@ -4,6 +4,10 @@
 也可以通过 `POST /sessions/{id}/lock` 直接锁定。锁定只能加，不能由运行时解除：
 会话锁定后执行器拒绝所有新确认请求，并 reject 该会话所有未终态的操作。
 同样的信号也随 `ConfirmationOutcome.signals` 交给运行时熔断器做分级（限流 / 只允许绿色 / 锁定）。
+
+运行时要求锁定时，执行器同时锁住这次**授权**（`grant_id`，取自运行时通道密钥绑定的授权，
+不是运行时自报）：同一授权下换任何会话编号都弹不出确认框。要再办理业务，只能由用户在澜台
+重新签发授权——这是执行器之外、经澜台登录的人工动作，被攻破的运行时做不到。
 """
 
 from __future__ import annotations
@@ -40,11 +44,28 @@ class ExecutorBreaker:
     def __init__(self, clock: Clock) -> None:
         self._clock = clock
         self._sessions: dict[str, _SessionBreaker] = {}
+        self._grants: dict[str, str] = {}  # 被锁定的授权 → 原因
         self._listeners: list[Callable[[str, str], None]] = []
+        self._grant_listeners: list[Callable[[str, str], None]] = []
 
     def add_listener(self, fn: Callable[[str, str], None]) -> None:
         """会话新被锁定时回调 fn(session_id, reason)：释放该会话所有未终态的确认。"""
         self._listeners.append(fn)
+
+    def add_grant_listener(self, fn: Callable[[str, str], None]) -> None:
+        """授权新被锁定时回调 fn(grant_id, reason)：释放该授权下所有会话未终态的确认。"""
+        self._grant_listeners.append(fn)
+
+    def lock_grant(self, grant_id: str, reason: str) -> bool:
+        if grant_id in self._grants:
+            return False
+        self._grants[grant_id] = reason[:100] or "运行时要求锁定"
+        for fn in self._grant_listeners:
+            fn(grant_id, self._grants[grant_id])
+        return True
+
+    def grant_locked(self, grant_id: str | None) -> bool:
+        return grant_id is not None and grant_id in self._grants
 
     def _locked(self, session_id: str, reason: str) -> None:
         for fn in self._listeners:
@@ -84,6 +105,7 @@ class ExecutorBreaker:
         self._locked(session_id, s.locked_reason)
         return True
 
-    def is_locked(self, session_id: str) -> bool:
+    def is_locked(self, session_id: str, grant_id: str | None = None) -> bool:
+        """会话被锁，或它所属的授权被锁。"""
         s = self._sessions.get(session_id)
-        return s is not None and s.locked_reason is not None
+        return (s is not None and s.locked_reason is not None) or self.grant_locked(grant_id)
