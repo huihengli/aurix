@@ -53,7 +53,7 @@ from aurix_executor.models import (
     OutcomeStatus,
 )
 from aurix_executor.outcome import error_of, filter_result
-from aurix_executor.prechecks import PrecheckFailure, run_view_prechecks
+from aurix_executor.prechecks import PrecheckFailure, executor_floor, run_view_prechecks
 from aurix_executor.vault import CredentialVault
 
 log = logging.getLogger(__name__)
@@ -397,7 +397,13 @@ class ConfirmationManager:
             self._precheck_audit(s, "P6", passed=False, reason=f"已是终态 {verdict.value}")
             self._close(s, _TERMINAL_OUTCOME[verdict], backend_status=verdict.value)
             return
-        self._precheck_audit(s, "P1-P9", passed=True)
+        floor, floor_reason = executor_floor(view)
+        self._precheck_audit(
+            s,
+            "P1-P9",
+            passed=True,
+            reason=f"执行器下限 {floor.value}（{floor_reason}）" if floor_reason else None,
+        )
         s.op = view
         s.state = SessionState.AWAITING_USER
         self._show(s)

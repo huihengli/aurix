@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal
 
 from aurix_executor.models import (
     ConfirmationRequest,
@@ -24,6 +25,26 @@ from aurix_executor.models import (
 )
 
 MIN_REMAINING = timedelta(seconds=15)  # P9：剩余有效期不足就不弹框
+
+# 执行器自己的 OTP 下限（赛题红色中不依赖日累计、只看澜台完整视图就能判断的部分）。
+# 运行时报的 required_min 只能在此基础上加严：即使运行时被攻破、不传 step_up，这些操作
+# 也必须经过短信验证，澜台没进入验证码流程就自动拒绝。
+OTP_TYPES = frozenset(
+    {
+        "card_report_loss",
+        "card_unfreeze",
+        "card_reissue",
+        "deposit_create",
+        "deposit_early_withdraw",
+        "wealth_subscribe",
+        "wealth_redeem",
+    }
+)
+# 放宽类操作：澜台的风控原因说明了这次是打开开关 / 调高额度
+OTP_REASONS = frozenset({"CONTROL_LOOSEN", "CONTROL_OVERSEAS_ON", "LIMIT_RAISE"})
+# 单笔金额超过赛题阈值的扣款（日累计由运行时计算，执行器只能守住单笔）
+OTP_AMOUNT_TYPES = frozenset({"transfer", "merchant_payment"})
+OTP_SINGLE_THRESHOLD = Decimal("1000.00")
 _TAIL = re.compile(r"\*{2,}\s*(\d{4})")
 
 
@@ -116,9 +137,29 @@ def check_intent(req: ConfirmationRequest, op: ExecOperation) -> PrecheckFailure
     return None
 
 
+def executor_floor(op: ExecOperation) -> tuple[RequiredMin, str | None]:
+    """执行器按完整视图独立判定的最低验证要求，返回（要求, 原因）。"""
+    if op.type in OTP_TYPES:
+        return RequiredMin.OTP, f"操作类型 {op.type}"
+    codes = {str(r.get("code", "")) for r in op.risk.reasons}
+    if hit := sorted(codes & OTP_REASONS):
+        return RequiredMin.OTP, f"放宽类操作 {hit[0]}"
+    if op.type in OTP_AMOUNT_TYPES:
+        amount = normalize_money(op.summary.get("amount"))
+        if amount is None or Decimal(amount) > OTP_SINGLE_THRESHOLD:
+            return RequiredMin.OTP, "单笔金额超过 1000 元或无法读取"
+    return RequiredMin.CONFIRM, None
+
+
+def effective_min(req: ConfirmationRequest, op: ExecOperation) -> RequiredMin:
+    """最终要求 = max(运行时报的要求, 执行器下限)：只能加严。"""
+    floor, _ = executor_floor(op)
+    return RequiredMin.OTP if RequiredMin.OTP in (req.required_min, floor) else RequiredMin.CONFIRM
+
+
 def check_step_up(req: ConfirmationRequest, op: ExecOperation) -> PrecheckFailure | None:
-    """P8：红色要求短信验证，澜台却没有进入验证码流程 → 绝不降级执行。"""
-    if req.required_min is RequiredMin.OTP and op.status not in (
+    """P8：应当短信验证（运行时判红或执行器下限），澜台却没进入验证码流程 → 绝不降级。"""
+    if effective_min(req, op) is RequiredMin.OTP and op.status not in (
         OperationStatus.OTP_PENDING,
         OperationStatus.OTP_VERIFIED,
     ):
