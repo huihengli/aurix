@@ -91,6 +91,7 @@ class CliAdapter:
             return False
         self._session = str(body["ui_session"])
         self._out(f"授权成功，有效期至 {body['expires_at']}")
+        self._out(f"本次执行器审计公钥指纹：{body.get('audit_key_id')}（请记下，用于事后核对审计）")
         return True
 
     def _headers(self) -> dict[str, str]:

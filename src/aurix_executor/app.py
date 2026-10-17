@@ -37,7 +37,7 @@ from aurix_executor.approvals import (
     VerifyRequest,
     parse_agent_request,
 )
-from aurix_executor.audit import AuditLog
+from aurix_executor.audit import AuditLog, CheckpointSigner
 from aurix_executor.breaker import ExecutorBreaker
 from aurix_executor.dialog import Dialog
 from aurix_executor.exec_client import ExecClient
@@ -96,7 +96,9 @@ class ExecutorState:
         self.exec_client = exec_client
         self.runtime_link = runtime_link
         self.vault = CredentialVault(clock)
-        self.audit = AuditLog(clock, data_dir / "audit.jsonl" if data_dir else None)
+        self.audit = AuditLog(
+            clock, data_dir / "audit.jsonl" if data_dir else None, signer=CheckpointSigner()
+        )
         self.breaker = ExecutorBreaker(clock)
         self.store = SessionStore(data_dir / "confirmations.sqlite3") if data_dir else None
         self.bank = ConfirmationManager(
@@ -171,6 +173,7 @@ def create_app(
         finally:
             if task is not None:
                 task.cancel()
+            state.audit.checkpoint("shutdown")
             await state.exec_client.aclose()
             if state.store is not None:
                 state.store.close()
@@ -339,6 +342,8 @@ def create_app(
                 "expires_at": info.expires_at.isoformat(),
                 "ui_session": ui_session,
                 "resumed": resumed,
+                # 执行器本次运行的审计公钥指纹：请记下，事后可用来核对审计没有被整段替换
+                "audit_key_id": state.audit.key_id,
             }
         )
         resp.set_cookie(UI_COOKIE, ui_session, httponly=True, samesite="strict")
