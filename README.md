@@ -45,6 +45,19 @@ LANTAI_IT=1 .venv/Scripts/python -m pytest tests/integration
 .venv/Scripts/python -m aurix_executor   # 执行器，默认 127.0.0.1:8200
 ```
 
+授权接入：在澜台"助手授权"页签发授权（带执行器令牌），然后打开 `http://127.0.0.1:8200/ui/authorize`
+粘贴授权编号和两枚令牌；或用命令行确认框（同时负责显示确认框、输入验证码）：
+
+```bash
+.venv/Scripts/python -m aurix_executor.cli
+```
+
+执行器联调（执行器令牌不写进任何文件，只放在当前 shell 的环境变量里）：
+
+```bash
+LANTAI_EXECUTOR_TOKEN=lt_x_… LANTAI_GRANT_ID=grt_… LANTAI_IT=1 .venv/Scripts/python -m pytest tests/integration/test_executor_live.py
+```
+
 ## 约定
 
 - 所有"现在"从 `aurix_common.clock.Clock` 取，不直接调用 `datetime.now()`；运行时跟随澜台银行时钟（`GET /api/v1/clock`）。
