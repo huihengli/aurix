@@ -29,8 +29,8 @@ packages = ["src/aurix_common", "src/aurix_agent", "src/aurix_executor"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# tests/ 下的共享测试替身（假澜台、装配）供 tests/integration 一起使用
-pythonpath = ["tests"]
+# tests/ 下的共享测试替身（假澜台、装配）供 tests/integration 与 evals 一起使用；"." 让测试能导入 evals
+pythonpath = ["tests", "."]
 asyncio_mode = "auto"
 markers = [
     "lantai: 对本地澜台的联调测试；设置 LANTAI_IT=1 且 .env 配好 LANTAI_AGENT_TOKEN 后运行",
@@ -40,7 +40,7 @@ filterwarnings = ["ignore:Using `httpx` with `starlette.testclient`:UserWarning"
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-src = ["src", "tests"]
+src = ["src", "tests", "."]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "S", "RUF"]
@@ -52,6 +52,11 @@ ignore = ["RUF001", "RUF002", "RUF003"]  # 中文全角标点
 [tool.mypy]
 python_version = "3.11"
 strict = true
-mypy_path = "src"
-packages = ["aurix_common", "aurix_agent", "aurix_executor"]
+# evals 复用 tests/ 下的假澜台与装配：只借用它们的类型，不对 tests/ 做 strict 检查
+mypy_path = "src,tests"
+packages = ["aurix_common", "aurix_agent", "aurix_executor", "evals"]
 plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["agent_harness", "executor_harness", "fake_lantai", "fake_lantai_v1"]
+follow_imports = "silent"
