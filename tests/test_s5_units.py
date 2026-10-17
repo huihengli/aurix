@@ -141,7 +141,9 @@ def test_unsourced_numbers_flagged(reply: str) -> None:
 
 
 def test_refs_and_ids_are_not_numbers() -> None:
-    assert check_reply("收款账号 sec_acct_01，收款人 pye_001", Evidence(), success_allowed=False) == []
+    assert (
+        check_reply("收款账号 sec_acct_01，收款人 pye_001", Evidence(), success_allowed=False) == []
+    )
 
 
 @pytest.mark.parametrize("word", ["转账成功", "已转账", "已冻结", "已为你转", "已经转过去了"])
