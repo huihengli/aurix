@@ -253,9 +253,8 @@ class Session:
             else:
                 text_out = result.text
             kind = "error" if result.kind == "fail" else result.kind
-            return self._finish_turn(
-                ing.text, text_out, trace, kind, notices, options=result.options
-            )
+            options = self._options(result.options, result.evidence)
+            return self._finish_turn(ing.text, text_out, trace, kind, notices, options=options)
 
     async def _run_plan(self, start: _PlanStart) -> Reply:
         run = start.run
@@ -413,6 +412,8 @@ class Session:
         for t in self.state.history:
             ev.add_text(t.user)
         ev.add_data([self.state.accounts, self.state.payees, self.state.cards])
+        for name in self.state.merchants.values():
+            ev.add_entity(name)
         ev.add_text(self.state.clock.now().date().isoformat())
         return ev
 
@@ -427,6 +428,20 @@ class Session:
             return retry.strip()
         return GROUNDING_FALLBACK
 
+    def _options(self, options: list[str], evidence: Evidence) -> list[str]:
+        """`ask_user` 的选项按钮同样是大模型写的：逐个做数字溯源与引用渲染，通不过的丢掉。"""
+        out: list[str] = []
+        for opt in options:
+            if check_reply(opt, evidence, success_allowed=False):
+                continue
+            rendered = render_text(opt, self.state.vault)
+            if rendered.anomalies:
+                continue
+            out.append(rendered.text)
+        if len(out) != len(options):
+            self.audit.append(AuditEvent.REPLY, {"options_dropped": len(options) - len(out)})
+        return out
+
     async def _explanation(self, run: PlanRun) -> str | None:
         report = run.report()
         text = await self.loop.explain(report, run.user_text)
@@ -435,8 +450,10 @@ class Session:
         ev = Evidence()
         ev.add_data(report)
         ev.add_text(run.user_text)
-        executed = any(nr.status is NodeStatus.DONE for nr in run.nodes.values())
-        if check_reply(text, ev, success_allowed=executed):
+        # 成功类字眼只在每个写节点都已执行时允许：否则大模型可能把没执行的那一步也说成成功
+        writes = [nr for nr in run.nodes.values() if (m := tool_meta(nr.tool)) and m.is_write]
+        all_done = bool(writes) and all(nr.status is NodeStatus.DONE for nr in writes)
+        if check_reply(text, ev, success_allowed=all_done):
             return None  # 解释没通过溯源就不要了，模板已经说清楚结果
         return text
 

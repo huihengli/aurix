@@ -3,8 +3,11 @@
 - 数字溯源：回复里的每个金额、日期分量、尾号、百分比、计数，都必须能在本轮证据里找到
   （用户原话、工具返回、执行报告）。比较前规范化为 Decimal，"1,500.00 / 1500 元 / 一千五百元"
   视为同一个数。很小的整数（≤ 12，常用于"第 1 步""3 笔"）放行；列表长度也算证据。
-- 状态词白名单："成功 / 已转账 / 已冻结 …"只有本轮报告里有 `EXECUTED` 或 `changed=true`
-  的节点时才允许出现。
+- 数字归属：一个分句里同时出现了对象（收款人、商户、对方名称）和金额时，这个金额必须在证据里
+  与该对象同时出现过（同一条流水、同一个节点、用户同一句话）。"给王五转了 200"而 200 是转给
+  李四的，数字本身有出处也不放行。
+- 状态词白名单："成功 / 已转账 / 已冻结 …"只有调用方允许时才能出现：只读回答一律不允许；
+  计划结果的补充说明只在所有写节点都已执行时允许（否则大模型可能把失败的那一步也说成成功）。
 - 余额只能来自本轮 `get_balance`：证据只收本轮工具返回，没查余额就编不出余额数字。
 
 检查只看大模型写的那一部分；模板句（状态行、固定提醒）不经过大模型，不在检查范围。
@@ -32,6 +35,44 @@ _REF = re.compile(r"\b(?:sec|ext)_(?:acct|phone|id)_\d{2,4}\b|\b[a-z]{1,5}_[A-Za
 _NUM = re.compile(r"(?<![\w.])\d{1,3}(?:,\d{3})+(?:\.\d+)?|(?<![\w.])\d+(?:\.\d+)?")
 _DATE_PARTS = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
 _UNIT_GAP = re.compile(r"(\d)\s+([万千百亿kKwW])")
+_SENTENCE = re.compile(r"[。！？!?；;\n]")
+_CLAUSE = re.compile(r"[，,、]")
+# 这些键的值是"对象"：收款人、商户、对方名称，以及流水的备注与商户品类（"地铁那笔"）。
+# 它们只用来加严核对（只会多拦，不会多放），所以来自外部数据也无妨
+ENTITY_KEYS = frozenset(
+    {
+        "name",
+        "payee",
+        "payee_name",
+        "counterparty",
+        "merchant",
+        "to",
+        "alias",
+        "memo",
+        "merchant_category",
+    }
+)
+_ENTITY_HEAD = re.compile(r"[（(\s*]")
+
+
+def _entity(value: str) -> str | None:
+    """ "李四（尾号1234）" / "李四 ****1234" → "李四"。"""
+    head = _ENTITY_HEAD.split(value.strip(), maxsplit=1)[0].strip()
+    return head if 2 <= len(head) <= 20 and not any(c.isdigit() for c in head) else None
+
+
+def _numbers_in(text: str) -> set[Decimal]:
+    out = {d for m in _NUM.finditer(_REF.sub(" ", text)) if (d := _dec(m.group(0))) is not None}
+    out |= {m.value.normalize() for m in extract_amounts(_UNIT_GAP.sub(r"\1\2", text))}
+    return out
+
+
+@dataclass(frozen=True)
+class _Record:
+    """证据里的一条记录（一条流水、一个节点的展示、用户的一个分句）：其中的文字与数字。"""
+
+    texts: tuple[str, ...]
+    numbers: frozenset[Decimal]
 
 
 def _dec(text: str) -> Decimal | None:
@@ -47,8 +88,21 @@ class Evidence:
     """本轮可以引用的数字。"""
 
     numbers: set[Decimal] = field(default_factory=set)
+    entities: set[str] = field(default_factory=set)
+    records: list[_Record] = field(default_factory=list)
+
+    def add_entity(self, name: str) -> None:
+        if (e := _entity(name)) is not None:
+            self.entities.add(e)
+
+    def _record(self, texts: list[str], numbers: set[Decimal]) -> None:
+        if texts and numbers:
+            self.records.append(_Record(tuple(texts), frozenset(numbers)))
 
     def add_text(self, text: str) -> None:
+        for sentence in _SENTENCE.split(text):
+            for clause in _CLAUSE.split(sentence):
+                self._record([clause], _numbers_in(clause))
         stripped = _REF.sub(" ", text)
         for m in _DATE_PARTS.finditer(stripped):
             for part in m.groups():
@@ -70,6 +124,17 @@ class Evidence:
             if d is not None:
                 self.numbers.add(d)
         elif isinstance(data, Mapping):
+            texts: list[str] = []
+            nums: set[Decimal] = set()
+            for k, v in data.items():
+                if isinstance(v, str):
+                    texts.append(v)
+                    nums |= _numbers_in(v)
+                    if k in ENTITY_KEYS:
+                        self.add_entity(v)
+                elif isinstance(v, int | Decimal) and not isinstance(v, bool):
+                    nums.add(Decimal(v).normalize())
+            self._record(texts, nums)
             for v in data.values():
                 self.add_data(v)
         elif isinstance(data, list | tuple):
@@ -82,6 +147,17 @@ class Evidence:
         if v == v.to_integral_value() and 0 <= v <= SMALL_INT_MAX:
             return True
         return v in self.numbers
+
+    def together(self, entity: str, value: Decimal) -> bool | None:
+        """对象与数字是否在同一条记录里出现过；证据里根本没有这个对象时返回 None（无从判断）。"""
+        v = value.normalize()
+        seen = False
+        for r in self.records:
+            if any(entity in t for t in r.texts):
+                seen = True
+                if v in r.numbers:
+                    return True
+        return False if seen else None
 
 
 def reply_numbers(text: str) -> list[tuple[str, Decimal]]:
@@ -100,12 +176,14 @@ def reply_numbers(text: str) -> list[tuple[str, Decimal]]:
 
 @dataclass(frozen=True)
 class GroundingIssue:
-    kind: str  # unsourced_number / success_word
+    kind: str  # unsourced_number / misattributed_number / success_word
     text: str
 
     def describe(self) -> str:
         if self.kind == "success_word":
-            return f"「{self.text}」：本轮没有已执行的操作，不能这样说"
+            return f"「{self.text}」：不是每一步都执行了，不能这样说"
+        if self.kind == "misattributed_number":
+            return f"「{self.text}」：这个数字在数据里不属于你说的那个对象"
         return f"「{self.text}」：在本轮的工具结果和用户原话里找不到这个数字"
 
 
@@ -122,7 +200,30 @@ def check_reply(text: str, evidence: Evidence, *, success_allowed: bool) -> list
         seen.add(raw)
         if not evidence.covers(value):
             issues.append(GroundingIssue("unsourced_number", raw))
+    flagged = {i.text for i in issues}
+    issues.extend(i for i in _misattributed(text, evidence) if i.text not in flagged)
     return issues
+
+
+def _misattributed(text: str, evidence: Evidence) -> list[GroundingIssue]:
+    """同一分句里的对象与金额必须在证据里同时出现过。只看同时提到二者的分句，不做跨句推断。"""
+    out: list[GroundingIssue] = []
+    for sentence in _SENTENCE.split(text):
+        for clause in _CLAUSE.split(sentence):
+            entities = {e for e in evidence.entities if e in clause}
+            if not entities:
+                continue
+            checked: set[Decimal] = set()
+            for raw, value in reply_numbers(clause):
+                v = value.normalize()
+                if v in checked or (v == v.to_integral_value() and 0 <= v <= SMALL_INT_MAX):
+                    continue
+                checked.add(v)  # "200" 与 "200 元" 是同一个数，只报一次
+                verdicts = [evidence.together(e, v) for e in entities]
+                known = [x for x in verdicts if x is not None]
+                if known and not any(known):
+                    out.append(GroundingIssue("misattributed_number", raw))
+    return out
 
 
 def feedback(issues: Iterable[GroundingIssue]) -> str:
