@@ -58,6 +58,11 @@ class NameSources:
         for name in _walk_names(data):
             self._trusted.setdefault(name, NameOrigin.PAYEE_LIST)
 
+    def quoted_by_user(self, text: str) -> bool:
+        """text 是否逐字出现在用户本会话的某条消息里（预留用途等只能来自用户原话的文本）。"""
+        t = to_halfwidth(text).strip()
+        return bool(t) and any(t in u for u in self._user_texts)
+
     def check(self, name: object) -> NameOrigin:
         if not isinstance(name, str) or not name.strip():
             raise NameProvenanceError(NameErrorCode.NAME_EMPTY, "户名不能为空")

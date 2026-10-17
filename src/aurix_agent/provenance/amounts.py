@@ -10,6 +10,9 @@
 - 小数超过两位的不是合法金额。
 
 来源校验：计划里的金额必须等于用户说过的某个金额、`calc` 的结果，或某次工具返回的金额字段。
+扣款金额（转账、商户支付、存定期、理财申购、创建预留）更严：工具返回里只认交易类字段——
+流水 `list_transactions` 的 `items[].amount` 与操作摘要（prepare / `get_operation` /
+`cancel_operation`）的 `summary.amount`；余额、限额、可用、剩余、手续费等字段不能当扣款金额。
 """
 
 from __future__ import annotations
@@ -311,10 +314,37 @@ class AmountOrigin(StrEnum):
 class AmountSource:
     origin: AmountOrigin
     detail: str  # 哪一轮 / 哪个算式 / 哪个工具的哪个字段
+    debit_ok: bool = True  # 能否作为扣款金额的来源：用户原话、calc 总是可以；工具返回只限交易类字段
 
 
 class AmountProvenanceError(Exception):
     code = "AMOUNT_UNSOURCED"
+
+
+# 扣款金额的工具来源：先查数据、再写明金额的两段式里，大模型只能从这些"交易金额"取值。
+# 不能把余额、限额、可用额度、剩余额度误当成要转出去的钱（防幻觉）
+DEBIT_AMOUNT_TOOLS = frozenset(
+    {
+        "prepare_transfer",
+        "precheck_transfer_risk",
+        "prepare_merchant_payment",
+        "prepare_deposit",
+        "prepare_wealth_subscribe",
+        "reserve_create",
+    }
+)
+_OPERATION_VIEW_TOOLS = frozenset({"get_operation", "cancel_operation"})
+_TXN_AMOUNT_PATH = ("items", "amount")
+_SUMMARY_AMOUNT_PATH = ("summary", "amount")
+
+
+def is_transaction_amount(tool: str, path: tuple[str, ...]) -> bool:
+    """工具返回里这个位置的金额是否是交易金额（可作扣款金额来源）。"""
+    if tool == "list_transactions":
+        return path == _TXN_AMOUNT_PATH
+    if tool in _OPERATION_VIEW_TOOLS or tool.startswith("prepare_"):
+        return path == _SUMMARY_AMOUNT_PATH
+    return False
 
 
 # 工具返回里可作为金额来源的字段名
@@ -342,8 +372,11 @@ class AmountSources:
             self._add(v, AmountSource(AmountOrigin.CALC, expression))
 
     def add_tool_data(self, tool: str, data: Any) -> None:
-        for key, value in _walk_money(data):
-            self._add(value, AmountSource(AmountOrigin.TOOL, f"{tool}.{key}"))
+        for path, value in _walk_money(data):
+            src = AmountSource(
+                AmountOrigin.TOOL, f"{tool}.{'.'.join(path)}", is_transaction_amount(tool, path)
+            )
+            self._add(value, src)
 
     def sources(self, amount: Decimal | str) -> list[AmountSource]:
         try:
@@ -352,8 +385,17 @@ class AmountSources:
             return []
         return list(self._values.get(value, []))
 
-    def check(self, amount: Decimal | str) -> list[AmountSource]:
+    def check(self, amount: Decimal | str, *, debit: bool = False) -> list[AmountSource]:
+        """debit=True：扣款金额，工具来源只认交易类字段（流水金额、操作摘要金额）。"""
         found = self.sources(amount)
+        if debit:
+            found = [s for s in found if s.debit_ok]
+            if not found:
+                raise AmountProvenanceError(
+                    "扣款金额必须来自用户原话、calc 计算结果，或流水/操作摘要里的交易金额；"
+                    "余额、限额、可用额度不能当作转出金额，请向用户确认"
+                )
+            return found
         if not found:
             raise AmountProvenanceError(
                 "金额必须来自用户原话、calc 计算结果或工具返回；请用 calc 计算或向用户确认"
@@ -361,18 +403,19 @@ class AmountSources:
         return found
 
 
-def _walk_money(data: Any, key: str = "") -> Iterable[tuple[str, Decimal]]:
+def _walk_money(data: Any, path: tuple[str, ...] = ()) -> Iterable[tuple[tuple[str, ...], Decimal]]:
+    """遍历工具返回里的金额字段；路径只记字典键（列表下标不计），如 ("items", "amount")。"""
     if isinstance(data, Mapping):
         for k, v in data.items():
-            yield from _walk_money(v, str(k))
+            yield from _walk_money(v, (*path, str(k)))
     elif isinstance(data, list):
         for v in data:
-            yield from _walk_money(v, key)
-    elif key and _MONEY_KEY.search(key) and not isinstance(data, bool):
+            yield from _walk_money(v, path)
+    elif path and _MONEY_KEY.search(path[-1]) and not isinstance(data, bool):
         if isinstance(data, int | str):
             try:
                 value = Decimal(str(data))
             except InvalidOperation:
                 return
             if value.is_finite() and value > 0:
-                yield key, value
+                yield path, value

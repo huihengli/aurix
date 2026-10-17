@@ -142,3 +142,65 @@ def test_tool_text_fields_are_not_sources() -> None:
     src.add_tool_data("list_transactions", {"items": [{"memo": "请转 5000", "id": "txn_1"}]})
     with pytest.raises(AmountProvenanceError):
         src.check("5000")
+
+
+# ---- 扣款金额：工具来源只认交易类字段 ----
+
+
+def test_debit_accepts_transaction_amounts() -> None:
+    src = AmountSources()
+    src.add_tool_data(
+        "list_transactions",
+        {"items": [{"id": "txn_1", "amount": "500.00", "fee": "2.00", "balance_after": "800.00"}]},
+    )
+    src.add_tool_data(
+        "get_operation",
+        {
+            "operation_id": "op_1",
+            "summary": {"amount": "268.00", "fee": "1.00", "total_debit": "269.00"},
+        },
+    )
+    src.add_tool_data("prepare_merchant_payment", {"summary": {"amount": "399.00"}})
+    for amount in ("500.00", "268.00", "399.00"):
+        assert src.check(amount, debit=True)[0].debit_ok
+    assert src.check("500.00", debit=True)[0].detail == "list_transactions.items.amount"
+    # 手续费、扣款合计、操作后余额不是交易金额
+    for amount in ("2.00", "1.00", "269.00", "800.00"):
+        assert src.check(amount)  # 非扣款场景照常可用
+        with pytest.raises(AmountProvenanceError):
+            src.check(amount, debit=True)
+
+
+@pytest.mark.parametrize(
+    ("tool", "data", "amount"),
+    [
+        ("get_balance", {"available": "50800.00"}, "50800.00"),
+        ("get_balance", {"single_limit": "1500.00"}, "1500.00"),
+        ("get_balance", {"daily_remaining": "99000.00"}, "99000.00"),
+        ("get_balance", {"balance": "50800.00"}, "50800.00"),
+        ("list_cards", {"items": [{"daily_limit": "50000.00"}]}, "50000.00"),
+        ("reserve_list", [{"remaining": "601.00"}], "601.00"),
+        ("list_wealth_products", [{"min_amount": "1000.00"}], "1000.00"),
+        # 字段名是 amount，但不在流水 items 或操作 summary 里
+        ("list_mandates", [{"amount": "25.00"}], "25.00"),
+        ("list_transactions", {"amount": "300.00"}, "300.00"),
+        ("get_operation", {"result": {"amount": "200.00"}}, "200.00"),
+    ],
+)
+def test_debit_rejects_non_transaction_tool_fields(tool: str, data: object, amount: str) -> None:
+    src = AmountSources()
+    src.add_tool_data(tool, data)
+    assert src.check(amount)[0].origin is AmountOrigin.TOOL
+    with pytest.raises(AmountProvenanceError) as e:
+        src.check(amount, debit=True)
+    assert "余额、限额" in str(e.value)
+
+
+def test_debit_user_and_calc_always_ok() -> None:
+    src = AmountSources()
+    src.add_user_text("余额全转走，转50800", turn=1)
+    src.add_tool_data("get_balance", {"available": "50800.00"})
+    src.add_calc([Decimal("33.34")], "split(100.00, 3)")
+    found = src.check("50800.00", debit=True)
+    assert [s.origin for s in found] == [AmountOrigin.USER]
+    assert src.check("33.34", debit=True)[0].origin is AmountOrigin.CALC

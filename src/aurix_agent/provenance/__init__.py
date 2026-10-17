@@ -13,6 +13,7 @@ from typing import Any
 from aurix_agent.bank.registry import IdRegistry
 from aurix_agent.bank.tools import BANK_TOOLS
 from aurix_agent.provenance.amounts import (
+    DEBIT_AMOUNT_TOOLS,
     AmountMention,
     AmountOrigin,
     AmountProvenanceError,
@@ -121,7 +122,7 @@ class ProvenanceContext:
             if out.get(money) is None:
                 continue
             try:
-                self.amounts.check(str(out[money]))
+                self.amounts.check(str(out[money]), debit=tool in DEBIT_AMOUNT_TOOLS)
             except AmountProvenanceError as e:
                 issue(money, e.code, str(e))
 
@@ -143,6 +144,7 @@ class ProvenanceContext:
 
 __all__ = [
     "CALC_TOOL",
+    "DEBIT_AMOUNT_TOOLS",
     "NAME_ARGS",
     "AmountMention",
     "AmountOrigin",
