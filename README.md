@@ -70,6 +70,16 @@ LANTAI_IT=1 .venv/Scripts/python -m pytest tests/integration
 审计回放接口：`GET /audit/trace/{trace_id}`、`GET /audit/anchor`（执行器公钥指纹与最新检查点）；
 记下的指纹 / 检查点可以用 `python -m aurix_executor.verify_audit <执行器审计> --key-id … --checkpoint …` 核对。
 
+人工处理工单（会话被安全锁定、疑似诈骗挂起、用户要求转人工时生成；只在运行时所在机器上运行）：
+
+```bash
+.venv/Scripts/python -m aurix_agent.handoff list
+```
+
+`show <工单号>` 查看工单与该轮审计，`resolve <工单号> --operator <处理人> --note <核实情况>` 处理工单。
+锁定工单处理后，用户在澜台重新签发授权并重新接入即解锁（不处理工单则需锁定满 30 分钟）；
+反诈工单处理后立即解除挂起（不处理则 24 小时后到期）。
+
 执行器联调（执行器令牌不写进任何文件，只放在当前 shell 的环境变量里；`.env` 里照常要有 Agent 令牌）。
 PowerShell 里 `VAR=值 命令` 的写法不会设置环境变量，要先用 `$env:` 赋值：
 
