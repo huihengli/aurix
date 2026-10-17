@@ -312,9 +312,16 @@ def create_app(
         record = state.audit.append(
             "witness", source=body.source, grant_id=binding.grant_id, seq=body.seq, head=body.head
         )
-        state.audit.checkpoint("witness")
+        cp = state.audit.checkpoint("witness")
+        # 外部锚定：公钥指纹 + 检查点哈希交给运行时展示给用户，记在 Aurix 之外，事后可核对
         return JSONResponse(
-            {"witnessed": True, "executor_seq": record["seq"], "key_id": state.audit.key_id}
+            {
+                "witnessed": True,
+                "executor_seq": record["seq"],
+                "key_id": state.audit.key_id,
+                "checkpoint_seq": cp["seq"] if cp else None,
+                "checkpoint_hash": cp["hash"] if cp else None,
+            }
         )
 
     @app.post("/sessions/{session_id}/lock")

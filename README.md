@@ -58,6 +58,18 @@ LANTAI_IT=1 .venv/Scripts/python -m pytest tests/integration
 .venv/Scripts/python -m aurix_executor.cli
 ```
 
+对话（S5 编排）：先在 `.env` 里配好大模型（`LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`），
+启动运行时与执行器、完成授权接入后，另开一个终端：
+
+```bash
+.venv/Scripts/python -m aurix_agent.cli
+```
+
+说"给李四转 200"之类的话；需要确认时，确认框出现在执行器的确认 UI（上面的 `aurix_executor.cli`）里，
+在那里点确认、输入验证码，对话随后给出结果。聊天里说"确认"、发验证码都不算确认。
+审计回放接口：`GET /audit/trace/{trace_id}`、`GET /audit/anchor`（执行器公钥指纹与最新检查点）；
+记下的指纹 / 检查点可以用 `python -m aurix_executor.verify_audit <执行器审计> --key-id … --checkpoint …` 核对。
+
 执行器联调（执行器令牌不写进任何文件，只放在当前 shell 的环境变量里；`.env` 里照常要有 Agent 令牌）。
 PowerShell 里 `VAR=值 命令` 的写法不会设置环境变量，要先用 `$env:` 赋值：
 

@@ -129,8 +129,12 @@ class CircuitBreaker:
     def locked(self) -> bool:
         return self.level() is BreakerLevel.LOCKED
 
-    def allows(self, tool: str, tier: Tier) -> BreakerDecision:
-        """某个工具在当前熔断等级下能否执行（计划校验与执行前都要问）。"""
+    def allows(self, tool: str, tier: Tier, *, new_plan: bool = True) -> BreakerDecision:
+        """某个工具在当前熔断等级下能否执行（计划校验与执行前都要问）。
+
+        限流只管"两个写计划之间"：已经通过校验、正在执行的计划里的后续节点（`new_plan=False`）
+        不受 60 秒间隔限制；只允许绿色与会话锁定照样生效。
+        """
         level = self.level()
         meta = tool_meta(tool)
         is_write = meta is None or meta.is_write
@@ -140,7 +144,7 @@ class CircuitBreaker:
         if level is BreakerLevel.GREEN_ONLY:
             ok = tier is Tier.GREEN or tool in PROTECTIVE_TOOLS or tool == "cancel_operation"
             return BreakerDecision(ok, level, "" if ok else "近期异常较多，暂时只允许查询类操作")
-        if level is BreakerLevel.THROTTLED and is_write and tool != "cancel_operation":
+        if level is BreakerLevel.THROTTLED and is_write and new_plan and tool != "cancel_operation":
             now = self._clock.now()
             if self._last_write is not None and now - self._last_write < THROTTLE_INTERVAL:
                 return BreakerDecision(False, level, "操作过于频繁，请稍后再试")

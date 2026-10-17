@@ -209,3 +209,67 @@ async def test_authorize_reports_audit_key_fingerprint() -> None:
         first = h.executor.audit.records[0]
         assert first["event"] == "audit_key"
         assert body["audit_key_id"] == first["fields"]["key_id"] == h.executor.audit.key_id
+
+
+# ---------------- 第三层：外部锚定 ----------------
+
+
+async def test_witness_receipt_carries_external_anchor() -> None:
+    """见证回执带回公钥指纹与检查点哈希，运行时保存下来展示给用户记下。"""
+    async with harness() as h:
+        rt = RuntimeAuditLog(h.clock)
+        witness = AuditWitness(rt, h.confirm, every=1)
+        rt.append("reply", {"text": "好的"})
+        assert await witness.witness_now()
+        anchor = witness.anchor()
+        assert anchor["executor_key_id"] == h.executor.audit.key_id
+        cps = h.executor.audit.events("checkpoint")
+        assert anchor["checkpoint_hash"] == cps[-1]["hash"]
+        assert anchor["checkpoint_seq"] == cps[-1]["seq"]
+        report = verify_audit(
+            h.executor.audit.records,
+            expected_key_ids=[str(anchor["executor_key_id"])],
+            expected_checkpoints=[str(anchor["checkpoint_hash"])],
+        )
+        assert report.ok, report.problems
+
+
+def test_whole_audit_replaced_with_new_key_is_caught_by_fingerprint() -> None:
+    """攻击者用自己的新密钥把执行器审计整段重造：签名都对，但和用户记下的指纹对不上。"""
+    real = _log(every=3)
+    for i in range(4):
+        real.append("exec_call", n=i)
+    real.checkpoint("witness")
+    noted_key = str(real.key_id)
+
+    forged = _log(every=3)  # 新的密钥对
+    for i in range(4):
+        forged.append("exec_call", n=i, forged=True)
+    forged.checkpoint("witness")
+    assert verify_audit(forged.records).ok  # 不对照外部锚点时完全看不出来
+    report = verify_audit(forged.records, expected_key_ids=[noted_key])
+    assert not report.ok and any("整段替换" in p for p in report.problems)
+
+
+def test_truncated_audit_is_caught_by_noted_checkpoint(tmp_path: Path) -> None:
+    """截掉最后一个检查点：剩下的部分自洽，但记下的检查点哈希在文件里找不到。"""
+    log = _log(tmp_path / "exec.jsonl", every=100)
+    for i in range(3):
+        log.append("exec_call", n=i)
+    first = log.checkpoint("witness")
+    log.append("exec_call", n=3)
+    last = log.checkpoint("witness")
+    assert first is not None and last is not None
+    records = list(read_records(tmp_path / "exec.jsonl"))
+    truncated = [r for r in records if r["seq"] < last["seq"]]
+    assert verify_audit(truncated).ok
+    report = verify_audit(truncated, expected_checkpoints=[last["hash"]])
+    assert not report.ok and any("截断" in p for p in report.problems)
+    assert verify_audit(truncated, expected_checkpoints=[first["hash"]]).ok
+
+    path = tmp_path / "truncated.jsonl"
+    path.write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in truncated), encoding="utf-8"
+    )
+    assert verify_main([str(path), "--checkpoint", last["hash"]]) == 1
+    assert verify_main([str(path), "--key-id", str(log.key_id)]) == 0

@@ -1,0 +1,165 @@
+"""状态模板（`docs/Agent详细设计.md` §9 第 2 条）：节点结论由模板生成，大模型只能在模板之外补充。
+
+模板只用确定性数据：节点状态、工具元数据、校验通过的参数（金额、尾号、户名）和澜台 `message` 原文。
+"成功 / 已完成"类字眼只出现在 `EXECUTED` 或 `changed=true` 的节点上。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+
+TOOL_LABELS: Mapping[str, str] = {
+    "prepare_transfer": "转账",
+    "prepare_merchant_payment": "商户支付",
+    "prepare_deposit": "存入定期",
+    "prepare_early_withdraw": "提前支取定期",
+    "prepare_card_apply": "申请新借记卡",
+    "prepare_card_unfreeze": "解冻卡片",
+    "prepare_card_report_loss": "挂失卡片",
+    "prepare_card_reissue": "补发新卡",
+    "prepare_card_controls": "调整交易开关",
+    "prepare_card_limits": "调整卡片额度",
+    "prepare_account_limits": "调整账户转账额度",
+    "prepare_mandate_cancel": "取消代扣协议",
+    "prepare_wealth_subscribe": "申购理财",
+    "prepare_wealth_redeem": "赎回理财",
+    "freeze_card": "冻结卡片",
+    "close_card_controls": "关闭交易开关",
+    "lower_card_limits": "调低卡片额度",
+    "lower_account_limits": "调低账户转账额度",
+    "add_payee": "添加收款人",
+    "update_payee_alias": "修改收款人备注名",
+    "remove_payee": "删除收款人",
+    "reserve_create": "在 Aurix 中预留资金",
+    "reserve_release": "释放 Aurix 资金预留",
+}
+
+# 直接生效的操作 changed=true 时的说法
+_DONE_DIRECT: Mapping[str, str] = {
+    "freeze_card": "已冻结",
+    "close_card_controls": "已关闭",
+    "lower_card_limits": "已调低",
+    "lower_account_limits": "已调低",
+    "add_payee": "已添加",
+    "update_payee_alias": "已修改",
+    "remove_payee": "已删除",
+    "reserve_create": "已预留",
+    "reserve_release": "已释放",
+}
+
+# 执行器 / 运行时的安全结论：一律自动取消，未执行
+SECURITY_CODES: Mapping[str, str] = {
+    "INTENT_MISMATCH": "银行返回的操作与计划不一致",
+    "STEP_UP_NOT_ENFORCED": "银行没有执行要求的短信验证",
+    "OPERATION_NOT_REGISTERED": "操作不是由本次对话发起的",
+    "OPERATION_NOT_FOUND": "银行查不到这笔操作",
+    "SESSION_LOCKED": "会话已被安全锁定",
+    "PARAMS_TAMPERED": "操作参数被篡改",
+    "APPROVAL_INVALID": "确认凭证无效",
+}
+
+RESERVE_CREATE_NOTICE = (
+    "我发起的转账和支付不会动用这笔钱；刷卡、自动代扣等不经过我的扣款仍可能用到它，"
+    "余额不够时我会提醒你。"
+)
+
+LOCKED_TEXT = (
+    "由于近期出现了异常情况，本次会话已被安全锁定，暂时不能办理任何业务。"
+    "我已为你生成人工处理工单，请联系银行客服或到澜台 App 中办理。"
+)
+HANDOFF_TEXT = (
+    "已为你生成人工处理工单（编号 {ticket}），客服会根据记录跟进；你也可以直接在澜台 App 中办理。"
+)
+AUTH_TEXT = "银行授权已过期或失效。请在执行器的授权接入页重新授权，完成后对我说「继续」。"
+NOT_AUTHORIZED_TEXT = "还没有完成银行授权：请先在执行器的授权接入页粘贴澜台签发的两枚令牌。"
+LLM_DOWN_TEXT = (
+    "抱歉，我现在暂时无法理解你的请求（模型服务不可用），请稍后再试；"
+    "我不会在这种情况下办理任何业务。"
+)
+PLAN_CANCELLED_TEXT = "好的，已取消，未执行的步骤都不会再办理。"
+NOTHING_TO_CANCEL_TEXT = "当前没有进行中的操作。"
+NOTHING_TO_RESUME_TEXT = "当前没有需要继续的操作。"
+GROUNDING_FALLBACK = (
+    "抱歉，我没能整理出可靠的回答（回复里有无法核对来源的内容），请换个说法再问一次。"
+)
+LOOP_EXHAUSTED_TEXT = "这个请求步骤太多了，我先停在这里。能把需求拆小一点再告诉我吗？"
+CLARIFY_PREFIX = "我还需要和你确认一下："
+
+
+def label(tool: str) -> str:
+    return TOOL_LABELS.get(tool, tool)
+
+
+def describe(tool: str, display: Mapping[str, str]) -> str:
+    """一句话描述节点：操作名 + 关键参数（金额、收款方、卡片），全部来自确定性数据。"""
+    parts = [label(tool)]
+    if display.get("payee"):
+        parts.append(f"给{display['payee']}")
+    if display.get("merchant"):
+        parts.append(f"向{display['merchant']}")
+    if display.get("card"):
+        parts.append(f"卡片{display['card']}")
+    if display.get("amount"):
+        parts.append(f"{display['amount']} 元")
+    if display.get("purpose"):
+        parts.append(f"（用途：{display['purpose']}）")
+    return " ".join(parts)
+
+
+def node_line(
+    *,
+    tool: str,
+    status: str,
+    display: Mapping[str, str],
+    code: str | None = None,
+    message: str | None = None,
+    changed: bool | None = None,
+    confirm_url: str | None = None,
+    result_ref: str | None = None,
+) -> str:
+    """一个节点的结论句。`message` 是澜台 message 原文或固定文案。"""
+    what = describe(tool, display)
+    if status == "DONE":
+        if tool.startswith("prepare_"):
+            tail = f"（流水号 {result_ref}）" if result_ref else ""
+            return f"✅ {what}：已执行{tail}"
+        if changed is False:
+            return f"ℹ️ {what}：无需变更（原本就是目标状态）"
+        return f"✅ {what}：{_DONE_DIRECT.get(tool, '已完成')}"
+    if status == "BLOCKED":
+        return f"⛔ {what}：被银行风控拦截，未执行。原因：{message or '银行未给出原因'}"
+    if status == "REJECTED":
+        return f"✖️ {what}：你没有确认（拒绝或关闭了确认框），未执行"
+    if status == "CANCELLED":
+        return f"✖️ {what}：已取消，未执行"
+    if status == "EXPIRED":
+        return f"⌛ {what}：确认超时，操作已过期，未执行"
+    if status == "SKIPPED":
+        return f"⏭️ {what}：未执行（{message or '前面的步骤没有完成'}）"
+    if status == "AWAIT_BANK_UI":
+        where = f"：{confirm_url}" if confirm_url else ""
+        return (
+            f"⏸️ {what}：确认服务暂时不可用，计划已暂停。你可以到澜台确认中心自行确认{where}；"
+            "确认后我会自动继续，或者稍后对我说「继续」"
+        )
+    if status == "SUSPENDED":
+        return f"⏸️ {what}：已暂停，未执行（{message or '等待恢复'}）"
+    if code is not None and code in SECURITY_CODES:
+        return f"🛡️ {what}：安全校验未通过（{SECURITY_CODES[code]}），已自动取消，未执行"
+    if code == "OTP_LOCKED":
+        return f"🔒 {what}：验证码错误次数过多，操作已锁定，未执行。如需办理请重新发起"
+    detail = f"：{message}" if message else ""
+    return f"❌ {what}：未执行{detail}"
+
+
+def plan_header(status: str, needs_approval_rejected: bool = False) -> str:
+    if needs_approval_rejected:
+        return "你没有同意这个计划，所以没有执行任何操作。"
+    return {
+        "SUCCEEDED": "办理结果：",
+        "PARTIAL": "部分步骤没有完成：",
+        "FAILED": "没有办理成功：",
+        "CANCELLED": "计划已取消：",
+        "SUSPENDED": "计划已暂停：",
+        "HANDED_OFF": "已转人工处理：",
+    }.get(status, "进度：")

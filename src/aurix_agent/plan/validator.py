@@ -669,7 +669,7 @@ def recheck_node(
         chk.add("RETRY_BANNED", hit.message, node_id)
     if ctx.fraud_suspected and node.tool in FRAUD_SUSPENDED_TOOLS:
         chk.add("FRAUD_SUSPECTED", "对话中出现疑似诈骗话术，转账类操作已挂起", node_id)
-    bd = ctx.breaker.allows(node.tool, d.tier)
+    bd = ctx.breaker.allows(node.tool, d.tier, new_plan=False)  # 计划已在执行：不再按计划限流
     if not bd.allowed:
         chk.add("BREAKER_BLOCKED", bd.message, node_id)
     if chk.issues:

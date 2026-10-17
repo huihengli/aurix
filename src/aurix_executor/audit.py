@@ -255,11 +255,18 @@ def _verify_sig(public_key: str, key_id: str, rec: dict[str, Any]) -> bool:
 def verify_audit(
     records: Sequence[dict[str, Any]],
     runtime_records: Sequence[dict[str, Any]] | None = None,
+    *,
+    expected_key_ids: Sequence[str] = (),
+    expected_checkpoints: Sequence[str] = (),
 ) -> AuditReport:
     """校验执行器审计：哈希链、每个检查点的签名，以及（给了运行时审计时）每条见证。
 
     运行时审计链本身是否完整，用 `python -m aurix_agent.audit verify` 校验；这里只确认
     被见证过的（序号, 链头哈希）在运行时文件里原样存在。
+
+    外部锚定（第三层）：`expected_key_ids` 是用户在授权接入页 / 计划结果里记下的公钥指纹，
+    `expected_checkpoints` 是记下的检查点哈希。整段替换审计（换新密钥重造）后指纹对不上；
+    截掉记下的检查点之后，文件里就找不到它。
     """
     report = AuditReport(total=len(records), chain_bad_seq=verify_chain(records))
     by_seq = {r.get("seq"): r for r in records}
@@ -306,4 +313,15 @@ def verify_audit(
     for w in witnesses:
         if isinstance(w.get("seq"), int) and w["seq"] > report.last_signed_seq:
             report.problems.append(f"第 {w['seq']} 条见证没有被签名检查点覆盖")
+    for key_id in expected_key_ids:
+        if key_id not in report.key_ids:
+            report.problems.append(
+                f"记下的公钥指纹 {key_id[:16]}… 不在审计里（审计可能被整段替换）"
+            )
+    signed = {
+        str(r.get("hash")) for r in records if r.get("event") == "checkpoint" and r.get("hash")
+    }
+    for cp in expected_checkpoints:
+        if cp not in signed:
+            report.problems.append(f"记下的检查点 {cp[:16]}… 不在审计里（审计可能被截断或替换）")
     return report
