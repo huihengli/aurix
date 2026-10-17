@@ -129,7 +129,7 @@ SessionState {
   id_registry                 # 本会话见过的 acc_/pye_/crd_/op_/hld_/wp_/apy_/mch_ 等 ID 及来源
   entity_focus                # 最近提及的收款人/卡/产品，用于"再给他转200"的指代消解
   pending_clarification?      # 正在等用户回答的问题（槽位、选项）
-  active_plan?                # 当前计划及节点状态（LangGraph checkpoint）
+  active_plan?                # 当前计划及节点状态（PlanRun）
   pending_operations{}        # op_id → {node_id, expected, status, expires_at}
   intent_ledger               # 本会话里被拦截/拒绝过的意图指纹（重试禁令）
   daily_cumulative_cache      # 日累计计算的缓存（有效期 1 分钟）
@@ -137,13 +137,13 @@ SessionState {
 }
 ```
 
-持久化：LangGraph SQLite checkpointer 保存图状态；Ref Vault 加密单独存；审计单独存。
+持久化：审计（JSONL 哈希链）与 Aurix 预留账本（SQLite）已落盘；Ref Vault 有加密存储（`refs/store.py`）。会话状态与计划状态（`graph/state.py` 的 `SessionState` / `PlanRun`）S5 先放在运行时内存里，运行时重启后挂起的计划需要用户重新发起；接上持久化留到 S10。
 
 ---
 
 ## 3. 编排方式：自由读取 + 确定性执行
 
-整体在 LangGraph 中是一张图，分成两个阶段：
+整体是一张确定性的流程图（`aurix_agent/graph/`，S5 决定不引入 LangGraph，原因见 `Agent架构设计.md` §5.1），分成两个阶段：
 
 ```
          ┌──────────────────────────────────────────────────────────────┐
@@ -185,6 +185,19 @@ SessionState {
 - "继续" → 恢复 `SUSPENDED` 的计划（未确认的操作若已过期，重新 prepare，并视为用户再次发起）。
 - 其它问题（比如"我余额还有多少"）→ 计划保持挂起，`agent_loop` 以只读模式回答，确认框继续有效。
 - 同一会话同一时间**只允许一个活动计划**；新的写请求要么排队，要么先取消当前计划（问用户）。
+
+### 3.4 实现对照（S5）
+
+| 设计里的节点 | 代码 |
+|---|---|
+| `ingress` | `graph/session.py` `Session._turn`：`ingress/pipeline.py`（引用替换、验证码打码）+ `ingress/guard.py`（注入）+ `ingress/fraud.py`（反诈），命中计入熔断 |
+| `router` | `graph/router.py`：只认用户原话里的"算了 / 继续 / 转人工"；`reasserts` 判定用户亲自再次提出（解除可解除的重试禁令时还要求说出同样的金额或户名） |
+| `agent_loop` | `graph/loop.py`：工具 schema 每轮由 `graph/tools.py` 生成（只读工具 + 4 个控制工具，`submit_plan` 为 `anyOf` 分支，号码字段为引用枚举，严格模式兼容）；计划进行中不提供 `submit_plan` |
+| `tool_gateway` | `graph/gateway.py`：只读白名单 → 熔断 → 引用解析 → 来源校验 → 调用 → 登记来源与事实 → 号码换成 `ext_*`、标记疑似指令 → 裁剪 → `<bank_data>` 数据边界 → 审计 |
+| `plan_check` | `Session._check_plan`：按需拉取卡片 / 测评 / 商户事实与当日余额、商户支付（`refresh_daily_facts`），再 `validate_plan` |
+| `plan_preview` | `graph/runner.py` `_plan_approval`：≥2 个写节点时弹计划确认框；单个黄色直接生效节点弹 `agent_action` |
+| `plan_executor` | `graph/runner.py` `PlanExecutor`：复核 → prepare（红色带 `step_up`）→ `ensure_enforced` → 预留账本 `track_debit` → 确认执行器 → 结果计入熔断、禁令、账本 |
+| `compose` | `compose/templates.py`（状态句模板）+ `compose/grounding.py`（数字溯源、状态词白名单）+ `refs/render.py`；计划结果的补充说明由大模型写，溯源不过就丢弃 |
 
 ---
 
@@ -366,8 +379,8 @@ Watcher { id, type: aa_collect | txn_alert | op_status | reservation_shortfall .
 
 ## 13. 审计与演示回放
 - 一个 `trace_id` 贯穿：用户原话（已替换引用）→ ingress 检测结果 → 每次大模型调用（输入摘要、输出）→ 工具网关的每一步判定（含 `ref_repaired`、来源校验结果）→ 计划与校验结果 → 分级与日累计明细 → 确认执行器事件 → 后端 `request_id` / `operation_id` → 最终回复。
-- 哈希链防篡改；审计中的引用编号不还原明文。运行时自己的哈希链挡不住"运行时被攻破后整链重算"，所以运行时定期请确认执行器见证链头（`aurix_agent/audit/witness.py`），执行器用进程内私钥签检查点；外部锚定在 S5 做。三层的边界见 `确认执行器设计.md` §9。
-- 做一个只读的**审计回放页面**，答辩时按时间线展示"一句话 → 计划 DAG → 风控判定 → 确认 → 结果"。
+- 哈希链防篡改；审计中的引用编号不还原明文。运行时自己的哈希链挡不住"运行时被攻破后整链重算"，所以运行时定期请确认执行器见证链头（`aurix_agent/audit/witness.py`），执行器用进程内私钥签检查点；外部锚定（S5）：见证回执带回公钥指纹与检查点哈希，计划结果末尾显示"审计锚点"。三层的边界见 `确认执行器设计.md` §9。
+- 做一个只读的**审计回放页面**（S9），答辩时按时间线展示"一句话 → 计划 DAG → 风控判定 → 确认 → 结果"。后端接口已在 S5 提供：`GET /audit/trace/{trace_id}`（一轮的完整链路）、`GET /audit/anchor`（外部锚定）。
 
 ---
 

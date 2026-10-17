@@ -44,7 +44,7 @@
 │ ④ Planner (LLM)          TaskPlan DAG（结构化输出）                                    │
 │ ⑤ Plan Validator         工具白名单 · schema · 无环 · **参数来源校验**                  │
 │ ⑥ Agent Policy Engine    赛题绿/黄/红叠加 · 日累计 · 重试禁令 · 熔断状态                │
-│ ⑦ Executor (LangGraph)   DAG 调度 · just-in-time prepare · Confirmation Executor(interrupt) │
+│ ⑦ Executor（确定性编排） DAG 调度 · just-in-time prepare · Confirmation Executor(interrupt) │
 │                          · 中断/恢复 · 补偿 · 人工接管                                 │
 │ ⑧ Tool Layer             BankClient(/api/v1, agent_token) │ 本地工具(记忆/调度/分析沙箱) │
 │ ⑨ Response Composer      grounded 回复 · 数字溯源 · 风控文案原样引用                     │
@@ -85,7 +85,7 @@
 ### 3.2 确认流程（`request_user_confirmation`，由计划执行器调用，不暴露给 LLM）
 > 详细设计见 [`确认执行器设计.md`](确认执行器设计.md)：执行器为独立进程，含预检（登记表、意图一致性、step_up 校验）、确认框规范、nonce 防伪、错误处理与审计。
 
-只接收 `operation_id`。计划执行器调用后 LangGraph `interrupt`，Confirmation Executor 依次：
+只接收 `operation_id`。计划执行器调用后等待确认结果（执行器长轮询，相当于 interrupt），Confirmation Executor 依次：
 1. 用 `executor_token` 调 `GET /api/exec/operations/{id}`，渲染确认框（完整摘要、全部 `risk.reasons.message`、是否需要 OTP、到期时间）。**这份完整视图只给用户，不写回 LLM 上下文。**
 2. 等待用户点击：确认 / 拒绝 / 关闭（需要时输入 OTP，`OTP_INVALID` 可在框内重输）。
 3. 调用 `verify-otp` → `confirm` 或 `reject`，各一次。
@@ -144,10 +144,14 @@
 
 ---
 
-## 5. Executor（基于 LangGraph）
+## 5. Executor（确定性编排）
 
-### 5.1 为什么用 LangGraph
-接口文档 §12 的流程（工具调用 → interrupt → 外部 workflow → 写回 → 继续）和 LangGraph 的 `interrupt` + checkpoint 模型完全对应，中断/恢复/人工接管都能直接用。Policy 判定与 BankClient 仍是普通的纯函数/类，不依赖框架。
+### 5.1 编排框架（S5 决定：不引入 LangGraph）
+原计划用 LangGraph 的 `interrupt` + checkpoint 实现"工具调用 → 外部 workflow → 写回 → 继续"。S5 落地时改为自研的确定性编排（`aurix_agent/graph/`）：
+- "等用户确认"这个中断已由确认执行器的长轮询承担（`ConfirmClient.confirm_operation` 一直等到用户点击或过期），运行时不需要框架级的 interrupt；
+- 计划执行器全程不调用大模型，写成普通协程更容易测试、更容易审计；计划状态（`PlanRun`）、挂起 / 恢复 / 取消、事件同步推进都由会话自己保存；
+- 少一个大依赖，mypy strict 与单测覆盖不受框架类型影响。
+代价：计划状态目前只在运行时内存里，运行时重启后挂起的计划需要用户重新发起（持久化留到 S10 收尾，见 `实施计划.md` S5"未做"）。
 
 ### 5.2 TaskPlan
 ```
@@ -229,7 +233,7 @@ TaskNode { id, tool, args(可引用 $node.output.x), depends_on[],
 ---
 
 ## 10. 技术选型与目录
-- Python 3.11+、Pydantic v2、LangGraph（含 SQLite checkpointer）、httpx、APScheduler、pandas/DuckDB、SQLite（记忆/审计/调度/事件游标）。
+- Python 3.11+、Pydantic v2、httpx、APScheduler、pandas/DuckDB、SQLite（记忆/审计/调度/事件游标）。
 - LLM 通过 `LLMClient` 接口抽象，强模型负责理解和规划，便宜模型负责注入分类和回复后校验。
 
 ```
@@ -239,7 +243,7 @@ agent/
   understanding/ intent.py  entity_resolver.py  clarify.py
   planning/     planner.py  validator.py  provenance.py(参数来源校验)
   policy/       tiers.py  cumulative.py  retry_ban.py  engine.py
-  execution/    graph.py(LangGraph)  confirm_executor.py  saga.py  handoff.py
+  execution/    graph.py(确定性编排)  confirm_executor.py  saga.py  handoff.py
   security/     input_guard.py  fraud_script.py  breaker.py  audit.py  grounding.py
   memory/       store.py  profile.py
   reserve/      ledger.py  spend_check.py  monitor.py   # Aurix 资金预留
@@ -252,7 +256,7 @@ agent/
 ## 11. 落地顺序
 1. **BankClient + 工具元数据 + 错误处理**，对着本地澜台把 42 个接口跑通（`get_me` 先验）。
 2. **安全内核**：Policy（分级/日累计/重试禁令/参数来源）+ 熔断 + 审计，用纯单测覆盖。
-3. **Confirmation Executor**：LangGraph interrupt + `/api/exec` 全流程（含 OTP 重输、关闭、过期）。
+3. **Confirmation Executor**：确认长轮询 + `/api/exec` 全流程（含 OTP 重输、关闭、过期）。
 4. **主链路**：理解 → 规划 → 校验 → 执行，先打通转账、卡片、账单三个场景。
 5. **事件轮询 + 调度 + 记忆**：订阅提醒、AA、定时转账、跨场景联动。
 6. **理财、沙箱、红队测试集、审计回放演示**。

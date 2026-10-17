@@ -49,7 +49,7 @@
 | 包 | 职责 | 持有 |
 |---|---|---|
 | `aurix_common` | 配置、日志脱敏、时钟 | 无凭据 |
-| `aurix_agent` | Agent 运行时（LangGraph 编排、LLM、银行客户端） | `agent_token`（scope：read / prepare / protect）、LLM 密钥 |
+| `aurix_agent` | Agent 运行时（确定性编排、LLM、银行客户端） | `agent_token`（scope：read / prepare / protect）、LLM 密钥 |
 | `aurix_executor` | 确认执行器，**独立进程** | `executor_token`（scope：confirm / otp） |
 
 职责边界：
