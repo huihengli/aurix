@@ -25,6 +25,8 @@ import hashlib
 import hmac
 import json
 import secrets
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -32,7 +34,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from aurix_common.clock import BackendSyncedClock, Clock
+from aurix_common.clock import Clock
 from aurix_executor.audit import AuditLog
 from aurix_executor.breaker import ExecutorBreaker
 from aurix_executor.dialog import (
@@ -71,6 +73,8 @@ TOKEN_TTL = {
 PLAN_NOTICE = "确认后按顺序执行；需要银行确认的步骤会再单独弹出确认框"
 
 Kind = Literal["agent_action", "plan_approval", "memory_write"]
+# 凭证与确认框的有效期是相对时长，用执行器自己的单调时钟计时：运行时报的 bank_now 影响不到它们
+Monotonic = Callable[[], float]
 
 
 class FundFrom(BaseModel):
@@ -108,7 +112,7 @@ class AgentConfirmationRequest(BaseModel):
     payload_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     ttl_seconds: int = Field(120, ge=30, le=300)
     urgent: bool = False  # 紧急冻结：一键确认样式
-    bank_now: datetime
+    bank_now: datetime  # 只写审计；执行器不据此调整时钟
 
     @field_validator("bank_now")
     @classmethod
@@ -190,13 +194,23 @@ def _unb64(text: str) -> bytes:
 class ApprovalSigner:
     """放行凭证的签发与核销。密钥每次进程启动重新生成，重启后旧凭证全部失效。"""
 
-    def __init__(self, clock: Clock, secret: bytes | None = None) -> None:
+    def __init__(
+        self,
+        clock: Clock,
+        secret: bytes | None = None,
+        monotonic: Monotonic = time.monotonic,
+    ) -> None:
         self._clock = clock
         self._secret = secret or secrets.token_bytes(32)
+        self._monotonic = monotonic
         self._used: set[str] = set()
+        self._deadlines: dict[str, float] = {}  # nonce → 单调时钟截止时间
 
     def issue(self, req: AgentConfirmationRequest, grant_id: str) -> tuple[str, datetime]:
-        expires_at = self._clock.now() + TOKEN_TTL[req.kind]
+        ttl = TOKEN_TTL[req.kind]
+        expires_at = self._clock.now() + ttl  # 只用于展示；判定看单调时钟截止时间
+        nonce = secrets.token_hex(16)
+        self._deadlines[nonce] = self._monotonic() + ttl.total_seconds()
         body = {
             "k": req.kind,
             "g": grant_id,
@@ -205,7 +219,7 @@ class ApprovalSigner:
             "n": req.node_id,
             "h": req.payload_hash,
             "nodes": [s.node_id for s in req.steps] if req.kind == "plan_approval" else [],
-            "nonce": secrets.token_hex(16),
+            "nonce": nonce,
             "exp": expires_at.isoformat(),
         }
         raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
@@ -231,11 +245,10 @@ class ApprovalSigner:
             return VerifyResult(valid=False, code="SCOPE_MISMATCH")
         if not hmac.compare_digest(str(body.get("h")), req.payload_hash):
             return VerifyResult(valid=False, code="PAYLOAD_MISMATCH")
-        try:
-            expires_at = datetime.fromisoformat(str(body.get("exp")))
-        except ValueError:
+        deadline = self._deadlines.get(str(body.get("nonce")))
+        if deadline is None:  # 不是本进程签发的
             return VerifyResult(valid=False, code="TOKEN_INVALID")
-        if self._clock.now() >= expires_at:
+        if self._monotonic() >= deadline:
             return VerifyResult(valid=False, code="TOKEN_EXPIRED")
         use_key = f"{body.get('nonce')}:{req.node_id if req.kind == 'plan_approval' else ''}"
         if use_key in self._used:
@@ -270,7 +283,8 @@ class AgentConfirmation:
     request: AgentConfirmationRequest
     user_id: str
     grant_id: str
-    expires_at: datetime
+    expires_at: datetime  # 展示用
+    deadline: float  # 单调时钟截止时间，判定用
     dialog: Dialog
     nonce: str | None = None
     used_nonces: set[str] = field(default_factory=set)
@@ -359,8 +373,10 @@ class AgentConfirmationManager:
         breaker: ExecutorBreaker,
         audit: AuditLog,
         clock: Clock,
+        monotonic: Monotonic = time.monotonic,
     ) -> None:
         self._signer = signer
+        self._monotonic = monotonic
         self._breaker = breaker
         self._audit = audit
         self._clock = clock
@@ -369,8 +385,6 @@ class AgentConfirmationManager:
         breaker.add_listener(lambda session_id, _reason: self.lock_session(session_id))
 
     def submit(self, req: AgentConfirmationRequest, user_id: str) -> AgentConfirmation:
-        if isinstance(self._clock, BackendSyncedClock):
-            self._clock.sync(req.bank_now)
         key = (req.session_id, req.kind, req.plan_id or "", req.node_id or "", req.payload_hash)
         existing = self._by_key.get(key)
         if existing is not None:
@@ -380,7 +394,8 @@ class AgentConfirmationManager:
         cid = "acf_" + secrets.token_hex(8)
         expires_at = self._clock.now() + timedelta(seconds=req.ttl_seconds)
         dialog = render_agent_dialog(cid, req, expires_at)  # 不合模板直接抛错
-        conf = AgentConfirmation(cid, req, user_id, req.grant_id, expires_at, dialog)
+        deadline = self._monotonic() + req.ttl_seconds
+        conf = AgentConfirmation(cid, req, user_id, req.grant_id, expires_at, deadline, dialog)
         self._by_id[cid] = conf
         self._by_key[key] = conf
         self._audit.append(
@@ -399,7 +414,7 @@ class AgentConfirmationManager:
             return None
         self.sweep()
         if conf.is_open and timeout > 0:
-            remaining = (conf.expires_at - self._clock.now()).total_seconds()
+            remaining = conf.deadline - self._monotonic()
             try:
                 await asyncio.wait_for(conf.done.wait(), max(0.0, min(timeout, remaining)))
             except TimeoutError:
@@ -481,9 +496,9 @@ class AgentConfirmationManager:
             return self._render(conf)
 
     def sweep(self) -> None:
-        now = self._clock.now()
+        now = self._monotonic()
         for conf in self._by_id.values():
-            if conf.is_open and now >= conf.expires_at:
+            if conf.is_open and now >= conf.deadline:
                 self._close(conf, AgentOutcomeStatus.USER_DISMISSED, timed_out=True)
 
     def verify(self, req: VerifyRequest, grant_id: str) -> VerifyResult:
@@ -512,13 +527,12 @@ class AgentConfirmationManager:
         )
 
     def _render(self, conf: AgentConfirmation) -> Dialog:
-        now = self._clock.now()
         open_ = conf.is_open
         return conf.dialog.model_copy(
             update={
                 "state": DialogState.AWAITING_USER if open_ else DialogState.CLOSED,
                 "nonce": conf.nonce if open_ else None,
-                "remaining_seconds": max(0, int((conf.expires_at - now).total_seconds())),
+                "remaining_seconds": max(0, int(conf.deadline - self._monotonic())),
                 "closed_status": conf.outcome.status.value if conf.outcome else None,
             }
         )

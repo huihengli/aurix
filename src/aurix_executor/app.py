@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, Literal
@@ -31,6 +32,7 @@ from aurix_executor.approvals import (
     AgentConfirmation,
     AgentConfirmationManager,
     ApprovalSigner,
+    Monotonic,
     VerifyRequest,
     parse_agent_request,
 )
@@ -86,6 +88,7 @@ class ExecutorState:
         exec_client: ExecClient,
         runtime_link: RuntimeLink,
         data_dir: Path | None,
+        monotonic: Monotonic = time.monotonic,
     ) -> None:
         self.settings = settings
         self.clock = clock
@@ -99,7 +102,7 @@ class ExecutorState:
             exec_client, self.vault, self.breaker, self.audit, clock, self.store
         )
         self.agent = AgentConfirmationManager(
-            ApprovalSigner(clock), self.breaker, self.audit, clock
+            ApprovalSigner(clock, monotonic=monotonic), self.breaker, self.audit, clock, monotonic
         )
         if self.store is not None:
             for s in self.store.load():
@@ -138,6 +141,7 @@ def create_app(
     runtime_link: RuntimeLink | None = None,
     data_dir: Path | None = None,
     sweep_interval: float | None = SWEEP_INTERVAL_SECONDS,
+    monotonic: Monotonic = time.monotonic,
 ) -> FastAPI:
     """`data_dir` 为 None 时确认会话与审计只在内存里（测试用）；`__main__` 传入配置的数据目录。"""
     settings = settings or ExecutorSettings()

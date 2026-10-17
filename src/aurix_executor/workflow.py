@@ -23,7 +23,7 @@ import asyncio
 import logging
 import secrets
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -59,6 +59,8 @@ from aurix_executor.vault import CredentialVault
 log = logging.getLogger(__name__)
 
 UserAction = Literal["confirm", "reject", "close"]
+
+OPERATION_TTL = timedelta(minutes=5)  # 澜台操作有效期
 
 # 后端终态 → 写回状态
 _TERMINAL_OUTCOME = {
@@ -179,8 +181,6 @@ class ConfirmationManager:
 
     async def submit(self, req: ConfirmationRequest, user_id: str) -> ConfirmationSession:
         """`POST /confirmations`。同一操作重复提交返回同一个会话（P2 / P3）。"""
-        if isinstance(self._clock, BackendSyncedClock):
-            self._clock.sync(req.bank_now)
         existing = self._by_op.get(req.operation_id)
         if existing is not None and (
             existing.is_open or existing.outcome is None or not existing.outcome.status.retryable
@@ -383,6 +383,7 @@ class ConfirmationManager:
         view = await self._fetch(s)
         if view is None:
             return
+        self._sync_clock(s, view)
         verdict = run_view_prechecks(s.request, view, self._clock.now())
         if isinstance(verdict, PrecheckFailure):
             self._precheck_audit(s, verdict.check, passed=False, reason=verdict.reason)
@@ -407,6 +408,24 @@ class ConfirmationManager:
         s.op = view
         s.state = SessionState.AWAITING_USER
         self._show(s)
+
+    def _sync_clock(self, s: ConfirmationSession, view: ExecOperation) -> None:
+        """执行器读不到银行时钟，只能用运行时报的 bank_now；但要先夹到这笔操作自己的
+        [created_at, expires_at] 区间里（两者都来自澜台），运行时最多在 5 分钟窗口内说谎，
+        而操作过期本身由澜台强制执行。"""
+        if not isinstance(self._clock, BackendSyncedClock):
+            return
+        reported = s.request.bank_now
+        low = view.created_at or view.expires_at - OPERATION_TTL
+        clamped = min(max(reported, low), view.expires_at)
+        if clamped != reported:
+            self._audit.append(
+                "clock_clamped",
+                **s.audit_ctx(),
+                reported=reported.isoformat(),
+                used=clamped.isoformat(),
+            )
+        self._clock.sync(clamped)
 
     async def _fetch(self, s: ConfirmationSession) -> ExecOperation | None:
         """P5：GET 完整视图。失败时直接关闭会话并返回 None。"""
