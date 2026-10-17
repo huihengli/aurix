@@ -25,7 +25,12 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from aurix_agent.bank import BankClient, BankError
 from aurix_agent.llm import LLMClient
-from aurix_agent.runtime.credentials import AgentIdentity, CredentialError, CredentialStore
+from aurix_agent.runtime.credentials import (
+    AgentIdentity,
+    CredentialError,
+    CredentialStore,
+    ExpectedIdentity,
+)
 from aurix_agent.runtime.service import AgentRuntime, RuntimeNotReady
 from aurix_common.clock import BackendSyncedClock, Clock
 from aurix_common.config import RuntimeSettings
@@ -41,6 +46,10 @@ class CredentialHandoff(BaseModel):
     agent_token: str = Field(max_length=200)
     grant_id: str = Field(pattern=r"^grt_[A-Za-z0-9]{1,40}$")
     runtime_key: str = Field(max_length=200)
+    # 执行器用执行器令牌向澜台核验出的身份：Agent 令牌核验结果必须与之一致
+    expected_user_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    issued_at: datetime
+    expires_at: datetime
 
 
 class ChatRequest(BaseModel):
@@ -125,7 +134,7 @@ def create_app(
     verifier = LinkVerifier(link_key, wall=wall) if link_key is not None else None
 
     async def validate(token: SecretStr) -> AgentIdentity:
-        """用这枚令牌调 GET /api/v1/me：确认它是 Agent 令牌并取得用户、权限与到期时间。"""
+        """用这枚令牌调 GET /api/v1/me：确认是 Agent 令牌，取得用户、权限、授权编号与时间。"""
         async with BankClient(
             settings.bank_base_url,
             token,
@@ -145,6 +154,8 @@ def create_app(
                 user_id=str(me["user_id"]),
                 scopes=tuple(str(s) for s in me.get("scopes", [])),
                 expires_at=datetime.fromisoformat(str(me["token_expires_at"])),
+                grant_id=str(me["grant_id"]),
+                issued_at=datetime.fromisoformat(str(me["token_issued_at"])),
             )
         except (KeyError, ValueError):
             raise CredentialError("BAD_RESPONSE", "澜台返回格式不正确") from None
@@ -171,14 +182,20 @@ def create_app(
             return JSONResponse({"code": "REQUEST_INVALID", "message": "请求结构不合法"}, 422)
         try:
             cred = await credentials.accept(
-                body.agent_token, body.grant_id, body.runtime_key, validate
+                body.agent_token,
+                body.grant_id,
+                body.runtime_key,
+                validate,
+                expected=ExpectedIdentity(body.expected_user_id, body.issued_at, body.expires_at),
             )
         except CredentialError as e:
             return JSONResponse({"code": e.code, "message": e.message}, 400)
         return JSONResponse(
             {
                 "user_id": cred.user_id,
+                "grant_id": cred.grant_id,
                 "scopes": list(cred.scopes),
+                "issued_at": cred.issued_at.isoformat(),
                 "expires_at": cred.expires_at.isoformat(),
             }
         )
