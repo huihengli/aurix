@@ -1,0 +1,114 @@
+"""策略视角的工具表：澜台银行工具 + Aurix 本地工具（资金预留）。
+
+分级、计划校验、熔断都按这张表判断，不看大模型怎么描述工具。
+- 银行工具的元数据来自 `bank.tools.BANK_TOOLS`；
+- 本地工具目前只有 Aurix 资金预留（`docs/Agent详细设计.md` §17.6）：`reserve_list` 绿色只读；
+  `reserve_create` / `reserve_release` 黄色，只能作为计划节点，
+  经 `agent_action` 确认后由计划执行器执行。
+  账本没有其它写入口：大模型提交 `reserve_draw`、`reserve_update` 之类的工具一律视为未知工具。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+
+from aurix_agent.bank.tools import BANK_TOOLS, AgentTier, BankTool, Category
+
+
+class ToolOrigin(StrEnum):
+    BANK = "bank"
+    LOCAL = "local"
+
+
+@dataclass(frozen=True)
+class ToolMeta:
+    name: str
+    origin: ToolOrigin
+    category: Category
+    agent_tier: AgentTier
+    args: frozenset[str]
+    required: tuple[str, ...] = ()
+    money_fields: tuple[str, ...] = ()
+    reversible: bool = True
+    counts_daily_cumulative: bool = False
+    bank: BankTool | None = None
+
+    @property
+    def is_write(self) -> bool:
+        return self.category is not Category.QUERY
+
+    @property
+    def is_prepare(self) -> bool:
+        return self.category is Category.PREPARE
+
+
+# 扣款节点：金额要过 Aurix 可用余额检查，可以带 fund_from（§17.4）
+DEBIT_TOOLS: frozenset[str] = frozenset(
+    {"prepare_transfer", "prepare_merchant_payment", "prepare_deposit", "prepare_wealth_subscribe"}
+)
+
+# 只收紧、可恢复的保护性操作：熔断到"只允许绿色"时仍放行（"卡丢了"要能马上冻结）
+PROTECTIVE_TOOLS: frozenset[str] = frozenset(
+    {"freeze_card", "close_card_controls", "lower_card_limits", "lower_account_limits"}
+)
+
+# 不能出现在计划里的工具：取消操作只由计划执行器在中断/补偿时调用
+NOT_PLANNABLE: frozenset[str] = frozenset({"cancel_operation"})
+
+_LOCAL: tuple[ToolMeta, ...] = (
+    ToolMeta(
+        "reserve_list",
+        ToolOrigin.LOCAL,
+        Category.QUERY,
+        AgentTier.GREEN,
+        frozenset({"account_id", "include_closed"}),
+    ),
+    ToolMeta(
+        "reserve_create",
+        ToolOrigin.LOCAL,
+        Category.DIRECT,
+        AgentTier.YELLOW,
+        frozenset({"account_id", "amount", "purpose", "until"}),
+        required=("account_id", "amount", "purpose"),
+        money_fields=("amount",),
+        reversible=True,  # 可以 reserve_release，同样要用户确认
+    ),
+    ToolMeta(
+        "reserve_release",
+        ToolOrigin.LOCAL,
+        Category.DIRECT,
+        AgentTier.YELLOW,
+        frozenset({"reservation_id"}),
+        required=("reservation_id",),
+        reversible=False,  # 释放后要重新创建并再次确认
+    ),
+)
+
+
+def _from_bank(t: BankTool) -> ToolMeta:
+    return ToolMeta(
+        t.name,
+        ToolOrigin.BANK,
+        t.category,
+        t.agent_tier,
+        t.all_args,
+        required=(*t.path_params, *t.required),
+        money_fields=t.money_fields,
+        reversible=t.reversible,
+        counts_daily_cumulative=t.counts_daily_cumulative,
+        bank=t,
+    )
+
+
+TOOL_CATALOG: Mapping[str, ToolMeta] = {
+    **{name: _from_bank(t) for name, t in BANK_TOOLS.items()},
+    **{t.name: t for t in _LOCAL},
+}
+
+LOCAL_TOOLS: frozenset[str] = frozenset(t.name for t in _LOCAL)
+
+
+def tool_meta(name: str) -> ToolMeta | None:
+    return TOOL_CATALOG.get(name)
