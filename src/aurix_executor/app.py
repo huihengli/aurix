@@ -40,12 +40,15 @@ from aurix_executor.approvals import (
 from aurix_executor.audit import AuditLog, CheckpointSigner
 from aurix_executor.breaker import ExecutorBreaker
 from aurix_executor.dialog import Dialog
+from aurix_executor.errors import ExecError
 from aurix_executor.exec_client import ExecClient
 from aurix_executor.intake import (
     AuthorizeForm,
     HttpRuntimeLink,
     IntakeError,
     RuntimeLink,
+    check_exec_identity,
+    check_runtime_info,
 )
 from aurix_executor.models import ConfirmationRequest
 from aurix_executor.store import SessionStore
@@ -357,23 +360,37 @@ def create_app(
             return _error(
                 422, "AUTHORIZE_INVALID", "请粘贴澜台签发的 Agent 令牌、执行器令牌和授权编号"
             )
+        try:
+            # 先用执行器令牌自己向澜台核验身份：令牌无效时 Agent 令牌根本不会交出去
+            me = await state.exec_client.whoami(form.executor_token)
+            ident = check_exec_identity(me.data, form.grant_id)
+        except ExecError as e:
+            state.audit.append("authorize", grant_id=form.grant_id, ok=False, code=e.code)
+            return _error(400, e.code, "澜台未通过该执行器令牌")
+        except IntakeError as e:
+            state.audit.append("authorize", grant_id=form.grant_id, ok=False, code=e.code)
+            return _error(400, e.code, e.message)
         runtime_key = state.vault.new_runtime_key(form.grant_id)
         try:
-            info = await state.runtime_link.deliver(form.agent_token, form.grant_id, runtime_key)
+            info = await state.runtime_link.deliver(
+                form.agent_token, form.grant_id, runtime_key, ident
+            )
+            check_runtime_info(info, ident)
         except IntakeError as e:
             state.vault.remove(form.grant_id)
             state.audit.append("authorize", grant_id=form.grant_id, ok=False, code=e.code)
             return _error(400, e.code, e.message)
+        # 用户、权限、到期时间以执行器自己核验出的为准
         state.vault.add(
             form.grant_id,
             form.executor_token,
-            user_id=info.user_id,
-            expires_at=info.expires_at,
-            scopes=tuple(info.scopes),
+            user_id=ident.user_id,
+            expires_at=ident.expires_at,
+            scopes=tuple(ident.scopes),
         )
-        ui_session = state.vault.new_ui_session(info.user_id)
-        state.audit.append("authorize", grant_id=form.grant_id, user_id=info.user_id, ok=True)
-        resumed = await state.bank.resume_user(info.user_id, form.grant_id)
+        ui_session = state.vault.new_ui_session(ident.user_id)
+        state.audit.append("authorize", grant_id=form.grant_id, user_id=ident.user_id, ok=True)
+        resumed = await state.bank.resume_user(ident.user_id, form.grant_id)
         resp = JSONResponse(
             {
                 "ok": True,

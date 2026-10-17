@@ -2,10 +2,15 @@
 
 用户在澜台"助手授权"页签发授权后，把两枚令牌粘贴到执行器的授权接入页（不经过聊天）：
 1. 执行器检查格式：`agent_token` 必须是 `lt_a_`，`executor_token` 必须是 `lt_x_`；
-2. 执行器生成运行时通道密钥，把 **只有** `agent_token`（连同 `grant_id` 与通道密钥）交给运行时的
-   内部接口；运行时用它调澜台 Agent 通道的 `get_me` 核验，返回 user_id / scopes / 到期时间；
-3. 核验通过后执行器在内存里保存 `executor_token`，并给确认 UI 签发一个会话（只有 UI 拿得到）。
+2. 执行器用**自己的**执行器令牌调 `GET /api/exec/me`，由澜台告诉它这枚令牌属于哪个用户、
+   哪次授权、何时签发与到期；授权编号必须等于用户填的那个（`check_exec_identity`）；
+3. 执行器生成运行时通道密钥，把 **只有** `agent_token`（连同授权编号、通道密钥和上一步核验出的
+   身份）交给运行时的内部接口；运行时用它调 Agent 通道的 `get_me`，要求授权编号、用户、签发与到期
+   时间与执行器核验出的完全一致，才接受；
+4. 执行器再核对一遍运行时返回的身份，然后在内存里保存 `executor_token`（用户以执行器自己
+   核验出的为准，不依赖运行时转交），并给确认 UI 签发一个会话（只有 UI 拿得到）。
 
+这样两枚令牌必须来自同一次签发、属于同一个用户；运行时即使被攻破也没法谎报用户。
 运行时从头到尾不接触 `executor_token`。任何一步失败，两枚令牌都立刻丢弃。
 """
 
@@ -60,13 +65,31 @@ class AuthorizeForm(BaseModel):
         return v
 
 
+EXECUTOR_SCOPES = frozenset({"confirm", "otp"})
+
+
+class ExecIdentity(BaseModel):
+    """`GET /api/exec/me` 的结果：澜台核验的执行器令牌身份。"""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    token_kind: str
+    user_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    grant_id: str = Field(pattern=r"^grt_[A-Za-z0-9]{1,40}$")
+    scopes: list[str]
+    issued_at: datetime
+    expires_at: datetime
+
+
 class RuntimeCredentialInfo(BaseModel):
     """运行时核验 Agent 令牌后返回的信息（不含令牌）。"""
 
     model_config = ConfigDict(extra="ignore")
 
     user_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    grant_id: str
     scopes: list[str]
+    issued_at: datetime
     expires_at: datetime
 
 
@@ -77,9 +100,37 @@ class IntakeError(Exception):
         self.message = message
 
 
+def check_exec_identity(raw: Any, grant_id: str) -> ExecIdentity:
+    """执行器令牌的身份：必须是执行器令牌、权限不超出 confirm/otp、属于用户填的那次授权。"""
+    try:
+        ident = ExecIdentity.model_validate(raw)
+    except ValidationError:
+        raise IntakeError("EXEC_IDENTITY_INVALID", "澜台返回的执行器令牌身份格式不正确") from None
+    if ident.token_kind != "executor_token":  # noqa: S105 令牌类型名，不是密钥
+        raise IntakeError("TOKEN_KIND_INVALID", "不是执行器令牌")
+    if not set(ident.scopes) <= EXECUTOR_SCOPES:
+        raise IntakeError("SCOPE_INVALID", "执行器令牌的权限超出范围")
+    if ident.grant_id != grant_id:
+        raise IntakeError("GRANT_MISMATCH", "执行器令牌与填写的授权编号不符")
+    if ident.issued_at.tzinfo is None or ident.expires_at.tzinfo is None:
+        raise IntakeError("EXEC_IDENTITY_INVALID", "澜台返回的时间缺少时区")
+    return ident
+
+
+def check_runtime_info(info: RuntimeCredentialInfo, ident: ExecIdentity) -> None:
+    """运行时用 Agent 令牌核验出的身份必须与执行器令牌的完全一致（同一次签发、同一个用户）。"""
+    if (
+        info.grant_id != ident.grant_id
+        or info.user_id != ident.user_id
+        or info.issued_at != ident.issued_at
+        or info.expires_at != ident.expires_at
+    ):
+        raise IntakeError("IDENTITY_MISMATCH", "两枚令牌不是同一次签发或不属于同一用户")
+
+
 class RuntimeLink(Protocol):
     async def deliver(
-        self, agent_token: SecretStr, grant_id: str, runtime_key: str
+        self, agent_token: SecretStr, grant_id: str, runtime_key: str, expected: ExecIdentity
     ) -> RuntimeCredentialInfo: ...
 
 
@@ -100,7 +151,7 @@ class HttpRuntimeLink:
         )
 
     async def deliver(
-        self, agent_token: SecretStr, grant_id: str, runtime_key: str
+        self, agent_token: SecretStr, grant_id: str, runtime_key: str, expected: ExecIdentity
     ) -> RuntimeCredentialInfo:
         if self._link_key is None:
             raise IntakeError(
@@ -111,6 +162,10 @@ class HttpRuntimeLink:
                 "agent_token": agent_token.get_secret_value(),
                 "grant_id": grant_id,
                 "runtime_key": runtime_key,
+                # 执行器用自己的令牌核验出的身份：运行时核验 Agent 令牌时必须与之完全一致
+                "expected_user_id": expected.user_id,
+                "issued_at": expected.issued_at.isoformat(),
+                "expires_at": expected.expires_at.isoformat(),
             }
         ).encode()
         headers = {"Content-Type": "application/json", **sign(self._link_key, body)}
