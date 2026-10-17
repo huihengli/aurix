@@ -3,7 +3,10 @@
 - 会话按 `session_id` 隔离：各自的 Ref Vault、ID 登记表、待处理操作表、熔断器、重试禁令；
 - 审计链、预留账本跨会话共享（账本跨会话持久化，`docs/Agent详细设计.md` §17.2）；
 - Agent 令牌只从 `CredentialStore` 取（授权接入时由执行器转交），每次对话前同步到各会话的
-  BankClient；换了用户的授权会清掉旧用户的会话。
+  BankClient；换了用户的授权会清掉旧用户的会话（内存与落盘的都清）；
+- 会话快照与 Ref Vault 加密存在 `DATA_DIR/sessions.sqlite3`（密钥 `REF_VAULT_KEY`）：
+  内存里没有的会话先从库里恢复；重启后首次有授权时恢复所有有未结束计划的会话，
+  事件轮询才能把等澜台确认中心处理的计划推进下去。令牌不落盘，重启后要重新授权接入。
 """
 
 from __future__ import annotations
@@ -20,9 +23,11 @@ from aurix_agent.audit.witness import AuditWitness
 from aurix_agent.bank import BankClient, RetryPolicy
 from aurix_agent.confirm_client import ConfirmClient
 from aurix_agent.graph import Session
+from aurix_agent.graph.persist import SessionStore
 from aurix_agent.llm import LLMClient, LLMError, create_llm_client
+from aurix_agent.refs import RefVault, new_key
 from aurix_agent.reserve import ReservationLedger
-from aurix_agent.runtime.credentials import CredentialStore
+from aurix_agent.runtime.credentials import AgentCredential, CredentialStore
 from aurix_common.clock import BackendSyncedClock, Clock
 from aurix_common.config import RuntimeSettings
 
@@ -63,6 +68,12 @@ class AgentRuntime:
         root.mkdir(parents=True, exist_ok=True)
         self.audit = AuditLog(clock, root / "audit.jsonl")
         self.ledger = ReservationLedger(clock, str(root / "reserve.sqlite3"))
+        if settings.ref_vault_key is not None:
+            key = settings.ref_vault_key.get_secret_value().encode("ascii")
+        else:
+            log.warning("未配置 REF_VAULT_KEY：使用临时密钥，重启后无法恢复会话与挂起的计划")
+            key = new_key()
+        self.store = SessionStore(root / "sessions.sqlite3", key, clock)
         self.confirm = ConfirmClient(
             settings.executor_url,
             credentials,
@@ -73,12 +84,15 @@ class AgentRuntime:
         self.sessions: dict[str, Session] = {}
         self.handoffs: list[dict[str, Any]] = []
         self._user_id: str | None = None
+        self._restored_for: str | None = None  # 已为哪个用户恢复过落盘的会话
 
     async def aclose(self) -> None:
         for s in self.sessions.values():
+            s.save()
             await s.bank.aclose()
         await self.confirm.aclose()
         self.ledger.close()
+        self.store.close()
 
     def llm(self) -> LLMClient:
         if self._llm is None:
@@ -93,20 +107,60 @@ class AgentRuntime:
         cred = self.credentials.current()
         if cred is None:
             raise RuntimeNotReady("NOT_AUTHORIZED", "尚未完成授权接入，或授权已过期")
-        if self._user_id != cred.user_id:
-            self.sessions.clear()  # 换了用户：旧用户的会话状态一律不能再用
-            self._user_id = cred.user_id
+        self._switch_user(cred)
         s = self.sessions.get(session_id)
         if s is None:
             if len(self.sessions) >= MAX_SESSIONS:
                 oldest = next(iter(self.sessions))
-                self.sessions.pop(oldest)
-            s = self._new_session(session_id, cred.user_id)
+                self.sessions.pop(oldest)  # 状态每轮都已落盘，再次访问时从库里恢复
+            s = self._open_session(session_id, cred.user_id)
             self.sessions[session_id] = s
         s.bank.set_token(cred.agent_token)  # 重新授权后自动换上新令牌
         return s
 
-    def _new_session(self, session_id: str, user_id: str) -> Session:
+    def _switch_user(self, cred: AgentCredential) -> None:
+        if self._user_id != cred.user_id:
+            # 换了用户：旧用户的会话状态一律不能再用（落盘的也删掉）
+            self.sessions.clear()
+            self.store.delete_other_users(cred.user_id)
+            self._user_id = cred.user_id
+
+    def _open_session(self, session_id: str, user_id: str) -> Session:
+        """新建会话；库里有同一用户未过期的快照时从快照恢复。"""
+        saved = self.store.load(session_id, user_id)
+        if saved is None:
+            return self._new_session(session_id, user_id)
+        payload, vault = saved
+        s = self._new_session(session_id, user_id, vault=vault)
+        try:
+            s.restore(payload)
+        except (KeyError, TypeError, ValueError):
+            log.exception("会话快照无法恢复，按新会话处理")
+            self.store.delete(session_id)
+            return self._new_session(session_id, user_id)
+        return s
+
+    def restore_sessions(self) -> list[str]:
+        """恢复当前用户所有有未结束计划的会话（重启后首次有授权时调用）。"""
+        cred = self.credentials.current()
+        if cred is None:
+            return []
+        self._switch_user(cred)
+        self.store.purge_expired()
+        restored: list[str] = []
+        for sid in self.store.resumable(cred.user_id):
+            if sid in self.sessions or len(self.sessions) >= MAX_SESSIONS:
+                continue
+            s = self._open_session(sid, cred.user_id)
+            if s.state.active_run is None:  # 快照已失效（过期、密钥不对）：不算恢复
+                continue
+            s.bank.set_token(cred.agent_token)
+            self.sessions[sid] = s
+            restored.append(sid)
+        self._restored_for = cred.user_id
+        return restored
+
+    def _new_session(self, session_id: str, user_id: str, vault: RefVault | None = None) -> Session:
         cred = self.credentials.current()
         if cred is None:  # session() 已检查
             raise RuntimeNotReady("NOT_AUTHORIZED", "尚未完成授权接入")
@@ -133,13 +187,19 @@ class AgentRuntime:
             explain=self.explain,
             clock_sync=sync.ensure_fresh if sync is not None else None,
             on_handoff=self.handoffs.append,
+            vault=vault,
+            store=self.store,
         )
 
     async def poll_events(self) -> None:
         """事件轮询：有计划在等用户去澜台确认中心确认时，同步结果并推进计划。"""
-        if self.credentials.current() is None:
+        cred = self.credentials.current()
+        if cred is None:
             return
+        if self._restored_for != cred.user_id:
+            self.restore_sessions()
         for s in list(self.sessions.values()):
+            s.bank.set_token(cred.agent_token)
             try:
                 await s.sync_events()
             except Exception:  # 轮询失败不能拖垮服务，下一轮再试
