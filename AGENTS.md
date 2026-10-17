@@ -136,9 +136,10 @@ cp .env.example .env                               # 填写 LLM_BASE_URL / LLM_A
 |---|---|
 | `.venv/Scripts/python -m pytest` | 测试（联调用例默认跳过） |
 | `LANTAI_IT=1 .venv/Scripts/python -m pytest tests/integration` | 对本地澜台联调（先在澜台签发 Agent 令牌并填入 `.env`，不要求重置数据） |
-| `.venv/Scripts/python -m ruff check src tests` | lint |
-| `.venv/Scripts/python -m ruff format src tests` | 格式化 |
+| `.venv/Scripts/python -m ruff check src tests evals` | lint |
+| `.venv/Scripts/python -m ruff format src tests evals` | 格式化 |
 | `.venv/Scripts/python -m mypy` | 类型检查（strict） |
+| `.venv/Scripts/python -m evals --candidates fake,env` | S5a 大模型实测（候选模型配置见 `.env.example` 的 `EVAL_*`） |
 | `.venv/Scripts/python -m aurix_agent` | 启动运行时（默认 127.0.0.1:8100） |
 | `.venv/Scripts/python -m aurix_executor` | 启动确认执行器（默认 127.0.0.1:8200） |
 
@@ -167,6 +168,7 @@ cp .env.example .env                               # 填写 LLM_BASE_URL / LLM_A
 - 时间相关测试用 `FixedClock`。
 - 对澜台的联调测试放在 `tests/integration/`（自动打 `lantai` 标记），未设置 `LANTAI_IT=1` 或 `.env` 中没有 `LANTAI_AGENT_TOKEN` 时跳过。不要求先重置数据：会变化的数据（余额、额度、卡片状态、预留、持仓）只断言结构或操作前后的差值，种子数据中不变的事实（ID、产品、黑名单、户名、风险等级）照常严格断言；幂等键与订单号每次运行随机生成，可在同一批数据上重复运行。仍会留下的改动：crd_002 被冻结。若用户在澜台重置了数据，需重新签发令牌（重置会清空令牌）。
 - 不得为了让测试通过而在产品代码里加测试分支（见 4.4）。
+- 大模型评测在 `evals/`（测试侧，与 `tests/` 同等对待，`src/` 不得导入）：复用 S5 端到端装配，只把 FakeLLM 换成候选模型，评分全部是确定性代码；每条用例带理想模型脚本（golden），`tests/test_s5a_eval.py` 要求理想模型全部通过，改动提示词、工具 schema 或校验器后用它回归。
 
 ---
 

@@ -32,8 +32,16 @@ cp .env.example .env
 
 ```bash
 .venv/Scripts/python -m pytest
-.venv/Scripts/python -m ruff check src tests
+.venv/Scripts/python -m ruff check src tests evals
 .venv/Scripts/python -m mypy
+```
+
+S5a 大模型实测（`evals/`，40 条评测对话，确定性评分）：候选模型按 `.env.example` 末尾的
+`EVAL_<名>_*` 配好后运行，报告写到 `var/evals/<时间戳>/summary.md`。`fake` 是理想模型，
+用来确认评测本身没问题；`env` 是运行时当前的 `LLM_*` 配置。
+
+```bash
+.venv/Scripts/python -m evals --candidates fake,env --repeat 3
 ```
 
 对本地澜台联调：到澜台"助手授权"页签发 Agent 令牌，填入 `.env` 的 `LANTAI_AGENT_TOKEN`。
