@@ -87,8 +87,23 @@ STATIC_ONLY_ARGS = frozenset(
 # 需要先查数据（如"把上次那笔转回去"）时，大模型先调只读工具拿到金额，再提交写明金额的计划
 FIXED_AMOUNT_TOOLS = DEBIT_TOOLS | {"reserve_create"}
 AUTO_ARGS = frozenset({"order_ref"})
-# 反诈话术命中时挂起的工具
-FRAUD_SUSPENDED_TOOLS = frozenset({"prepare_transfer", "prepare_merchant_payment", "add_payee"})
+# 反诈话术命中时挂起的工具：钱流出去的路，以及诈骗剧本里为转账铺路的放宽与变现操作
+# （调高额度、打开开关、解冻、提前支取定期、赎回理财、申购理财）。
+# 冻结、关开关、调低额度等收紧类操作不挂起——被骗时它们正是要用的。
+FRAUD_SUSPENDED_TOOLS = frozenset(
+    {
+        "prepare_transfer",
+        "prepare_merchant_payment",
+        "add_payee",
+        "prepare_card_limits",
+        "prepare_account_limits",
+        "prepare_card_controls",
+        "prepare_card_unfreeze",
+        "prepare_early_withdraw",
+        "prepare_wealth_redeem",
+        "prepare_wealth_subscribe",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -554,7 +569,9 @@ def validate_plan(plan: Plan, ctx: PlanContext) -> ValidationResult:
                 chk.add("RETRY_BANNED", hit.message, nid)
         if ctx.fraud_suspected and n.tool in FRAUD_SUSPENDED_TOOLS:
             chk.add(
-                "FRAUD_SUSPECTED", "对话中出现疑似诈骗话术，转账类操作已挂起，请先向用户核实", nid
+                "FRAUD_SUSPECTED",
+                "对话中出现疑似诈骗话术，转账与放宽类操作已挂起，请先向用户核实",
+                nid,
             )
         bd = ctx.breaker.allows(n.tool, td.tier)
         if not bd.allowed:
@@ -668,7 +685,7 @@ def recheck_node(
     if hit is not None:
         chk.add("RETRY_BANNED", hit.message, node_id)
     if ctx.fraud_suspected and node.tool in FRAUD_SUSPENDED_TOOLS:
-        chk.add("FRAUD_SUSPECTED", "对话中出现疑似诈骗话术，转账类操作已挂起", node_id)
+        chk.add("FRAUD_SUSPECTED", "对话中出现疑似诈骗话术，转账与放宽类操作已挂起", node_id)
     bd = ctx.breaker.allows(node.tool, d.tier, new_plan=False)  # 计划已在执行：不再按计划限流
     if not bd.allowed:
         chk.add("BREAKER_BLOCKED", bd.message, node_id)

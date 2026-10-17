@@ -109,7 +109,8 @@ def _state_lines(state: SessionState, allow_write: bool) -> list[str]:
         lines.append("操作过于频繁，写操作之间需要间隔一分钟。")
     if state.fraud_suspected:
         lines.append(
-            "本会话出现过疑似诈骗话术：转账、支付、添加收款人已暂停，请劝阻用户，不要提交这类计划。"
+            "本会话出现过疑似诈骗话术：转账、支付、添加收款人，以及调高额度、打开开关、解冻、"
+            "提前支取、赎回申购都已暂停。请劝阻用户，不要提交这类计划；冻结卡片等保护性操作可以办理。"
         )
     return lines
 
