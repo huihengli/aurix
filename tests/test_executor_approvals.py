@@ -48,7 +48,8 @@ async def test_agent_action_dialog_from_templates_only() -> None:
         assert d["kind"] == "agent_action"
         assert d["title"] == "请确认以下操作：冻结卡片"
         assert d["style"] == "urgent"  # 紧急冻结：一键确认
-        assert d["rows"] == [{"label": "卡片", "value": "****0001"}]
+        assert d["rows"] == [{"label": "卡片", "value": "****0001", "free_text": False}]
+        assert d["notes"] == []  # 全是格式化参数，没有助手填写的自由文本
         await h.act(d, "confirm")
         await task
 
@@ -221,7 +222,9 @@ async def test_memory_write_and_reserve_notice() -> None:
         )
         d = await h.dialog()
         assert d["title"] == "要我记住以下信息吗？"
-        assert {"label": "关系", "value": "爱人"} in d["rows"]
+        assert {"label": "关系（助手填写）", "value": "爱人", "free_text": True} in d["rows"]
+        assert {"label": "收款人", "value": "张三（尾号 3456）", "free_text": False} in d["rows"]
+        assert any("助手填写" in n for n in d["notes"])
         await h.act(d, "confirm")
         assert (await task).status is AgentOutcomeStatus.APPROVED
 
@@ -238,7 +241,8 @@ async def test_memory_write_and_reserve_notice() -> None:
         task = _freeze(h, step=step, payload={"reserve": 1000})
         d = await h.dialog()
         assert any("刷卡、自动代扣" in n for n in d["notes"])
-        assert {"label": "金额", "value": "1,000.00 元"} in d["rows"]
+        assert {"label": "金额", "value": "1,000.00 元", "free_text": False} in d["rows"]
+        assert {"label": "用途（助手填写）", "value": "爱人生日", "free_text": True} in d["rows"]
         await h.act(d, "close")
         assert (await task).status is AgentOutcomeStatus.USER_DISMISSED
 

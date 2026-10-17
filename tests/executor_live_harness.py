@@ -7,12 +7,14 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
+from pydantic import SecretStr
 
 from aurix_agent.confirm_client import ConfirmClient
 from aurix_agent.runtime.app import create_app as create_runtime
@@ -69,16 +71,25 @@ class LiveApps:
 
 @asynccontextmanager
 async def live_apps(bank_base_url: str, clock: BackendSyncedClock) -> AsyncIterator[LiveApps]:
+    link_key = secrets.token_urlsafe(32)  # 进程内装配：每次运行临时生成
     runtime_app = create_runtime(
-        RuntimeSettings(_env_file=None, bank_base_url=bank_base_url),  # type: ignore[call-arg]
+        RuntimeSettings(  # type: ignore[call-arg]
+            _env_file=None,
+            bank_base_url=bank_base_url,
+            internal_link_key=link_key,
+            runtime_allowed_hosts=["runtime"],
+        ),
         clock=clock,
     )
     link = HttpRuntimeLink(
         "http://runtime",
+        SecretStr(link_key),
         transport=httpx.ASGITransport(app=runtime_app, client=("127.0.0.1", 50002)),
     )
     executor_app = create_executor(
-        ExecutorSettings(_env_file=None, bank_base_url=bank_base_url),  # type: ignore[call-arg]
+        ExecutorSettings(  # type: ignore[call-arg]
+            _env_file=None, bank_base_url=bank_base_url, executor_allowed_hosts=["executor"]
+        ),
         clock=clock,
         runtime_link=link,
         sweep_interval=None,

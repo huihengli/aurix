@@ -11,12 +11,16 @@ SRC = pathlib.Path(__file__).resolve().parents[1] / "src"
 
 
 def test_runtime_health() -> None:
-    client = TestClient(create_runtime(RuntimeSettings(_env_file=None)))  # type: ignore[call-arg]
+    client = TestClient(
+        create_runtime(RuntimeSettings(_env_file=None, runtime_allowed_hosts=["testserver"]))
+    )  # type: ignore[call-arg]
     assert client.get("/healthz").json() == {"status": "ok", "service": "runtime", "env": "dev"}
 
 
 def test_executor_health() -> None:
-    client = TestClient(create_executor(ExecutorSettings(_env_file=None)))  # type: ignore[call-arg]
+    client = TestClient(
+        create_executor(ExecutorSettings(_env_file=None, executor_allowed_hosts=["testserver"]))
+    )  # type: ignore[call-arg]
     assert client.get("/healthz").json() == {"status": "ok", "service": "executor", "env": "dev"}
 
 

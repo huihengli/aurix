@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
+from pydantic import SecretStr
 
 from aurix_agent.bank import OperationView, PendingOperations
 from aurix_agent.confirm_client import ConfirmationOutcome, ConfirmClient, Expected
@@ -29,6 +30,7 @@ from aurix_executor.intake import HttpRuntimeLink
 from fake_lantai import AGENT_TOKEN, EXECUTOR_TOKEN, GRANT_ID, FakeLantai, FakeOp
 
 PLUS1 = timezone(timedelta(hours=1))
+LINK_KEY = "test-internal-link-key-0123456789abcdef"
 T0 = datetime(2026, 10, 12, 20, 5, tzinfo=PLUS1)
 
 
@@ -123,20 +125,30 @@ async def harness(authorize: bool = True) -> AsyncIterator[Harness]:
     bank = FakeLantai(clock)
     bank_transport = httpx.MockTransport(bank)
     runtime_app = create_runtime(
-        RuntimeSettings(_env_file=None, bank_base_url="http://bank"),  # type: ignore[call-arg]
+        RuntimeSettings(  # type: ignore[call-arg]
+            _env_file=None,
+            bank_base_url="http://bank",
+            internal_link_key=LINK_KEY,
+            runtime_allowed_hosts=["runtime"],
+        ),
         clock=clock,
         bank_transport=bank_transport,
     )
     link = HttpRuntimeLink(
         "http://runtime",
+        SecretStr(LINK_KEY),
         transport=httpx.ASGITransport(app=runtime_app, client=("127.0.0.1", 50001)),
     )
     executor_app = create_executor(
-        ExecutorSettings(_env_file=None, bank_base_url="http://bank"),  # type: ignore[call-arg]
+        ExecutorSettings(  # type: ignore[call-arg]
+            _env_file=None, bank_base_url="http://bank", executor_allowed_hosts=["executor"]
+        ),
         clock=clock,
         exec_transport=bank_transport,
         runtime_link=link,
         sweep_interval=None,
+        # 确认框 / 凭证的有效期用单调时钟；测试里让它跟着 FixedClock 走，拨钟即可测过期
+        monotonic=lambda: clock.now().timestamp(),
     )
     exec_transport = httpx.ASGITransport(app=executor_app)
     credentials: CredentialStore = runtime_app.state.credentials

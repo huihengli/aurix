@@ -93,10 +93,11 @@ async def test_red_transfer_with_step_up_requires_otp_box() -> None:
 
 
 async def test_report_loss_then_reissue_with_otp() -> None:
-    """挂失 crd_001：仅确认 → EXECUTED；补发：需要验证码。"""
+    """挂失 crd_001、补发：赛题红色，都需要验证码（Agent 传 step_up，澜台进入 OTP_PENDING）。"""
     async with harness() as h:
         loss = h.bank.add_op(
             "card_report_loss",
+            status="OTP_PENDING",
             summary={
                 "action": "挂失卡片",
                 "card": "****0001",
@@ -112,11 +113,14 @@ async def test_report_loss_then_reissue_with_otp() -> None:
         )
         h.register(loss)
         task = h.start(
-            loss, expected=Expected(op_type="card_report_loss", card_tail="0001"), tier="red"
+            loss,
+            expected=Expected(op_type="card_report_loss", card_tail="0001"),
+            tier="red",
+            required_min="otp",
         )
         d = await h.dialog()
-        assert d["title"] == "【请确认】挂失卡片"
-        await h.act(d, "confirm")
+        assert d["title"] == "【请确认】挂失卡片" and d["requires_otp"]
+        await h.act(d, "confirm", otp=TEST_OTP)
         assert (await task).status is OutcomeStatus.EXECUTED
 
         reissue = h.bank.add_op(
