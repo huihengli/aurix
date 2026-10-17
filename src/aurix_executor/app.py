@@ -28,6 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from aurix_common.clock import BackendSyncedClock, Clock
 from aurix_common.config import ExecutorSettings
+from aurix_common.http_guard import install_local_guards
 from aurix_executor.approvals import (
     AgentConfirmation,
     AgentConfirmationManager,
@@ -154,8 +155,10 @@ def create_app(
             timeout_seconds=settings.exec_timeout_seconds,
             transport=exec_transport,
         ),
-        runtime_link=runtime_link or HttpRuntimeLink(settings.runtime_url),
+        runtime_link=runtime_link
+        or HttpRuntimeLink(settings.runtime_url, settings.internal_link_key),
         data_dir=data_dir,
+        monotonic=monotonic,
     )
 
     @contextlib.asynccontextmanager
@@ -180,6 +183,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.executor = state
+    install_local_guards(app, settings.executor_allowed_hosts)
 
     def runtime_binding(request: Request) -> Binding | None:
         auth = request.headers.get("authorization", "")

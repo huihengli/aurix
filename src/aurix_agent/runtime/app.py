@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import ipaddress
+import time
 from datetime import datetime
 
 import httpx
@@ -18,6 +19,8 @@ from aurix_agent.bank import BankClient, BankError
 from aurix_agent.runtime.credentials import AgentIdentity, CredentialError, CredentialStore
 from aurix_common.clock import BackendSyncedClock, Clock
 from aurix_common.config import RuntimeSettings
+from aurix_common.http_guard import install_local_guards
+from aurix_common.link import LinkVerifier, WallClock
 
 
 class CredentialHandoff(BaseModel):
@@ -43,12 +46,16 @@ def create_app(
     *,
     clock: Clock | None = None,
     bank_transport: httpx.AsyncBaseTransport | None = None,
+    wall: WallClock = time.time,
 ) -> FastAPI:
     settings = settings or RuntimeSettings()
     clk: Clock = clock or BackendSyncedClock(settings.bank_tz)
     credentials = CredentialStore(clk)
     app = FastAPI(title="Aurix Agent Runtime", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.credentials = credentials
+    install_local_guards(app, settings.runtime_allowed_hosts)
+    link_key = settings.internal_link_key
+    verifier = LinkVerifier(link_key, wall=wall) if link_key is not None else None
 
     async def validate(token: SecretStr) -> AgentIdentity:
         """用这枚令牌调 GET /api/v1/me：确认它是 Agent 令牌并取得用户、权限与到期时间。"""
@@ -81,11 +88,18 @@ def create_app(
 
     @app.post("/internal/credentials")
     async def accept_credentials(request: Request) -> JSONResponse:
-        """只接受本机连接（执行器与运行时都只监听 127.0.0.1）。"""
+        """只接受本机连接，且请求体必须带执行器的链路签名（INTERNAL_LINK_KEY）。"""
         if not _is_loopback(request):
             return JSONResponse({"code": "FORBIDDEN", "message": "只接受本机连接"}, 403)
+        if verifier is None:
+            return JSONResponse(
+                {"code": "LINK_KEY_MISSING", "message": "未配置 INTERNAL_LINK_KEY"}, 503
+            )
+        raw = await request.body()
+        if not verifier.verify(request.headers, raw):
+            return JSONResponse({"code": "LINK_SIGNATURE_INVALID", "message": "签名无效"}, 401)
         try:
-            body = CredentialHandoff.model_validate(await request.json())
+            body = CredentialHandoff.model_validate_json(raw)
         except (ValidationError, ValueError):
             return JSONResponse({"code": "REQUEST_INVALID", "message": "请求结构不合法"}, 422)
         try:

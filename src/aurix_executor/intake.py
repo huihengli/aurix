@@ -11,14 +11,16 @@
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
 
 from aurix_common.config import AGENT_TOKEN_PREFIX, EXECUTOR_TOKEN_PREFIX
+from aurix_common.link import sign
 
 _GRANT = re.compile(r"^grt_[A-Za-z0-9]{1,40}$")
 INTERNAL_CREDENTIALS_PATH = "/internal/credentials"
@@ -82,15 +84,17 @@ class RuntimeLink(Protocol):
 
 
 class HttpRuntimeLink:
-    """经 HTTP 把 Agent 令牌交给运行时的内部接口（只接受本机连接）。"""
+    """经 HTTP 把 Agent 令牌交给运行时的内部接口（只接受本机连接，请求体带链路签名）。"""
 
     def __init__(
         self,
         runtime_url: str,
+        link_key: SecretStr | None,
         *,
         timeout_seconds: float = 15.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
+        self._link_key = link_key
         self._http = httpx.AsyncClient(
             base_url=runtime_url, timeout=timeout_seconds, transport=transport
         )
@@ -98,29 +102,34 @@ class HttpRuntimeLink:
     async def deliver(
         self, agent_token: SecretStr, grant_id: str, runtime_key: str
     ) -> RuntimeCredentialInfo:
-        try:
-            resp = await self._http.post(
-                INTERNAL_CREDENTIALS_PATH,
-                json={
-                    "agent_token": agent_token.get_secret_value(),
-                    "grant_id": grant_id,
-                    "runtime_key": runtime_key,
-                },
+        if self._link_key is None:
+            raise IntakeError(
+                "LINK_KEY_MISSING", "未配置 INTERNAL_LINK_KEY，无法把 Agent 令牌交给运行时"
             )
+        body = json.dumps(
+            {
+                "agent_token": agent_token.get_secret_value(),
+                "grant_id": grant_id,
+                "runtime_key": runtime_key,
+            }
+        ).encode()
+        headers = {"Content-Type": "application/json", **sign(self._link_key, body)}
+        try:
+            resp = await self._http.post(INTERNAL_CREDENTIALS_PATH, content=body, headers=headers)
         except httpx.TransportError:
             raise IntakeError("RUNTIME_UNAVAILABLE", "无法连接 Aurix 运行时") from None
         try:
-            body = resp.json()
+            reply: Any = resp.json()
         except ValueError:
-            body = None
-        if resp.status_code != 200 or not isinstance(body, dict):
-            code = body.get("code") if isinstance(body, dict) else None
-            msg = body.get("message") if isinstance(body, dict) else None
+            reply = None
+        if resp.status_code != 200 or not isinstance(reply, dict):
+            code = reply.get("code") if isinstance(reply, dict) else None
+            msg = reply.get("message") if isinstance(reply, dict) else None
             raise IntakeError(
                 str(code or "RUNTIME_REJECTED"), str(msg or "运行时拒绝了该 Agent 令牌")
             )
         try:
-            return RuntimeCredentialInfo.model_validate(body)
+            return RuntimeCredentialInfo.model_validate(reply)
         except ValidationError:
             raise IntakeError("RUNTIME_BAD_RESPONSE", "运行时返回格式不正确") from None
 
