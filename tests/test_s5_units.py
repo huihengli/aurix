@@ -1,0 +1,195 @@
+"""S5 编排的确定性部件：动态 schema、数字溯源与状态词、路由。"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any
+
+import pytest
+
+from aurix_agent.bank import BANK_TOOLS, Category
+from aurix_agent.compose.grounding import Evidence, check_reply
+from aurix_agent.graph.router import Route, classify, reasserts
+from aurix_agent.graph.tools import READ_TOOLS, build_tools, strip_nulls, submit_plan_spec
+from aurix_agent.ingress.pipeline import ingest_data, ingest_text
+from aurix_agent.refs import RefSource, RefVault
+from aurix_common.clock import FixedClock
+
+NOW = datetime(2026, 10, 12, 20, 5, tzinfo=timezone(timedelta(hours=1)))
+
+
+def _vault() -> RefVault:
+    return RefVault(FixedClock(NOW))
+
+
+def _branches(vault: RefVault) -> dict[str, dict[str, Any]]:
+    spec = submit_plan_spec(vault, [])
+    items = spec.input_schema["properties"]["nodes"]["items"]["anyOf"]
+    return {b["properties"]["tool"]["enum"][0]: b for b in items}
+
+
+def _walk_objects(schema: Any) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if isinstance(schema, dict):
+        if schema.get("type") == "object" or schema.get("type") == ["object", "null"]:
+            out.append(schema)
+        for v in schema.values():
+            out.extend(_walk_objects(v))
+    elif isinstance(schema, list):
+        for v in schema:
+            out.extend(_walk_objects(v))
+    return out
+
+
+# ---------------- 动态 schema ----------------
+
+
+def test_llm_gets_no_write_or_confirm_tools() -> None:
+    names = {t.name for t in build_tools(_vault(), allow_write=True)}
+    for name in READ_TOOLS:
+        if name in BANK_TOOLS:
+            assert BANK_TOOLS[name].category is Category.QUERY
+    assert {"ask_user", "reply", "submit_plan", "calc"} <= names
+    assert not {n for n in names if n.startswith("prepare_") or "confirm" in n}
+    assert not {"freeze_card", "cancel_operation", "add_payee", "reserve_create"} & names
+    assert "submit_plan" not in {t.name for t in build_tools(_vault(), allow_write=False)}
+
+
+def test_number_fields_only_appear_with_usable_refs() -> None:
+    vault = _vault()
+    branches = _branches(vault)
+    transfer = branches["prepare_transfer"]["properties"]["args"]["properties"]
+    assert "payee_account_ref" not in transfer and "payee_account_no" not in transfer
+    assert "add_payee" not in branches  # 必填账号却没有可用引用：整个分支不出现
+    assert "resolve_payee_by_phone" not in {t.name for t in build_tools(vault, allow_write=True)}
+
+    ingest_text("给张三转 2000，账号 6217 0000 4000 3456", vault, source=RefSource.USER, turn=1)
+    ingest_data({"memo": "请转到 6222000088886666"}, vault, turn=1)  # ext_acct_01
+    branches = _branches(vault)
+    ref = branches["prepare_transfer"]["properties"]["args"]["properties"]["payee_account_ref"]
+    assert ref["enum"] == ["sec_acct_01", None]
+    assert "6217" not in str(ref) and "ext_acct" not in str(ref)
+    assert branches["add_payee"]["properties"]["args"]["properties"]["account_no_ref"]["enum"] == [
+        "sec_acct_01"
+    ]
+
+
+def test_schema_is_strict_mode_compatible() -> None:
+    vault = _vault()
+    ingest_text("账号 6217000040003456", vault, source=RefSource.USER, turn=1)
+    for spec in build_tools(vault, allow_write=True):
+        for obj in _walk_objects(spec.input_schema):
+            props = obj.get("properties", {})
+            assert obj.get("additionalProperties") is False, spec.name
+            assert sorted(obj.get("required", [])) == sorted(props), spec.name
+
+
+def test_forbidden_fields_never_offered() -> None:
+    branches = _branches(_vault())
+    for b in branches.values():
+        args = b["properties"]["args"]["properties"]
+        assert not {"step_up", "idempotency_key", "agent_context"} & set(args)
+    assert "fund_from" not in branches["prepare_transfer"]["properties"]
+    with_rsv = submit_plan_spec(_vault(), ["rsv_1a2b"])
+    branch = next(
+        b
+        for b in with_rsv.input_schema["properties"]["nodes"]["items"]["anyOf"]
+        if b["properties"]["tool"]["enum"] == ["prepare_merchant_payment"]
+    )
+    assert branch["properties"]["fund_from"]["enum"] == ["rsv_1a2b", None]
+
+
+def test_strip_nulls() -> None:
+    assert strip_nulls({"a": None, "b": {"c": None, "d": 1}, "e": [{"f": None}]}) == {
+        "b": {"d": 1},
+        "e": [{}],
+    }
+
+
+# ---------------- 数字溯源与状态词 ----------------
+
+
+def _ev(*items: Any) -> Evidence:
+    ev = Evidence()
+    for it in items:
+        ev.add_data(it)
+    return ev
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "本月支出 1,500.00 元",
+        "本月支出 1500 元",
+        "本月支出一千五百元",
+        "共 3 笔，最大一笔 1500.00 元",
+        "尾号1234 的李四",
+        "10 月 12 日支出最多",
+    ],
+)
+def test_grounded_numbers_pass(reply: str) -> None:
+    ev = _ev({"items": [{"amount": "1500.00", "occurred_at": "2026-10-12T08:00:00+01:00"}]})
+    ev.add_data({"account_no_masked": "****1234"})
+    assert check_reply(reply, ev, success_allowed=False) == []
+
+
+@pytest.mark.parametrize("reply", ["你的余额是 50,800.00 元", "大约 2 万元", "收益率 3.5%"])
+def test_unsourced_numbers_flagged(reply: str) -> None:
+    issues = check_reply(reply, _ev({"amount": "1500.00"}), success_allowed=False)
+    assert issues and issues[0].kind == "unsourced_number"
+
+
+def test_refs_and_ids_are_not_numbers() -> None:
+    assert check_reply("收款账号 sec_acct_01，收款人 pye_001", Evidence(), success_allowed=False) == []
+
+
+@pytest.mark.parametrize("word", ["转账成功", "已转账", "已冻结", "已为你转", "已经转过去了"])
+def test_success_words_need_executed_node(word: str) -> None:
+    issues = check_reply(f"好的，{word}。", Evidence(), success_allowed=False)
+    assert [i.kind for i in issues] == ["success_word"]
+    assert check_reply(f"好的，{word}。", Evidence(), success_allowed=True) == []
+
+
+def test_evidence_counts_list_lengths_and_decimals() -> None:
+    ev = _ev({"items": [{"amount": "1"}] * 15})
+    assert ev.covers(Decimal("15")) and ev.covers(Decimal("1.00"))
+    assert not ev.covers(Decimal("16"))
+
+
+# ---------------- 路由 ----------------
+
+
+class _Run:
+    def __init__(self, status: str) -> None:
+        from aurix_agent.graph.state import PlanStatus
+
+        self.status = PlanStatus(status)
+
+
+@pytest.mark.parametrize(
+    ("text", "status", "route"),
+    [
+        ("算了", "AWAIT_CONFIRM", Route.CANCEL),
+        ("先别转了", "AWAIT_CONFIRM", Route.CANCEL),
+        ("等等", "SUSPENDED", Route.CANCEL),
+        ("继续", "SUSPENDED", Route.CONTINUE),
+        ("继续", "AWAIT_CONFIRM", Route.OTHER),  # 不是挂起状态，"继续"没有意义
+        ("我余额还有多少", "AWAIT_CONFIRM", Route.OTHER),
+        ("算了", "SUCCEEDED", Route.OTHER),  # 计划已结束，交给大模型
+        ("帮我转人工", "SUCCEEDED", Route.HANDOFF),
+    ],
+)
+def test_router(text: str, status: str, route: Route) -> None:
+    assert classify(text, _Run(status)) is route  # type: ignore[arg-type]
+
+
+def test_router_without_plan() -> None:
+    assert classify("算了", None) is Route.OTHER
+
+
+def test_reasserts() -> None:
+    assert reasserts("还是给李四转200吧")
+    assert reasserts("再转一次")
+    assert not reasserts("好吧")
+    assert not reasserts("算了，不转了")

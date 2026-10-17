@@ -1,0 +1,120 @@
+"""S5 端到端装配：运行时会话（编排 + FakeLLM）+ 真实的确认执行器（进程内）+ 带 /api/v1 的假澜台。
+
+测试脚本扮演用户：在对话里说话（`say`），在确认框里点击、输入澜台的验证码（`click`）。
+`exec_switch.up = False` 模拟确认执行器停掉。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Iterable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+from aurix_agent.audit import AuditLog
+from aurix_agent.audit.witness import AuditWitness
+from aurix_agent.bank import BankClient
+from aurix_agent.confirm_client import ConfirmClient
+from aurix_agent.graph import Reply, Session
+from aurix_agent.llm.fake import FakeLLM, Step
+from aurix_agent.reserve import ReservationLedger
+from executor_harness import Harness, harness
+from fake_lantai import AGENT_TOKEN, TEST_OTP
+from fake_lantai_v1 import FakeLantaiV1
+
+
+class Switch(httpx.AsyncBaseTransport):
+    """可以"拔网线"的传输层：模拟确认执行器不可用。"""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self.inner = inner
+        self.up = True
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if not self.up:
+            raise httpx.ConnectError("executor down")
+        return await self.inner.handle_async_request(request)
+
+
+async def _no_sleep(_: float) -> None:
+    return None
+
+
+@dataclass
+class AgentHarness:
+    h: Harness
+    bank: FakeLantaiV1
+    llm: FakeLLM
+    session: Session
+    audit: AuditLog
+    ledger: ReservationLedger
+    exec_switch: Switch
+
+    def script(self, steps: Iterable[Step]) -> None:
+        self.llm._script.extend(steps)
+
+    async def say(self, text: str) -> Reply:
+        return await self.session.handle(text)
+
+    def say_later(self, text: str) -> asyncio.Task[Reply]:
+        return asyncio.create_task(self.session.handle(text))
+
+    async def dialog(self) -> dict[str, Any]:
+        return await self.h.dialog()
+
+    async def click(
+        self, action: str = "confirm", *, otp: str | None = None, expect_otp: bool | None = None
+    ) -> dict[str, Any]:
+        """用户在确认框里操作；需要验证码时输入澜台的验证码（与真人同一路径）。"""
+        d = await self.dialog()
+        if expect_otp is not None:
+            assert d["requires_otp"] is expect_otp, d
+        if action == "confirm" and d["requires_otp"] and otp is None:
+            otp = TEST_OTP
+        r = await self.h.act(d, action, otp=otp)
+        assert r.status_code == 200, r.text
+        return d
+
+    def exec_calls(self, kind: str | None = None) -> int:
+        return len(self.bank.exec_calls(kind))
+
+    def v1_calls(self, suffix: str) -> int:
+        return sum(1 for _, p in self.bank.calls if p.startswith("/api/v1/") and p.endswith(suffix))
+
+
+@asynccontextmanager
+async def agent_harness(*, explain: bool = False) -> AsyncIterator[AgentHarness]:
+    async with harness(bank_factory=FakeLantaiV1) as h:
+        bank = h.bank
+        assert isinstance(bank, FakeLantaiV1) and h.exec_transport is not None
+        switch = Switch(h.exec_transport)
+        confirm = ConfirmClient("http://executor", h.credentials, transport=switch)
+        bank_client = BankClient(
+            "http://bank", AGENT_TOKEN, transport=httpx.MockTransport(bank), sleep=_no_sleep
+        )
+        audit = AuditLog(h.clock)
+        ledger = ReservationLedger(h.clock)
+        llm = FakeLLM([])
+        cred = h.credentials.current()
+        assert cred is not None
+        session = Session(
+            "ses_e2e",
+            cred.user_id,
+            clock=h.clock,
+            bank=bank_client,
+            confirm=confirm,
+            llm=llm,
+            audit=audit,
+            ledger=ledger,
+            witness=AuditWitness(audit, confirm),
+            explain=explain,
+        )
+        try:
+            yield AgentHarness(h, bank, llm, session, audit, ledger, switch)
+        finally:
+            await bank_client.aclose()
+            await confirm.aclose()
+            ledger.close()

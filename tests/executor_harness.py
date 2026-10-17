@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -45,6 +45,7 @@ class Harness:
     executor_http: httpx.AsyncClient  # 不带任何凭据的执行器客户端
     pending: PendingOperations
     ui_session: str = ""
+    exec_transport: httpx.AsyncBaseTransport | None = None  # 运行时 → 执行器（ASGI）
 
     async def authorize(self) -> dict[str, Any]:
         r = await self.user.post(
@@ -120,9 +121,11 @@ class Harness:
 
 
 @asynccontextmanager
-async def harness(authorize: bool = True) -> AsyncIterator[Harness]:
+async def harness(
+    authorize: bool = True, bank_factory: Callable[[FixedClock], FakeLantai] = FakeLantai
+) -> AsyncIterator[Harness]:
     clock = FixedClock(T0)
-    bank = FakeLantai(clock)
+    bank = bank_factory(clock)
     bank_transport = httpx.MockTransport(bank)
     runtime_app = create_runtime(
         RuntimeSettings(  # type: ignore[call-arg]
@@ -164,6 +167,7 @@ async def harness(authorize: bool = True) -> AsyncIterator[Harness]:
         user=user,
         executor_http=anon,
         pending=PendingOperations(),
+        exec_transport=exec_transport,
     )
     if authorize:
         body = await h.authorize()
