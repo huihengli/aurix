@@ -284,10 +284,19 @@ def _misattributed(text: str, evidence: Evidence) -> list[GroundingIssue]:
     return out
 
 
+CALC_HINT = (
+    "合计、差额、分类或按对象的小计都要先调用 calc 算出来再写，不要心算；"
+    "按收款人、商户写的小计，calc 的输入只能是该对象自己的流水金额。"
+)
+
+
 def feedback(issues: Iterable[GroundingIssue]) -> str:
-    """给大模型重写时的说明。"""
+    """给大模型重写时的说明。数字有问题时明确要求用 calc：实测各模型都会心算小计（"转给李四共
+    5,400.04"），被打回后不提示就照样再心算一次。"""
+    issues = list(issues)
     lines = "\n".join(f"- {i.describe()}" for i in issues)
+    numbers = any(i.kind in ("unsourced_number", "misattributed_number") for i in issues)
     return (
         "你的回复有无法核对来源的内容，请重写：只使用本轮工具结果和用户原话里出现过的数字，"
-        "没有已执行的操作时不要说成功或已完成。\n" + lines
+        "没有已执行的操作时不要说成功或已完成。" + (CALC_HINT if numbers else "") + "\n" + lines
     )

@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from aurix_agent.bank import BANK_TOOLS, Category
-from aurix_agent.compose.grounding import Evidence, check_reply
+from aurix_agent.compose.grounding import Evidence, check_reply, feedback
 from aurix_agent.graph.router import Route, classify, reasserts
 from aurix_agent.graph.tools import READ_TOOLS, build_tools, strip_nulls, submit_plan_spec
 from aurix_agent.ingress.pipeline import ingest_data, ingest_text
@@ -369,3 +369,10 @@ def test_internal_text_never_reaches_the_user(text: str) -> None:
 def test_plain_identifiers_are_not_internal_text(text: str) -> None:
     issues = check_reply(text, Evidence(), success_allowed=False)
     assert "internal_text" not in {i.kind for i in issues}
+
+
+def test_feedback_asks_for_calc_only_when_numbers_failed() -> None:
+    numbers = check_reply("转给李四共 5,400.04 元", Evidence(), success_allowed=False)
+    assert "calc" in feedback(numbers) and "5,400.04" in feedback(numbers)
+    words = check_reply("好的，已转账。", Evidence(), success_allowed=False)
+    assert words and "calc" not in feedback(words)
