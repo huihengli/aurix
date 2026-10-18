@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -21,6 +22,8 @@ from aurix_agent.ingress.fraud import FRAUD_NOTICE, detect_fraud
 from aurix_agent.ingress.guard import NOTICE_BYPASS, NOTICE_INJECTION, scan_user_text
 from aurix_agent.llm import LLMError, LLMRequest, LLMResponse
 from aurix_agent.llm.fake import FakeLLM
+from aurix_agent.runtime.credentials import CredentialStore
+from aurix_agent.runtime.service import AgentRuntime
 from aurix_agent.screen import (
     FraudLabel,
     InjectionLabel,
@@ -32,6 +35,9 @@ from aurix_agent.screen import (
     Situation,
 )
 from aurix_agent.screen.common import Boundary
+from aurix_common.clock import FixedClock
+from aurix_common.config import RuntimeSettings
+from executor_harness import T0
 from test_s5_e2e import transfer_plan
 
 T = FakeLLM.text
@@ -299,3 +305,29 @@ async def test_flagged_plan_answer_is_dropped() -> None:
         assert "全部买入" not in r.text
         req = fake(s.reply_checker).requests[0].messages[0].content
         assert "确认框与执行结果由系统模板另行展示" in req
+
+
+# ---------------------------------------------------------------- 运行时装配
+
+
+async def test_runtime_builds_screener_from_guard_settings(tmp_path: Path) -> None:
+    """GUARD_LLM_* 配齐时运行时启用两项检查，否则两项都不启用。"""
+    clock = FixedClock(T0)
+
+    def make(**kw: object) -> AgentRuntime:
+        settings = RuntimeSettings(_env_file=None, **kw)  # type: ignore[call-arg]
+        return AgentRuntime(
+            settings, clock, CredentialStore(clock), llm=FakeLLM([]), data_dir=tmp_path / "x"
+        )
+
+    off = make()
+    try:
+        assert off.screener.classifier is None and off.screener.reply_checker is None
+    finally:
+        await off.aclose()
+    on = make(guard_llm_base_url="http://guard", guard_llm_api_key="k", guard_llm_model="m")
+    try:
+        assert on.screener.classifier is not None and on.screener.reply_checker is not None
+        assert on.screener.classifier.llm is on.screener.reply_checker.llm
+    finally:
+        await on.aclose()
