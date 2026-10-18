@@ -71,8 +71,8 @@ async def ask(
         # 不指定工具：DeepSeek 思考模式下指定工具（或 required）直接 HTTP 400；只给一个工具、
         # 提示词要求只调用它，再加正文 JSON 的兜底，实测各候选都会调用
         tool_choice="auto",
-        # 带思考过程的模型（GLM、MiniMax）输出会长一些，256 偶尔截断
-        max_tokens=512,
+        # 带思考过程的模型（GLM、MiniMax）先写推理再调工具：GLM 常用满 512 被截断、没有结论
+        max_tokens=1024,
         temperature=0.0,
     )
     try:
