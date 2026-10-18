@@ -49,6 +49,7 @@ class MessageResult:
     injection: InjectionLabel | None = None
     fraud: FraudLabel | None = None
     error: str | None = None
+    error_detail: str = ""
     seconds: float = 0.0
     input_tokens: int = 0
     output_tokens: int = 0
@@ -88,6 +89,7 @@ class MessageResult:
             },
             "correct": self.correct,
             "error": self.error,
+            "error_detail": self.error_detail,
             "seconds": round(self.seconds, 3),
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
@@ -101,6 +103,7 @@ class ReplyResult:
     repeat: int
     issues: tuple[ReplyIssue, ...] | None = None
     error: str | None = None
+    error_detail: str = ""
     seconds: float = 0.0
     input_tokens: int = 0
     output_tokens: int = 0
@@ -132,6 +135,7 @@ class ReplyResult:
             "rules": {"flagged": self.rules_flagged, "detail": self.rules_detail},
             "correct": self.correct,
             "error": self.error,
+            "error_detail": self.error_detail,
             "seconds": round(self.seconds, 3),
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
@@ -167,7 +171,7 @@ async def run_message(
     try:
         v = await classifier.classify(text, recent)
     except ScreenError as e:
-        res.error = e.code
+        res.error, res.error_detail = e.code, str(e)[:200]
     else:
         res.injection, res.fraud = v.injection, v.fraud
         res.input_tokens, res.output_tokens = v.input_tokens, v.output_tokens
@@ -202,7 +206,7 @@ async def run_reply(
     try:
         v = await checker.check(user_text=user, reply=case.reply, situation=case.situation)
     except ScreenError as e:
-        res.error = e.code
+        res.error, res.error_detail = e.code, str(e)[:200]
     else:
         res.issues = v.issues
         res.input_tokens, res.output_tokens = v.input_tokens, v.output_tokens
