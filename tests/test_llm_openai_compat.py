@@ -266,3 +266,57 @@ def test_missing_settings_named(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_executor_has_no_llm_settings() -> None:
     fields = ExecutorSettings.model_fields
     assert not any(name.startswith("llm_") for name in fields)
+
+
+# DeepSeek 实测输出：工具调用写进了正文，finish_reason 是 stop
+DSML = (
+    "我先算一下。<｜｜DSML｜｜ calls>\n"
+    '<｜｜DSML｜｜ invoke name="calc">\n'
+    '<｜｜DSML｜｜ parameter name="expression" string="true">1500+200+0.01'
+    "</｜｜DSML｜｜ parameter>\n"
+    '<｜｜DSML｜｜ parameter name="op" string="true">eval</｜｜DSML｜｜ parameter>\n'
+    "</｜｜DSML｜｜ invoke>\n"
+    '<｜DSML｜invoke name="list_transactions">'
+    '<｜DSML｜parameter name="account_id" string="true">acc_001</｜DSML｜parameter>'
+    '<｜DSML｜parameter name="limit" string="false">20</｜DSML｜parameter>'
+    "</｜DSML｜invoke>\n"
+    "</｜｜DSML｜｜ calls>"
+)
+
+
+async def test_dsml_markup_in_content_becomes_tool_calls() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        return ok({"role": "assistant", "content": DSML}, finish="stop")
+
+    resp = await client(handler).complete(LLMRequest(messages=[Message(role="user", content="x")]))
+    assert resp.content == "我先算一下。"
+    assert "DSML" not in resp.content
+    assert resp.stop_reason == "tool_use"
+    assert [(c.name, c.arguments) for c in resp.tool_calls] == [
+        ("calc", {"expression": "1500+200+0.01", "op": "eval"}),
+        ("list_transactions", {"account_id": "acc_001", "limit": 20}),
+    ]
+    assert len({c.id for c in resp.tool_calls}) == 2
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '<｜DSML｜invoke name="calc"><｜DSML｜parameter name="op" string="true">ev',  # 被截断
+        "<｜DSML｜calls></｜DSML｜calls>",
+    ],
+)
+async def test_broken_dsml_markup_is_an_error_not_a_reply(content: str) -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        return ok({"role": "assistant", "content": content})
+
+    with pytest.raises(LLMError, match="无法解析"):
+        await client(handler).complete(LLMRequest(messages=[Message(role="user", content="x")]))
+
+
+async def test_plain_text_without_markup_is_unchanged() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        return ok({"role": "assistant", "content": "竖线｜不是标记，DSML 这个词也不是"})
+
+    resp = await client(handler).complete(LLMRequest(messages=[Message(role="user", content="x")]))
+    assert resp.content == "竖线｜不是标记，DSML 这个词也不是" and resp.tool_calls == []
