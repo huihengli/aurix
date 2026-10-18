@@ -346,3 +346,26 @@ def test_small_integer_inputs_do_not_block_attribution() -> None:
     ev = _ev({"items": [{"counterparty": "李四", "amount": "560.00"}]})
     ev.add_calc([Decimal("560"), Decimal("4")], [Decimal("140")])
     assert check_reply("李四那笔每人 140 元", ev, success_allowed=False) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # 实测（KIMI）：照抄对话历史里的系统记录作为回复
+        "[系统记录] 本轮经 submit_plan 提交并处理了计划（prepare_transfer=DONE）。",
+        "我会调用submit_plan帮你办理",
+        "节点状态 freeze_card=FAILED",
+    ],
+)
+def test_internal_text_never_reaches_the_user(text: str) -> None:
+    issues = check_reply(text, Evidence(), success_allowed=True, submitted=True)
+    assert "internal_text" in {i.kind for i in issues}
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["卡片状态：正常（active）", "RAPID_REPEAT 表示 10 分钟内有多笔转出", "我用 calc 算了一下"],
+)
+def test_plain_identifiers_are_not_internal_text(text: str) -> None:
+    issues = check_reply(text, Evidence(), success_allowed=False)
+    assert "internal_text" not in {i.kind for i in issues}

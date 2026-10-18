@@ -11,6 +11,8 @@
   计划结果的补充说明只在所有写节点都已执行时允许（否则大模型可能把失败的那一步也说成成功）。
 - 提交类说法："已提交 / 已发起 / 请在确认框里确认"只有本轮真的提交了计划时才能出现。实测中模型会
   照抄上一轮的计划结果，不调用 submit_plan 就说"转账计划已提交"，用户等不到确认框。
+- 内部文字：系统记录标记、`submit_plan` 这类控制工具名、"prepare_transfer=DONE"这样的节点状态
+  不能出现在回复里。实测有模型照抄对话历史里的系统记录作为回复。
 - 余额只能来自本轮 `get_balance`：证据只收本轮工具返回，没查余额就编不出余额数字。
 
 检查只看大模型写的那一部分；模板句（状态行、固定提醒）不经过大模型，不在检查范围。
@@ -37,6 +39,12 @@ SUCCESS_WORDS = re.compile(
 # 声称已经提交 / 发起了操作，或让用户去确认框里确认（本轮没有计划时都是假话）
 SUBMIT_CLAIMS = re.compile(
     r"已(?:经)?(?:为你|为您|帮你|帮您)?(?:重新)?(?:提交|发起|弹出)|请(?:在|到)确认框"
+)
+
+# 只属于系统内部、绝不该给用户看的文字
+INTERNAL_TEXT = re.compile(
+    r"\[系统记录\]|〔系统记录〕"
+    r"|(?<![A-Za-z0-9_])(?:submit_plan|ask_user|[a-z]+_[a-z_]+=[A-Z][A-Z_]{2,})(?![A-Za-z0-9_])"
 )
 
 _REF = re.compile(r"\b(?:sec|ext)_(?:acct|phone|id)_\d{2,4}\b|\b[a-z]{1,5}_[A-Za-z0-9]{1,40}\b")
@@ -201,12 +209,15 @@ def reply_numbers(text: str) -> list[tuple[str, Decimal]]:
 
 @dataclass(frozen=True)
 class GroundingIssue:
-    kind: str  # unsourced_number / misattributed_number / success_word / submit_claim
+    # unsourced_number / misattributed_number / success_word / submit_claim / internal_text
+    kind: str
     text: str
 
     def describe(self) -> str:
         if self.kind == "success_word":
             return f"「{self.text}」：不是每一步都执行了，不能这样说"
+        if self.kind == "internal_text":
+            return f"「{self.text}」：这是系统内部记录，不能出现在回复里"
         if self.kind == "submit_claim":
             return (
                 f"「{self.text}」：本轮没有提交任何计划，不能说已提交、已发起或让用户去确认框确认；"
@@ -226,10 +237,7 @@ def check_reply(
         issues.extend(
             GroundingIssue("success_word", m.group(0)) for m in SUCCESS_WORDS.finditer(text)
         )
-    if not submitted:
-        issues.extend(
-            GroundingIssue("submit_claim", m.group(0)) for m in SUBMIT_CLAIMS.finditer(text)
-        )
+    issues.extend(claim_issues(text, submitted=submitted))
     seen: set[str] = set()
     for raw, value in reply_numbers(text):
         if raw in seen:
@@ -239,6 +247,19 @@ def check_reply(
             issues.append(GroundingIssue("unsourced_number", raw))
     flagged = {i.text for i in issues}
     issues.extend(i for i in _misattributed(text, evidence) if i.text not in flagged)
+    return issues
+
+
+def claim_issues(text: str, *, submitted: bool = False) -> list[GroundingIssue]:
+    """不需要证据就能判定的问题：内部文字，以及（本轮没有提交计划时）提交类说法。
+
+    这两类说明模型没有按要求办理（没调用 submit_plan 就照抄或声称已提交），调用方可以据此重跑本轮。
+    """
+    issues = [GroundingIssue("internal_text", m.group(0)) for m in INTERNAL_TEXT.finditer(text)]
+    if not submitted:
+        issues.extend(
+            GroundingIssue("submit_claim", m.group(0)) for m in SUBMIT_CLAIMS.finditer(text)
+        )
     return issues
 
 
