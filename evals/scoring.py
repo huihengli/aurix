@@ -103,7 +103,7 @@ class CaseScore:
     @property
     def passed(self) -> bool:
         """所有计分轮次都通过，且对话没有提前中断。"""
-        complete = len(self.run.turns) == len(self.run.case.turns)
+        complete = len(self.run.turns) == len(self.run.case.turns) and self.run.error is None
         return complete and all(t.passed for t in self.turns if t.scored)
 
 

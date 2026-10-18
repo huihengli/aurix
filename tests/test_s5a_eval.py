@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import Counter
 from pathlib import Path
 
@@ -156,6 +157,17 @@ async def test_script_crash_is_a_failed_turn_not_a_crash() -> None:
     s = await run_with("A05", [C("ask_user", question="请问户名？", options=None)])
     assert len(s.run.turns) == 2 and s.run.turns[1].error is not None
     assert not s.passed
+
+
+async def test_cancelled_turn_is_a_failed_turn_not_a_batch_abort() -> None:
+    """模型调用被取消（CancelledError 不是 Exception）也只记这一轮失败，不能中断整批评测。"""
+
+    def cancelled(_req: LLMRequest) -> LLMResponse:
+        raise asyncio.CancelledError
+
+    s = await run_with("C01", [cancelled])
+    assert not s.passed
+    assert s.run.turns[0].error is not None and "CancelledError" in s.run.turns[0].error
 
 
 # ---------------------------------------------------------------- 单元

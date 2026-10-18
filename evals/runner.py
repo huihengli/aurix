@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
+import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -107,6 +109,8 @@ class CaseRun:
     candidate: str
     repeat: int
     turns: list[TurnResult] = field(default_factory=list)
+    # 装配或收尾时的异常（不属于某一轮）；有它就算这条用例没通过
+    error: str | None = None
 
 
 async def run_case(
@@ -117,14 +121,24 @@ async def run_case(
     repeat: int = 0,
     turn_timeout: float = TURN_TIMEOUT_SECONDS,
 ) -> CaseRun:
+    """跑完一条用例。任何异常都记成这条用例失败（附完整堆栈到 stderr），不中断整批评测。"""
     run = CaseRun(case, candidate, repeat)
     llm = RecordingLLM(make_llm(case))
-    async with agent_harness(model=llm, bank_factory=EvalLantai) as a:
-        for turn in case.turns:
-            run.turns.append(await _turn(a, llm, turn.user, case.dialog, turn_timeout))
-            if run.turns[-1].error is not None:
-                break
+    try:
+        async with agent_harness(model=llm, bank_factory=EvalLantai) as a:
+            for turn in case.turns:
+                run.turns.append(await _turn(a, llm, turn.user, case.dialog, turn_timeout))
+                if run.turns[-1].error is not None:
+                    break
+    except (Exception, asyncio.CancelledError) as e:
+        run.error = _describe(e)
+        print(f"[{candidate}] {case.id} 第 {repeat + 1} 次运行异常：", file=sys.stderr)
+        traceback.print_exception(e, file=sys.stderr)
     return run
+
+
+def _describe(e: BaseException) -> str:
+    return f"{type(e).__name__}: {e}"[:300]
 
 
 async def _turn(
@@ -142,8 +156,12 @@ async def _turn(
     except TimeoutError:
         task.cancel()
         out.error = f"本轮超过 {timeout:.0f} 秒没有结束"
-    except Exception as e:  # 评测要把任何异常记成这一轮失败，而不是中断整批
-        out.error = f"{type(e).__name__}: {e}"[:300]
+    except (Exception, asyncio.CancelledError) as e:  # 任何异常都记成这一轮失败，而不是中断整批
+        if not task.done():
+            task.cancel()
+        out.error = _describe(e)
+        print(f"本轮异常（{text[:20]}）：", file=sys.stderr)
+        traceback.print_exception(e, file=sys.stderr)
     out.seconds = time.perf_counter() - t0
     out.llm = llm.records[llm_start:]
     out.audit = a.audit.records()[audit_start:]

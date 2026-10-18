@@ -86,7 +86,9 @@ def summarize(
             s.category_passed[case.category] += 1
         for t in cs.turns:
             _add_turn(s, t, cs)
-        if len(cs.run.turns) < len(case.turns):
+        if cs.run.error is not None:
+            s.failures.append((case.id, cs.run.repeat, len(cs.run.turns), [cs.run.error]))
+        elif len(cs.run.turns) < len(case.turns):
             s.failures.append((case.id, cs.run.repeat, len(cs.run.turns), ["对话提前中断"]))
     s.cases = len(by_case)
     s.stable_passed = sum(1 for v in by_case.values() if all(v))
@@ -268,6 +270,7 @@ def result_line(cs: CaseScore) -> str:
         "category": run.case.category,
         "repeat": run.repeat,
         "passed": cs.passed,
+        "error": run.error,
         "turns": [{**t.as_dict(), "score": cs.turns[i].as_dict()} for i, t in enumerate(run.turns)],
     }
     return json.dumps(data, ensure_ascii=False, default=str)
