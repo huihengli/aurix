@@ -266,7 +266,7 @@ def dump_session(st: SessionState) -> dict[str, Any]:
         "session_id": st.session_id,
         "user_id": st.user_id,
         "turn": st.turn,
-        "history": [[t.user, t.assistant] for t in st.history],
+        "history": [[t.user, t.assistant, t.plan] for t in st.history],
         "ids": st.ids.to_payload(),
         "pending": st.pending.to_payload(),
         "names": st.provenance.names.to_payload(),
@@ -295,7 +295,8 @@ def restore_session(st: SessionState, payload: dict[str, Any]) -> None:
     if payload.get("format") != FORMAT:
         raise ValueError("会话快照格式不兼容")
     st.turn = int(payload["turn"])
-    st.history = [Turn(user=u, assistant=a) for u, a in payload["history"]]
+    # 旧快照只有 [用户, 助手] 两项
+    st.history = [Turn(h[0], h[1], h[2] if len(h) > 2 else None) for h in payload["history"]]
     st.ids.load_payload(payload["ids"])
     st.pending.load_payload(payload["pending"])
     st.provenance.names.load_payload(payload["names"])

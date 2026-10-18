@@ -15,7 +15,7 @@ from typing import Any
 
 from aurix_agent.graph.state import SessionState
 from aurix_agent.ingress.pipeline import ingest_data
-from aurix_agent.llm import Message
+from aurix_agent.llm import Message, ToolCall
 from aurix_agent.policy import BreakerLevel
 
 RECENT_TURNS = 6
@@ -128,8 +128,19 @@ def system_message(state: SessionState, *, allow_write: bool) -> str:
 
 
 def history_messages(state: SessionState) -> list[Message]:
+    """最近几轮。计划轮按实际发生的样子还原：助手调用 submit_plan、工具返回执行结果。
+
+    不把展示给用户的模板结果当成助手的话放回去：实测有模型在下一轮不调用工具、照抄上一条
+    助手消息（模板结果、系统记录都被照抄过），用户以为已提交、却等不到确认框。
+    """
     out: list[Message] = []
     for t in state.history[-RECENT_TURNS:]:
         out.append(Message(role="user", content=t.user))
-        out.append(Message(role="assistant", content=t.assistant))
+        if t.plan is None:
+            out.append(Message(role="assistant", content=t.assistant))
+            continue
+        call = ToolCall(id=str(t.plan["call_id"]), name="submit_plan", arguments=t.plan["args"])
+        out.append(Message(role="assistant", tool_calls=[call]))
+        result = json.dumps(t.plan["result"], ensure_ascii=False)
+        out.append(Message(role="tool", content=result, tool_call_id=call.id))
     return out

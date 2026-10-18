@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from decimal import Decimal
 
 from agent_harness import AgentHarness, agent_harness
@@ -227,11 +228,19 @@ async def test_copied_plan_result_without_submit_is_not_shown() -> None:
         )
         r = await a.say("给李四转1500")
         assert r.kind == "reply" and "已提交" not in r.text and "无法核对来源" in r.text
-        # 历史里给大模型看的是系统记录，不是可以照抄的模板结果
-        history = [m.content for m in a.llm.requests[-2].messages if m.role == "assistant"]
-        assert history and history[-1].startswith("[系统记录]")
-        assert "办理结果" not in history[-1] and "submit_plan" in history[-1]
         assert a.v1_calls("/transfers/prepare") == 1
+        # 历史里的计划轮是 submit_plan 调用 + 工具结果，没有可以照抄的助手文字
+        msgs = a.llm.requests[-2].messages
+        assert_tool_calls_answered(msgs)
+        assistant = [m for m in msgs if m.role == "assistant"]
+        assert assistant[-1].content == "" and [c.name for c in assistant[-1].tool_calls] == [
+            "submit_plan"
+        ]
+        assert assistant[-1].tool_calls[0].arguments["nodes"][0]["args"]["payee_id"] == "pye_001"
+        result = json.loads(msgs[-2].content)
+        assert result["plan_status"] == "SUCCEEDED" and result["nodes"][0]["status"] == "DONE"
+        assert not any("办理结果" in m.content for m in msgs)
+        assert "confirm_url" not in msgs[-2].content
 
 
 async def test_dialog_closed_then_llm_cannot_resubmit() -> None:
