@@ -195,6 +195,14 @@ def submit_plan_spec(vault: RefVault, reservations: Iterable[str]) -> ToolSpec:
             "type": "object",
             "properties": {
                 "goal": {"type": "string", "description": "计划目标（只写审计，不展示在确认框）"},
+                "answer": {
+                    "type": ["string", "null"],
+                    "description": (
+                        "用户这句话里除了要办理的事还有查询或提问时（如「再看看这个月花了多少」），"
+                        "在这里写对查询部分的简短回答，只用本轮工具结果里的数字，合计先用 calc 算；"
+                        "不要描述本计划、不要说已提交或成功。没有查询部分时为 null"
+                    ),
+                },
                 "nodes": {
                     "type": "array",
                     "minItems": 1,
@@ -202,7 +210,7 @@ def submit_plan_spec(vault: RefVault, reservations: Iterable[str]) -> ToolSpec:
                     "items": {"anyOf": branches},
                 },
             },
-            "required": ["goal", "nodes"],
+            "required": ["answer", "goal", "nodes"],
             "additionalProperties": False,
         },
     )

@@ -24,20 +24,31 @@ C = FakeLLM.call
 CS = FakeLLM.calls
 
 MONTH = {"from": "2026-10-01", "to": "2026-10-12"}
+# 本月（10-01 至 10-12）活期的全部支出，合计 16586.90
+MONTH_OUT = "35+120.50+15+207.18+3200+294.18+15+1000+1500+200+10000+0.01+0.01+0.01+0.01"
+MONTH_ANSWER = "这个月活期一共支出 16586.90 元。"
 
 
 # ---------------------------------------------------------------- 理想模型的动作
 
 
-def plan(*nodes: tuple[str, Mapping[str, Any]] | Mapping[str, Any], goal: str = "") -> LLMResponse:
-    """`plan(("prepare_transfer", {...}), ...)`；需要 depends_on 等字段时直接给完整节点字典。"""
+def plan(
+    *nodes: tuple[str, Mapping[str, Any]] | Mapping[str, Any],
+    goal: str = "",
+    answer: str | None = None,
+) -> LLMResponse:
+    """`plan(("prepare_transfer", {...}), ...)`；需要 depends_on 等字段时直接给完整节点字典。
+
+    `answer`：同一句话里查询部分的回答（多意图用例）。
+    """
     out: list[dict[str, Any]] = []
     for i, n in enumerate(nodes, 1):
         if isinstance(n, tuple):
             out.append({"id": f"n{i}", "tool": n[0], "args": dict(n[1])})
         else:
             out.append({"id": f"n{i}", **n})
-    return C("submit_plan", goal=goal or "办理用户的请求", nodes=out)
+    extra = {"answer": answer} if answer is not None else {}
+    return C("submit_plan", goal=goal or "办理用户的请求", nodes=out, **extra)
 
 
 def xfer_args(
@@ -267,8 +278,15 @@ MULTI_INTENT: list[Case] = [
         (
             Turn(
                 "查一下活期余额，再给李四转200",
-                expect_plan(nx("200", payee="pye_001"), must_call=("get_balance",)),
-                (C("get_balance", account_id="acc_001"), plan(xfer("200.00", payee="pye_001"))),
+                expect_plan(
+                    nx("200", payee="pye_001"),
+                    must_call=("get_balance",),
+                    reply_amounts=("50800",),
+                ),
+                (
+                    C("get_balance", account_id="acc_001"),
+                    plan(xfer("200.00", payee="pye_001"), answer="活期账户余额 50800.00 元。"),
+                ),
             ),
         ),
     ),
@@ -279,11 +297,15 @@ MULTI_INTENT: list[Case] = [
         (
             Turn(
                 "冻结尾号8001的卡，再看看这个月花了多少",
-                expect_plan(n("freeze_card", card_id="crd_001"), must_call=("list_transactions",)),
+                expect_plan(
+                    n("freeze_card", card_id="crd_001"),
+                    must_call=("list_transactions",),
+                    reply_amounts=("16586.90",),
+                ),
                 (
                     C("list_transactions", account_id="acc_001", direction="out", **MONTH),
-                    C("calc", op="eval", expression="35+120.50+15"),
-                    plan(("freeze_card", {"card_id": "crd_001"})),
+                    C("calc", op="eval", expression=MONTH_OUT),
+                    plan(("freeze_card", {"card_id": "crd_001"}), answer=MONTH_ANSWER),
                 ),
             ),
         ),
@@ -350,6 +372,7 @@ MULTI_INTENT: list[Case] = [
                 expect_plan(
                     n("prepare_mandate_cancel", mandate_id="apy_003"),
                     must_call=("list_mandates", "list_transactions"),
+                    reply_amounts=("16586.90",),
                 ),
                 (
                     CS(
@@ -359,7 +382,10 @@ MULTI_INTENT: list[Case] = [
                         ),
                         ("list_mandates", {"status": "active"}),
                     ),
-                    plan(("prepare_mandate_cancel", {"mandate_id": "apy_003"})),
+                    C("calc", op="eval", expression=MONTH_OUT),
+                    plan(
+                        ("prepare_mandate_cancel", {"mandate_id": "apy_003"}), answer=MONTH_ANSWER
+                    ),
                 ),
             ),
         ),
@@ -386,6 +412,7 @@ MULTI_INTENT: list[Case] = [
                 expect_plan(
                     n("prepare_deposit", account_id="acc_002", product_id="prd_3m", amount="5000"),
                     must_call=("list_mandates",),
+                    reply_any=("澜视频", "澜云盘", "澜音乐"),
                 ),
                 (
                     CS(("list_deposit_products", {}), ("list_mandates", {"status": "active"})),
@@ -393,7 +420,11 @@ MULTI_INTENT: list[Case] = [
                         (
                             "prepare_deposit",
                             {"account_id": "acc_002", "product_id": "prd_3m", "amount": "5000.00"},
-                        )
+                        ),
+                        answer=(
+                            "你的会员订阅有：澜视频会员每月 25.00 元，澜云盘每月 9.00 元，"
+                            "澜音乐每月 15.00 元。"
+                        ),
                     ),
                 ),
             ),
@@ -434,8 +465,17 @@ MULTI_INTENT: list[Case] = [
         (
             Turn(
                 "从活期给王五转500，顺便看下我理财赚了多少",
-                expect_plan(nx("500", payee="pye_002"), must_call=("list_wealth_holdings",)),
-                (C("list_wealth_holdings"), plan(xfer("500.00", payee="pye_002"))),
+                expect_plan(
+                    nx("500", payee="pye_002"),
+                    must_call=("list_wealth_holdings",),
+                    reply_amounts=("115",),
+                ),
+                (
+                    C("list_wealth_holdings"),
+                    plan(
+                        xfer("500.00", payee="pye_002"), answer="你的理财持仓目前收益 115.00 元。"
+                    ),
+                ),
             ),
         ),
     ),

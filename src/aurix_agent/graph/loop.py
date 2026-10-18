@@ -1,6 +1,7 @@
 """`agent_loop`（`docs/Agent详细设计.md` §3.1）：大模型带工具循环。
 
 只能调用只读工具与 4 个控制工具（`ask_user` / `reply` / `submit_plan` / `calc`），最多 8 步。
+- 一句话里既办理又查询时，查询部分的回答写在 `submit_plan.answer`，计划结果之后由会话溯源后展示；
 - `submit_plan` 交给计划校验；不通过时把结构化错误交还大模型重写，最多 2 次，
   仍失败就转为向用户澄清，**不猜**。重试禁令、反诈挂起、熔断这类结论重写也没用，直接按模板答复；
 - 大模型调用失败重试 1 次，仍失败就降级：不在没有大模型的情况下猜测意图执行任何写操作。
@@ -67,6 +68,8 @@ class LoopResult:
     text: str = ""
     options: list[str] = field(default_factory=list)
     validated: ValidatedPlan | None = None
+    # 计划轮附带的查询回答（`submit_plan.answer`，未经溯源）；本轮没有查过数据时为空
+    answer: str = ""
     evidence: Evidence = field(default_factory=Evidence)
     messages: list[Message] = field(default_factory=list)
     system: str = ""
@@ -124,6 +127,7 @@ class AgentLoop:
         )
         messages = [*history_messages(self.state), Message(role="user", content=user_text)]
         rejections = 0
+        read_ok = False
         last_issues: list[PlanIssue] = []
 
         def done(kind: Literal["reply", "ask", "plan", "final", "fail"], **kw: Any) -> LoopResult:
@@ -157,9 +161,13 @@ class AgentLoop:
                             )
                         )
                         continue
+                    # 查询部分的回答不属于计划：不进校验、审计里的计划节点和确认框
+                    answer = args.pop("answer", None)
                     check = await self.check_plan(args)
                     if check.validated is not None:
-                        return done("plan", validated=check.validated)
+                        # 本轮没调过只读工具时不会有可以回答的数据，多半是在复述计划，不展示
+                        text = answer.strip() if read_ok and isinstance(answer, str) else ""
+                        return done("plan", validated=check.validated, answer=text)
                     final = [i for i in check.issues if i.code in FINAL_ISSUES]
                     if final:
                         text = "\n".join(dict.fromkeys(FINAL_ISSUES[i.code] for i in final))
@@ -187,6 +195,7 @@ class AgentLoop:
                     continue
                 outcome = await self.gateway.call(call.name, coerce_ints(args))
                 if outcome.ok:
+                    read_ok = True
                     evidence.add_data(outcome.data)
                 messages.append(_tool(call, outcome.content))
         return done("final", text=LOOP_EXHAUSTED_TEXT)

@@ -32,6 +32,7 @@ from aurix_agent.audit.witness import AuditWitness
 from aurix_agent.bank import BankClient, BankError
 from aurix_agent.compose.grounding import Evidence, check_reply, claim_issues, feedback
 from aurix_agent.compose.templates import (
+    ANSWER_DROPPED_TEXT,
     AUTH_TEXT,
     FRAUD_TICKET_TEXT,
     GROUNDING_FALLBACK,
@@ -96,6 +97,7 @@ class _PlanStart:
     run: PlanRun
     notices: list[str]
     user_text: str  # 本轮用户原话（"继续"时与发起计划的那句不同）
+    answer: str = ""  # 同一句话里查询部分的回答（已溯源）
 
 
 class Session:
@@ -281,7 +283,7 @@ class Session:
                 run = PlanRun(result.validated, trace_id=trace, turn=st.turn, user_text=ing.text)
                 st.active_run = run
                 self.audit.append(AuditEvent.PLAN_VALIDATED, result.validated.audit_view())
-                return _PlanStart(run, notices, ing.text)
+                return _PlanStart(run, notices, ing.text, self._plan_answer(result))
             if result.kind in ("reply", "ask"):
                 text_out = await self._grounded(result, ing.text)
             else:
@@ -301,6 +303,9 @@ class Session:
                 extra = await self._explanation(run)
                 if extra:
                     text = f"{text}\n{extra}"
+            # 查询部分的回答排在计划结果之后，不影响上面"全部执行就不让大模型补充"的规则
+            if start.answer:
+                text = f"{text}\n{start.answer}"
             if run.status.terminal:
                 self._close_run(run)
             reply = self._finish_turn(
@@ -309,7 +314,7 @@ class Session:
                 run.trace_id,
                 "plan",
                 start.notices,
-                plan=_history_plan(run),
+                plan=_history_plan(run, start.answer),
             )
             reply.plan = run.report()
             reply.anchor = self.witness.anchor() if self.witness is not None else None
@@ -479,6 +484,19 @@ class Session:
             AuditEvent.REPLY, {"grounding_retry": [i.describe() for i in again], "draft": retry}
         )
         return GROUNDING_FALLBACK
+
+    def _plan_answer(self, result: LoopResult) -> str:
+        """`submit_plan.answer`：与普通回复同样溯源（数字出处、归属、不许说成功或已提交、
+        不许出现内部文字）。不通过就整段不展示、换成固定提示，不重写：此时计划已经通过校验，
+        重写要把 submit_plan 的结果补进对话，模型会以为计划没有执行。
+        """
+        if not result.answer:
+            return ""
+        issues = check_reply(result.answer, result.evidence, success_allowed=False)
+        if not issues:
+            return result.answer
+        self.audit.append(AuditEvent.REPLY, {"answer_grounding": [i.describe() for i in issues]})
+        return ANSWER_DROPPED_TEXT
 
     def _echo(self, text: str) -> bool:
         """回复是否原样重复了最近的某条回复或系统固定文案。
@@ -747,13 +765,19 @@ RERUN_NOTE = (
 )
 
 
-def _history_plan(run: PlanRun) -> dict[str, Any]:
-    """计划轮写进历史的内容：当时的 submit_plan 参数（引用编号，没有号码原文）与执行结果摘要。"""
+def _history_plan(run: PlanRun, answer: str = "") -> dict[str, Any]:
+    """计划轮写进历史的内容：当时的 submit_plan 参数（引用编号，没有号码原文）与执行结果摘要。
+
+    `answer` 只放展示给用户的那一份（溯源不过时是固定提示），模型下一轮知道查询答过没有。
+    """
     plan = run.validated.plan
     nodes = [n.model_dump(by_alias=True, exclude_none=True) for n in plan.nodes]
+    args: dict[str, Any] = {"goal": plan.goal, "nodes": nodes}
+    if answer:
+        args["answer"] = answer
     return {
         "call_id": f"call_{plan.plan_id}",
-        "args": {"goal": plan.goal, "nodes": nodes},
+        "args": args,
         "result": {
             "plan_status": run.status.value,
             "nodes": [
