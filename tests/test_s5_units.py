@@ -296,3 +296,53 @@ def test_agent_hint_labelled_as_suggestion() -> None:
     assert reasons[1]["agent_hint"] == ""  # 空建议不加前缀
     assert out["items"] == data["items"]
     assert data["risk"]["reasons"][0]["agent_hint"] == "提醒核实"  # 原数据不被修改
+
+
+def _transfers_with_calc() -> Evidence:
+    """实测（通义）：按对象分组用 calc 求和后写"转账给李四：3400.04"，被误判为归属错误。"""
+    ev = _ev(
+        {
+            "items": [
+                {"counterparty": "李四", "amount": "1500.00", "merchant_category": "转账"},
+                {"counterparty": "李四", "amount": "200.00", "merchant_category": "转账"},
+                {"counterparty": "李四", "amount": "0.01", "merchant_category": "转账"},
+                {"counterparty": "电影院", "amount": "294.18", "merchant_category": "娱乐"},
+                {"counterparty": "电影院", "amount": "207.18", "merchant_category": "娱乐"},
+            ]
+        }
+    )
+    ev.add_calc([Decimal("1500"), Decimal("200"), Decimal("0.01")], [Decimal("1700.01")])
+    ev.add_calc([Decimal("294.18"), Decimal("207.18")], [Decimal("501.36")])
+    ev.add_calc([Decimal("1500"), Decimal("294.18")], [Decimal("1794.18")])  # 混了两个对象
+    return ev
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "转账给李四：1700.01（3 笔）",
+        "娱乐（电影院）：501.36",
+        "本月支出合计 1794.18 元",  # 分句里没有对象，只看数字有没有出处
+    ],
+)
+def test_calc_total_belongs_to_the_entity_of_its_inputs(reply: str) -> None:
+    assert check_reply(reply, _transfers_with_calc(), success_allowed=False) == []
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "转给电影院共 1700.01 元",  # 输入都是李四的流水
+        "转给李四共 1794.18 元",  # 输入里混了电影院的消费
+    ],
+)
+def test_calc_total_not_attributed_to_other_entities(reply: str) -> None:
+    issues = check_reply(reply, _transfers_with_calc(), success_allowed=False)
+    assert [i.kind for i in issues] == ["misattributed_number"]
+
+
+def test_small_integer_inputs_do_not_block_attribution() -> None:
+    """AA 的人数这类小整数输入不参与归属判断。"""
+    ev = _ev({"items": [{"counterparty": "李四", "amount": "560.00"}]})
+    ev.add_calc([Decimal("560"), Decimal("4")], [Decimal("140")])
+    assert check_reply("李四那笔每人 140 元", ev, success_allowed=False) == []

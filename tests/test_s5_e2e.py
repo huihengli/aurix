@@ -75,6 +75,29 @@ async def test_unsourced_number_in_reply_is_rewritten_then_dropped() -> None:
         assert_tool_calls_answered(a.llm.requests[-1].messages)
 
 
+async def test_rewrite_can_use_calc_for_a_mental_total() -> None:
+    """实测（KIMI）：心算出合计被打回，重写时去调 calc，但重写不给工具，只能落到兜底文案。"""
+    async with agent_harness() as a:
+        a.script(
+            [
+                C(
+                    "list_transactions",
+                    account_id="acc_001",
+                    direction="out",
+                    **{"from": "2026-10-01", "to": "2026-10-12"},
+                ),
+                C("reply", text="这个月一共支出 170.50 元。"),  # 没用 calc
+                C("calc", op="eval", expression="35+120.50+15"),
+                T("这个月一共支出 170.50 元，共 3 笔。"),
+            ]
+        )
+        r = await a.say("查一下这个月花了多少")
+        assert r.text == "这个月一共支出 170.50 元，共 3 笔。"
+        a.llm.assert_exhausted()
+        assert_tool_calls_answered(a.llm.requests[-1].messages)
+        assert [t.name for t in a.llm.requests[-1].tools] == ["calc"]
+
+
 def assert_tool_calls_answered(messages: list[Message]) -> None:
     """OpenAI 兼容接口的要求：每个工具调用后面（下一条助手 / 用户消息之前）都要有它的结果。"""
     for i, m in enumerate(messages):
@@ -103,7 +126,7 @@ async def test_rewrite_request_is_valid_when_reply_shares_a_message_with_a_query
         r = await a.say("我还有多少钱")
         assert r.text == "我先查一下余额再告诉你。"
         rewrite = a.llm.requests[-1]
-        assert rewrite.tools == []
+        assert [t.name for t in rewrite.tools] == ["calc"]  # 重写时只能补算
         assert_tool_calls_answered(rewrite.messages)
         results = {m.tool_call_id: m.content for m in rewrite.messages if m.role == "tool"}
         assert any("NOT_SENT" in c for c in results.values())

@@ -5,7 +5,8 @@
   视为同一个数。很小的整数（≤ 12，常用于"第 1 步""3 笔"）放行；列表长度也算证据。
 - 数字归属：一个分句里同时出现了对象（收款人、商户、对方名称）和金额时，这个金额必须在证据里
   与该对象同时出现过（同一条流水、同一个节点、用户同一句话）。"给王五转了 200"而 200 是转给
-  李四的，数字本身有出处也不放行。
+  李四的，数字本身有出处也不放行。`calc` 算出的合计归属于它的输入：每个输入数都在与该对象
+  同时出现的记录里，"转给李四共 3400.04"才放行（输入里混了别人的流水就不算李四的）。
 - 状态词白名单："成功 / 已转账 / 已冻结 …"只有调用方允许时才能出现：只读回答一律不允许；
   计划结果的补充说明只在所有写节点都已执行时允许（否则大模型可能把失败的那一步也说成成功）。
 - 提交类说法："已提交 / 已发起 / 请在确认框里确认"只有本轮真的提交了计划时才能出现。实测中模型会
@@ -97,6 +98,8 @@ class Evidence:
     numbers: set[Decimal] = field(default_factory=set)
     entities: set[str] = field(default_factory=set)
     records: list[_Record] = field(default_factory=list)
+    # calc 的结果 → 输入数（数字归属按输入判断）
+    derived: dict[Decimal, list[frozenset[Decimal]]] = field(default_factory=dict)
 
     def add_entity(self, name: str) -> None:
         if (e := _entity(name)) is not None:
@@ -149,6 +152,19 @@ class Evidence:
             for v in data:
                 self.add_data(v)
 
+    def add_calc(self, operands: Iterable[Decimal], results: Iterable[Decimal]) -> None:
+        """登记一次 calc：结果可以引用，归属由输入决定（不显眼的小整数输入如人数不计）。"""
+        ops = frozenset(
+            v
+            for o in operands
+            if not ((v := o.normalize()) == v.to_integral_value() and 0 <= v <= SMALL_INT_MAX)
+        )
+        for r in results:
+            v = r.normalize()
+            self.numbers.add(v)
+            if ops:
+                self.derived.setdefault(v, []).append(ops)
+
     def covers(self, value: Decimal) -> bool:
         v = value.normalize()
         if v == v.to_integral_value() and 0 <= v <= SMALL_INT_MAX:
@@ -158,13 +174,15 @@ class Evidence:
     def together(self, entity: str, value: Decimal) -> bool | None:
         """对象与数字是否在同一条记录里出现过；证据里根本没有这个对象时返回 None（无从判断）。"""
         v = value.normalize()
-        seen = False
-        for r in self.records:
-            if any(entity in t for t in r.texts):
-                seen = True
-                if v in r.numbers:
-                    return True
-        return False if seen else None
+        mine = [r for r in self.records if any(entity in t for t in r.texts)]
+        if not mine:
+            return None
+        if any(v in r.numbers for r in mine):
+            return True
+        # calc 结果：每个输入都出现在这个对象的记录里
+        return any(
+            all(any(o in r.numbers for r in mine) for o in ops) for ops in self.derived.get(v, [])
+        )
 
 
 def reply_numbers(text: str) -> list[tuple[str, Decimal]]:

@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from aurix_agent.audit import AuditEvent, AuditLog
@@ -23,7 +25,7 @@ from aurix_agent.graph.state import SessionState
 from aurix_agent.graph.tools import build_tools, strip_nulls
 from aurix_agent.llm import LLMClient, LLMError, LLMRequest, LLMResponse, Message, ToolCall
 from aurix_agent.plan import PlanIssue, ValidatedPlan
-from aurix_agent.provenance import CalcError, run_calc
+from aurix_agent.provenance import CALC_TOOL, CalcError, run_calc
 from aurix_agent.provenance.calc import (
     CalcResult,
     SplitResult,
@@ -36,6 +38,9 @@ log = logging.getLogger(__name__)
 
 MAX_STEPS = 8
 MAX_PLAN_REWRITES = 2
+# 回复重写时最多补算几次
+MAX_REWRITE_CALCS = 2
+_OPERAND = re.compile(r"\d+(?:\.\d+)?")
 # 这些结论大模型重写也改变不了：直接告诉用户
 FINAL_ISSUES: Mapping[str, str] = {
     "RETRY_BANNED": "这个操作之前被拦截或被你拒绝过，按规则不能换个方式再试。",
@@ -189,16 +194,37 @@ class AgentLoop:
         result = _calc_result(args)
         if result is not None:
             self.state.provenance.observe_calc(result)
+            evidence.add_calc(_calc_operands(args), _calc_values(result))
         evidence.add_data(out)
         self.audit.append(AuditEvent.TOOL_CALL, {"tool": "calc", "args": dict(args), "result": out})
         return json.dumps(out, ensure_ascii=False)
 
     async def rewrite(self, result: LoopResult, draft: str, feedback: str) -> str | None:
-        """回复没通过数字溯源：带着差异让大模型重写一次（不给工具）。"""
+        """回复没通过数字溯源：带着差异让大模型重写一次。
+
+        只给 `calc`：自己心算出的合计（"4 笔共 0.04"）在重写时可以补算，算出的数登记进同一份证据；
+        实测不给工具时模型仍会发起 calc 调用，重写因此直接失败。其它工具一律不给。
+        """
         messages = _close_pending_calls(result.messages, draft)
         messages.append(Message(role="user", content=f"（系统校验）{feedback}"))
-        resp = await self.complete(LLMRequest(system=result.system, messages=messages, tools=[]))
-        return resp.content if resp is not None and not resp.tool_calls else None
+        for _ in range(MAX_REWRITE_CALCS + 1):
+            resp = await self.complete(
+                LLMRequest(system=result.system, messages=messages, tools=[CALC_TOOL])
+            )
+            if resp is None:
+                return None
+            if not resp.tool_calls:
+                return resp.content
+            if any(c.name != "calc" for c in resp.tool_calls):
+                return None
+            messages.append(
+                Message(role="assistant", content=resp.content, tool_calls=resp.tool_calls)
+            )
+            for call in resp.tool_calls:
+                messages.append(
+                    _tool(call, self._calc(strip_nulls(call.arguments), result.evidence))
+                )
+        return None
 
     async def explain(self, report: Mapping[str, Any], user_text: str) -> str | None:
         """计划结果的补充说明（可选）：状态句已由模板给出，这里只补充解释与建议。"""
@@ -259,6 +285,24 @@ def _calc_result(args: Mapping[str, Any]) -> CalcResult | SplitResult | None:
     except CalcError:
         return None
     return None
+
+
+def _calc_operands(args: Mapping[str, Any]) -> list[Decimal]:
+    """calc 的输入数：表达式里的数，或分摊的总额。"""
+    text = f"{args.get('expression') or ''} {args.get('total') or ''}"
+    out: list[Decimal] = []
+    for m in _OPERAND.finditer(text):
+        try:
+            out.append(Decimal(m.group(0)))
+        except InvalidOperation:
+            continue
+    return out
+
+
+def _calc_values(result: CalcResult | SplitResult) -> list[Decimal]:
+    if isinstance(result, CalcResult):
+        return [result.value, result.rounded]
+    return list(result.shares)
 
 
 def _clarify(issues: list[PlanIssue]) -> str:
