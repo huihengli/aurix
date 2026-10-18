@@ -329,21 +329,57 @@ def _transfers_with_calc() -> Evidence:
         "转账给李四：1700.01（3 笔）",
         "娱乐（电影院）：501.36",
         "本月支出合计 1794.18 元",  # 分句里没有对象，只看数字有没有出处
+        # 已知代价：输入里只要有一笔是李四的就放行，混了电影院的消费也不再拦
+        "转给李四共 1794.18 元",
     ],
 )
 def test_calc_total_belongs_to_the_entity_of_its_inputs(reply: str) -> None:
     assert check_reply(reply, _transfers_with_calc(), success_allowed=False) == []
 
 
+def test_calc_total_not_attributed_to_unrelated_entities() -> None:
+    """输入里没有一笔属于该对象：照样拦。"""
+    issues = check_reply("转给电影院共 1700.01 元", _transfers_with_calc(), success_allowed=False)
+    assert [i.kind for i in issues] == ["misattributed_number"]
+
+
+def _category_month() -> Evidence:
+    """第四次复测的流水形状：转账给多人，四笔 0.01 的转账没有"转账"类别。"""
+    ev = _ev(
+        {
+            "items": [
+                {"counterparty": "李四", "amount": "1500.00", "merchant_category": "转账"},
+                {"counterparty": "李四", "amount": "200.00", "merchant_category": "转账"},
+                {"counterparty": "李四", "amount": "0.01"},
+                {"counterparty": "张山", "amount": "1000.00", "merchant_category": "转账"},
+                {"counterparty": "超市", "amount": "94.23", "merchant_category": "日用"},
+                {"counterparty": "澜音乐", "amount": "15.00", "merchant_category": "订阅"},
+            ]
+        }
+    )
+    # 模型常分两步算：先算李四的小计，再加张山
+    ev.add_calc([Decimal("1500"), Decimal("200"), Decimal("0.01")], [Decimal("1700.01")])
+    ev.add_calc([Decimal("1700.01"), Decimal("1000")], [Decimal("2700.01")])
+    ev.add_calc([Decimal("94.23"), Decimal("15")], [Decimal("109.23")])
+    return ev
+
+
 @pytest.mark.parametrize(
     "reply",
     [
-        "转给电影院共 1700.01 元",  # 输入都是李四的流水
-        "转给李四共 1794.18 元",  # 输入里混了电影院的消费
+        "**转账 2,700.01 元**",  # 李四 + 张山，两步 calc
+        "| 转账支出 | 2,700.01 |",
+        "其中消费类（超市 + 订阅）合计 109.23 元",
+        "转给李四：1,700.01 元",
     ],
 )
-def test_calc_total_not_attributed_to_other_entities(reply: str) -> None:
-    issues = check_reply(reply, _transfers_with_calc(), success_allowed=False)
+def test_category_subtotals_across_entities_pass(reply: str) -> None:
+    """复测：DeepSeek、KIMI 按类别写小计（转账、超市 + 订阅），每次都被判成归属错误。"""
+    assert check_reply(reply, _category_month(), success_allowed=False) == []
+
+
+def test_nested_calc_still_rejects_unrelated_entity() -> None:
+    issues = check_reply("订阅共 2,700.01 元", _category_month(), success_allowed=False)
     assert [i.kind for i in issues] == ["misattributed_number"]
 
 

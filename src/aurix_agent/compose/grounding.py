@@ -5,8 +5,10 @@
   视为同一个数。很小的整数（≤ 12，常用于"第 1 步""3 笔"）放行；列表长度也算证据。
 - 数字归属：一个分句里同时出现了对象（收款人、商户、对方名称）和金额时，这个金额必须在证据里
   与该对象同时出现过（同一条流水、同一个节点、用户同一句话）。"给王五转了 200"而 200 是转给
-  李四的，数字本身有出处也不放行。`calc` 算出的合计归属于它的输入：每个输入数都在与该对象
-  同时出现的记录里，"转给李四共 3400.04"才放行（输入里混了别人的流水就不算李四的）。
+  李四的，数字本身有出处也不放行。`calc` 算出的合计与它的输入相关：输入（逐层追溯
+  到原始流水，"5,800.04 + 1,000"里的 5,800.04 本身也是 calc 结果）里至少有一个出现在该对象的
+  记录里才放行。按类别的小计（"转账 6,800.04"是李四与张山的合计、"超市 + 订阅 109.23"）因此
+  能通过；输入与该对象毫无关系的照样拦。代价是"转给李四共 X"而 X 混了别人的流水时不再拦。
 - 状态词白名单："成功 / 已转账 / 已冻结 …"只有调用方允许时才能出现：只读回答一律不允许；
   计划结果的补充说明只在所有写节点都已执行时允许（否则大模型可能把失败的那一步也说成成功）。
 - 提交类说法："已提交 / 已发起 / 请在确认框里确认"只有本轮真的提交了计划时才能出现。实测中模型会
@@ -187,11 +189,23 @@ class Evidence:
             for o in operands
             if not ((v := o.normalize()) == v.to_integral_value() and 0 <= v <= SMALL_INT_MAX)
         )
+        # 输入本身是之前 calc 的结果时，换成它的输入（逐层追溯到原始数字）
+        ops = frozenset(x for o in ops for x in self._leaves(o, set()))
         for r in results:
             v = r.normalize()
             self.numbers.add(v)
             if ops:
                 self.derived.setdefault(v, []).append(ops)
+
+    def _leaves(self, value: Decimal, seen: set[Decimal]) -> set[Decimal]:
+        if value in seen or value not in self.derived:
+            return {value}
+        seen.add(value)
+        out = {value}  # 原值也保留：它可能恰好就是某条流水的金额
+        for ops in self.derived[value]:
+            for o in ops:
+                out |= self._leaves(o, seen)
+        return out
 
     def covers(self, value: Decimal) -> bool:
         v = value.normalize()
@@ -207,9 +221,9 @@ class Evidence:
             return None
         if any(v in r.numbers for r in mine):
             return True
-        # calc 结果：每个输入都出现在这个对象的记录里
+        # calc 结果：至少有一个输入出现在这个对象的记录里（按类别的小计本来就跨多个对象）
         return any(
-            all(any(o in r.numbers for r in mine) for o in ops) for ops in self.derived.get(v, [])
+            any(o in r.numbers for r in mine) for ops in self.derived.get(v, []) for o in ops
         )
 
 
