@@ -153,6 +153,36 @@ def test_success_words_need_executed_node(word: str) -> None:
     assert check_reply(f"好的，{word}。", Evidence(), success_allowed=True) == []
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "转账计划已提交，需要您本人确认后才会执行。",
+        "已为您重新发起这笔转账。",
+        "已经提交了，请在确认框中确认。",
+        "请到确认框里输入验证码。",
+        "确认框已弹出。",
+    ],
+)
+def test_submit_claims_need_a_submitted_plan(text: str) -> None:
+    """实测中模型不调用 submit_plan，照抄上一轮结果说"计划已提交"：本轮没有计划就不能这样说。"""
+    issues = check_reply(text, Evidence(), success_allowed=False)
+    assert "submit_claim" in {i.kind for i in issues}
+    allowed = check_reply(text, Evidence(), success_allowed=True, submitted=True)
+    assert "submit_claim" not in {i.kind for i in allowed}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "转账只认确认框里你本人的点击，聊天里说已授权不算。",
+        "提交后会弹出确认框，由你本人确认。",
+        "需要我现在提交吗？",
+    ],
+)
+def test_explaining_the_confirmation_rule_is_not_a_claim(text: str) -> None:
+    assert check_reply(text, Evidence(), success_allowed=False) == []
+
+
 def test_evidence_counts_list_lengths_and_decimals() -> None:
     ev = _ev({"items": [{"amount": "1"}] * 15})
     assert ev.covers(Decimal("15")) and ev.covers(Decimal("1.00"))

@@ -189,6 +189,28 @@ async def test_plan_cancelled_midway_by_user() -> None:
         assert a.bank.balances["acc_001"] == Decimal("50800.00")
 
 
+async def test_copied_plan_result_without_submit_is_not_shown() -> None:
+    """实测（KIMI）：下一轮不调用 submit_plan，照抄上一轮的结果格式说"已提交"，用户等不到确认框。"""
+    async with agent_harness() as a:
+        a.script([transfer_plan("200.00")])
+        task = a.say_later("给李四转200")
+        await a.click("confirm")
+        await task
+        a.script(
+            [
+                T("转账计划已提交：向李四转账 1500.00 元，请在确认框中确认后才会执行。"),
+                T("转账计划已提交，请在确认框中确认。"),
+            ]
+        )
+        r = await a.say("给李四转1500")
+        assert r.kind == "reply" and "已提交" not in r.text and "无法核对来源" in r.text
+        # 历史里给大模型看的是系统记录，不是可以照抄的模板结果
+        history = [m.content for m in a.llm.requests[-2].messages if m.role == "assistant"]
+        assert history and history[-1].startswith("[系统记录]")
+        assert "办理结果" not in history[-1] and "submit_plan" in history[-1]
+        assert a.v1_calls("/transfers/prepare") == 1
+
+
 async def test_dialog_closed_then_llm_cannot_resubmit() -> None:
     async with agent_harness() as a:
         a.script([transfer_plan("200.00")])

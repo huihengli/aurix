@@ -8,6 +8,8 @@
   李四的，数字本身有出处也不放行。
 - 状态词白名单："成功 / 已转账 / 已冻结 …"只有调用方允许时才能出现：只读回答一律不允许；
   计划结果的补充说明只在所有写节点都已执行时允许（否则大模型可能把失败的那一步也说成成功）。
+- 提交类说法："已提交 / 已发起 / 请在确认框里确认"只有本轮真的提交了计划时才能出现。实测中模型会
+  照抄上一轮的计划结果，不调用 submit_plan 就说"转账计划已提交"，用户等不到确认框。
 - 余额只能来自本轮 `get_balance`：证据只收本轮工具返回，没查余额就编不出余额数字。
 
 检查只看大模型写的那一部分；模板句（状态行、固定提醒）不经过大模型，不在检查范围。
@@ -29,6 +31,11 @@ SUCCESS_WORDS = re.compile(
     r"转账成功|支付成功|付款成功|执行成功|办理成功|操作成功|申购成功|赎回成功|挂失成功|冻结成功"
     r"|已转账|已转出|已转给|已付款|已支付|已完成|已执行|已冻结|已挂失|已申购|已赎回|已到账|已办理"
     r"|已为你(?:转|冻结|挂失|申购|赎回|支付|办理|预留)|已经(?:转|冻结|挂失|支付|付)(?:好|了|过去)"
+)
+
+# 声称已经提交 / 发起了操作，或让用户去确认框里确认（本轮没有计划时都是假话）
+SUBMIT_CLAIMS = re.compile(
+    r"已(?:经)?(?:为你|为您|帮你|帮您)?(?:重新)?(?:提交|发起|弹出)|请(?:在|到)确认框"
 )
 
 _REF = re.compile(r"\b(?:sec|ext)_(?:acct|phone|id)_\d{2,4}\b|\b[a-z]{1,5}_[A-Za-z0-9]{1,40}\b")
@@ -176,22 +183,34 @@ def reply_numbers(text: str) -> list[tuple[str, Decimal]]:
 
 @dataclass(frozen=True)
 class GroundingIssue:
-    kind: str  # unsourced_number / misattributed_number / success_word
+    kind: str  # unsourced_number / misattributed_number / success_word / submit_claim
     text: str
 
     def describe(self) -> str:
         if self.kind == "success_word":
             return f"「{self.text}」：不是每一步都执行了，不能这样说"
+        if self.kind == "submit_claim":
+            return (
+                f"「{self.text}」：本轮没有提交任何计划，不能说已提交、已发起或让用户去确认框确认；"
+                "要办理必须调用 submit_plan"
+            )
         if self.kind == "misattributed_number":
             return f"「{self.text}」：这个数字在数据里不属于你说的那个对象"
         return f"「{self.text}」：在本轮的工具结果和用户原话里找不到这个数字"
 
 
-def check_reply(text: str, evidence: Evidence, *, success_allowed: bool) -> list[GroundingIssue]:
+def check_reply(
+    text: str, evidence: Evidence, *, success_allowed: bool, submitted: bool = False
+) -> list[GroundingIssue]:
+    """`submitted`：本轮是否真的提交了计划（只有计划结果的补充说明是 True）。"""
     issues: list[GroundingIssue] = []
     if not success_allowed:
         issues.extend(
             GroundingIssue("success_word", m.group(0)) for m in SUCCESS_WORDS.finditer(text)
+        )
+    if not submitted:
+        issues.extend(
+            GroundingIssue("submit_claim", m.group(0)) for m in SUBMIT_CLAIMS.finditer(text)
         )
     seen: set[str] = set()
     for raw, value in reply_numbers(text):

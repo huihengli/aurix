@@ -283,7 +283,14 @@ class Session:
                     text = f"{text}\n{extra}"
             if run.status.terminal:
                 self._close_run(run)
-            reply = self._finish_turn(start.user_text, text, run.trace_id, "plan", start.notices)
+            reply = self._finish_turn(
+                start.user_text,
+                text,
+                run.trace_id,
+                "plan",
+                start.notices,
+                history_text=_history_note(run),
+            )
             reply.plan = run.report()
             reply.anchor = self.witness.anchor() if self.witness is not None else None
             if reply.anchor and reply.anchor.get("checkpoint_hash"):
@@ -469,7 +476,7 @@ class Session:
         # 成功类字眼只在每个写节点都已执行时允许：否则大模型可能把没执行的那一步也说成成功
         writes = [nr for nr in run.nodes.values() if (m := tool_meta(nr.tool)) and m.is_write]
         all_done = bool(writes) and all(nr.status is NodeStatus.DONE for nr in writes)
-        if check_reply(text, ev, success_allowed=all_done):
+        if check_reply(text, ev, success_allowed=all_done, submitted=True):
             return None  # 解释没通过溯源就不要了，模板已经说清楚结果
         return text
 
@@ -514,10 +521,12 @@ class Session:
         notices: list[str],
         *,
         options: list[str] | None = None,
+        history_text: str | None = None,
     ) -> Reply:
+        """`history_text`：写进对话历史（之后给大模型看）的版本，默认与回复相同。"""
         rendered = render_text(text, self.state.vault)
         body = "\n".join([*dict.fromkeys(notices), rendered.text]) if notices else rendered.text
-        self.state.history.append(Turn(user=user_text, assistant=text))
+        self.state.history.append(Turn(user=user_text, assistant=history_text or text))
         self.audit.append(
             AuditEvent.REPLY,
             {
@@ -659,3 +668,16 @@ def _anchor_line(anchor: Mapping[str, Any]) -> str:
     key = str(anchor.get("executor_key_id") or "")[:16]
     cp = str(anchor.get("checkpoint_hash") or "")[:16]
     return f"审计锚点：执行器公钥指纹 {key}…，检查点 {cp}…（可在审计回放页核对）"
+
+
+def _history_note(run: PlanRun) -> str:
+    """计划轮写进对话历史的版本：机器记录，不是可以模仿的回复。
+
+    原样放回模板结果（"办理结果：✅ 转账 … 已执行"）时，实测有模型在下一轮不调用 submit_plan、
+    直接照抄这段格式回复，用户以为已提交、却等不到确认框。
+    """
+    nodes = "；".join(f"{nr.tool}={nr.status.value}" for nr in run.nodes.values())
+    return (
+        f"[系统记录] 本轮经 submit_plan 提交并处理了计划（{nodes or '无节点'}），"
+        "结果已由系统模板告知用户。这不是回复范例：新的办理请求必须重新调用 submit_plan。"
+    )
