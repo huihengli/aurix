@@ -44,6 +44,14 @@ def test_agent_does_not_import_executor() -> None:
     assert not any(m.startswith("aurix_executor") for m in _imported_modules("aurix_agent"))
 
 
+def test_product_code_does_not_import_evals_or_test_doubles() -> None:
+    """评测与测试替身只在测试侧：产品代码不得依赖它们（不留测试后门）。"""
+    test_side = ("evals", "fake_lantai", "agent_harness", "executor_harness")
+    for pkg in ("aurix_common", "aurix_agent", "aurix_executor"):
+        mods = _imported_modules(pkg)
+        assert not any(m.split(".")[0] in test_side for m in mods), pkg
+
+
 def test_runtime_never_references_other_channels() -> None:
     """运行时只调 /api/v1/*：运行时源码与联调测试里不得出现 /ui/、/admin/、/api/exec 路径。"""
     integration = SRC.parent / "tests" / "integration"

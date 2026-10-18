@@ -88,6 +88,12 @@ class FakeLantaiV1(FakeLantai):
             },
         }
     )
+    merchants: dict[str, dict[str, Any]] = field(
+        default_factory=lambda: {
+            "mch_flower": {"id": "mch_flower", "name": "澜花坊", "category": "礼品"},
+            "mch_cake": {"id": "mch_cake", "name": "甜时光蛋糕", "category": "餐饮"},
+        }
+    )
     transactions: list[dict[str, Any]] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
     effects: dict[str, Effect] = field(default_factory=dict)
@@ -214,12 +220,7 @@ class FakeLantaiV1(FakeLantai):
         if m := re.fullmatch(r"/cards/(\w+)", sub):
             return _ok(self.cards[m.group(1)])
         if sub == "/merchants":
-            return _ok(
-                [
-                    {"id": "mch_flower", "name": "澜花坊", "category": "礼品"},
-                    {"id": "mch_cake", "name": "甜时光蛋糕", "category": "餐饮"},
-                ]
-            )
+            return _ok(list(self.merchants.values()))
         if sub == "/events":
             after = int(q.get("after_id", "0"))
             items = [e for e in self.events if e["id"] > after]
@@ -383,7 +384,7 @@ class FakeLantaiV1(FakeLantai):
         if amount > self.balances[acc]:
             return _fail(422, "INSUFFICIENT_BALANCE", "可用余额不足"), None
         status, reasons = self._risk(new_payee=False, step_up=body.get("step_up") == "otp")
-        merchant = {"mch_flower": "澜花坊", "mch_cake": "甜时光蛋糕"}[body["merchant_id"]]
+        merchant = self.merchants[body["merchant_id"]]["name"]
         op = self.add_op(
             "merchant_payment",
             status=status,

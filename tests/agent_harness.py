@@ -19,9 +19,11 @@ from aurix_agent.audit.witness import AuditWitness
 from aurix_agent.bank import BankClient
 from aurix_agent.confirm_client import ConfirmClient
 from aurix_agent.graph import Reply, Session
+from aurix_agent.llm import LLMClient
 from aurix_agent.llm.fake import FakeLLM, Step
 from aurix_agent.policy.user_guard import UserGuardStore
 from aurix_agent.reserve import ReservationLedger
+from aurix_common.clock import FixedClock
 from executor_harness import Harness, harness
 from fake_lantai import AGENT_TOKEN, GRANT_ID, TEST_OTP
 from fake_lantai_v1 import FakeLantaiV1
@@ -95,9 +97,16 @@ class AgentHarness:
 
 @asynccontextmanager
 async def agent_harness(
-    *, explain: bool = False, guard: bool = False
+    *,
+    explain: bool = False,
+    guard: bool = False,
+    model: LLMClient | None = None,
+    bank_factory: Callable[[FixedClock], FakeLantaiV1] = FakeLantaiV1,
 ) -> AsyncIterator[AgentHarness]:
-    async with harness(bank_factory=FakeLantaiV1) as h:
+    """`model` 给出时会话用它代替脚本化的 FakeLLM（S5a 评测接真实模型）；
+    `bank_factory` 换假澜台的数据。
+    """
+    async with harness(bank_factory=bank_factory) as h:
         bank = h.bank
         assert isinstance(bank, FakeLantaiV1) and h.exec_transport is not None
         switch = Switch(h.exec_transport)
@@ -122,7 +131,7 @@ async def agent_harness(
                 clock=h.clock,
                 bank=bank_client,
                 confirm=confirm,
-                llm=llm,
+                llm=model if model is not None else llm,
                 audit=audit,
                 ledger=ledger,
                 witness=AuditWitness(audit, confirm),

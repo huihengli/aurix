@@ -195,11 +195,8 @@ class AgentLoop:
 
     async def rewrite(self, result: LoopResult, draft: str, feedback: str) -> str | None:
         """回复没通过数字溯源：带着差异让大模型重写一次（不给工具）。"""
-        messages = [
-            *result.messages,
-            Message(role="assistant", content=draft),
-            Message(role="user", content=f"（系统校验）{feedback}"),
-        ]
+        messages = _close_pending_calls(result.messages, draft)
+        messages.append(Message(role="user", content=f"（系统校验）{feedback}"))
         resp = await self.complete(LLMRequest(system=result.system, messages=messages, tools=[]))
         return resp.content if resp is not None and not resp.tool_calls else None
 
@@ -221,6 +218,32 @@ class AgentLoop:
 
 def _tool(call: ToolCall, content: str) -> Message:
     return Message(role="tool", content=content, tool_call_id=call.id)
+
+
+def _close_pending_calls(messages: list[Message], draft: str) -> list[Message]:
+    """重写前把对话补成合法序列。
+
+    回复是经 `reply` / `ask_user` 工具发出的：最后一条助手消息带着工具调用，后面没有对应的
+    工具结果（同一条消息里排在后面的调用也没有执行）。OpenAI 兼容接口要求每个工具调用后面都有
+    结果，否则整个请求被拒（DeepSeek 返回 HTTP 400），重写就变成"模型服务不可用"。
+    这里给没有结果的调用补上"未发送 / 未执行"；回复是纯文本时把草稿作为助手消息补上。
+    """
+    out = list(messages)
+    last = next((i for i in range(len(out) - 1, -1, -1) if out[i].role == "assistant"), None)
+    pending: list[ToolCall] = []
+    if last is not None:
+        answered = {m.tool_call_id for m in out[last + 1 :] if m.role == "tool"}
+        pending = [c for c in out[last].tool_calls if c.id not in answered]
+    if not pending:
+        out.append(Message(role="assistant", content=draft))
+        return out
+    for call in pending:
+        if call.name in ("reply", "ask_user"):
+            content = error_content(call.name, "NOT_SENT", "这条回复没有发给用户：未通过系统校验")
+        else:
+            content = error_content(call.name, "NOT_RUN", "没有执行")
+        out.append(_tool(call, content))
+    return out
 
 
 def _calc_result(args: Mapping[str, Any]) -> CalcResult | SplitResult | None:
