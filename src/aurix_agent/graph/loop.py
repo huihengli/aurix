@@ -22,7 +22,7 @@ from aurix_agent.compose.templates import CLARIFY_PREFIX, LLM_DOWN_TEXT, LOOP_EX
 from aurix_agent.graph.context import history_messages, system_message
 from aurix_agent.graph.gateway import ToolGateway, error_content
 from aurix_agent.graph.state import SessionState
-from aurix_agent.graph.tools import REPLY, build_tools, strip_nulls
+from aurix_agent.graph.tools import REPLY, build_tools, coerce_ints, strip_nulls
 from aurix_agent.llm import LLMClient, LLMError, LLMRequest, LLMResponse, Message, ToolCall
 from aurix_agent.plan import PlanIssue, ValidatedPlan
 from aurix_agent.provenance import CALC_TOOL, CalcError, run_calc
@@ -185,7 +185,7 @@ class AgentLoop:
                 if call.name == "calc":
                     messages.append(_tool(call, self._calc(args, evidence)))
                     continue
-                outcome = await self.gateway.call(call.name, args)
+                outcome = await self.gateway.call(call.name, coerce_ints(args))
                 if outcome.ok:
                     evidence.add_data(outcome.data)
                 messages.append(_tool(call, outcome.content))

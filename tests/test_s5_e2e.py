@@ -98,6 +98,21 @@ async def test_rewrite_without_text_is_audited() -> None:
         assert any(d.get("grounding_retry") == "NO_TEXT" for d in replies)
 
 
+async def test_integer_arg_as_string_still_queries() -> None:
+    async with agent_harness() as a:
+        a.script(
+            [
+                C("list_transactions", account_id="acc_001", direction="out", limit="50"),
+                C("reply", text="最近有 3 笔支出。"),
+            ]
+        )
+        r = await a.say("最近花了哪些钱")
+        assert r.text == "最近有 3 笔支出。"
+        calls = [x["data"] for x in a.audit.records() if x["event"] == "tool_call"]
+        assert not any(c.get("error") for c in calls)
+        assert a.v1_calls("/transactions") == 1
+
+
 async def test_rewrite_can_hand_back_text_through_reply() -> None:
     """复测（KIMI）：重写时先补算，再经 reply 交回改好的文字；之前 reply 没提供，整段重写作废。"""
     async with agent_harness() as a:

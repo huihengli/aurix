@@ -11,7 +11,13 @@ import pytest
 from aurix_agent.bank import BANK_TOOLS, Category
 from aurix_agent.compose.grounding import Evidence, check_reply, feedback
 from aurix_agent.graph.router import Route, classify, reasserts
-from aurix_agent.graph.tools import READ_TOOLS, build_tools, strip_nulls, submit_plan_spec
+from aurix_agent.graph.tools import (
+    READ_TOOLS,
+    build_tools,
+    coerce_ints,
+    strip_nulls,
+    submit_plan_spec,
+)
 from aurix_agent.ingress.pipeline import ingest_data, ingest_text
 from aurix_agent.refs import RefSource, RefVault
 from aurix_common.clock import FixedClock
@@ -376,3 +382,12 @@ def test_feedback_asks_for_calc_only_when_numbers_failed() -> None:
     assert "calc" in feedback(numbers) and "5,400.04" in feedback(numbers)
     words = check_reply("好的，已转账。", Evidence(), success_allowed=False)
     assert words and "calc" not in feedback(words)
+
+
+def test_numeric_strings_for_integer_args_are_coerced() -> None:
+    """复测（通义）：limit 写成 "50"，银行客户端按类型拒绝，模型要多试两次才查到流水。"""
+    got = coerce_ints({"account_id": "acc_001", "limit": " 50 ", "cursor": "3", "q": "20"})
+    assert got == {"account_id": "acc_001", "limit": 50, "cursor": 3, "q": "20"}
+    # 不是纯数字的不动，交给银行客户端照常拒绝
+    for bad in ("abc", "-1", "1.5", "", "null", True):
+        assert coerce_ints({"limit": bad}) == {"limit": bad}

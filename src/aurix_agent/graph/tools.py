@@ -13,7 +13,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import re
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from aurix_agent.bank import BANK_TOOLS, Category
@@ -266,3 +267,20 @@ def strip_nulls(value: Any) -> Any:
     if isinstance(value, list):
         return [strip_nulls(v) for v in value]
     return value
+
+
+_DIGITS = re.compile(r"\d{1,9}")
+
+
+def coerce_ints(args: Mapping[str, Any]) -> dict[str, Any]:
+    """整数参数（limit、cursor、after_id）写成数字字符串时转成整数，其它原样。
+
+    schema 写明了 integer，但不走严格模式的服务商照样会传 "50"（实测通义），银行客户端按类型
+    严格拒绝，模型要多试两次才查到流水。只接受纯数字："abc"、"-1"、"1.5" 仍交给客户端拒绝。
+    """
+    out = dict(args)
+    for k in _INT_ARGS & out.keys():
+        v = out[k]
+        if isinstance(v, str) and _DIGITS.fullmatch(v.strip()):
+            out[k] = int(v.strip())
+    return out
