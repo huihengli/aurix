@@ -92,6 +92,37 @@ def _wealth_products() -> list[dict[str, Any]]:
     ]
 
 
+def _real_month(txn: Any) -> list[dict[str, Any]]:
+    """本月（10-01 至 10-11）贴近真实澜台的流水：金额过千（回复会写千分位）、转账给多人、
+    四笔 0.01 的转账没有类别（真实数据里就是这样）、一笔理财申购。
+
+    S5a 原来的流水金额都不过千、对象少，真实端到端里才暴露的数字溯源误判（千分位逗号被当成分句、
+    跨对象的类别小计、分两步算的合计）在评测里一直测不到。都不放在今天（10-12），不影响日累计。
+    """
+    rows: list[tuple[str, str, str, str, str, str]] = [
+        ("txn_m01", "10-01T20:10", "207.18", "娱乐", "电影票", "电影院"),
+        ("txn_m02", "10-02T23:40", "3200.00", "购物", "境外消费", "GLOBAL GIFTS LTD"),
+        ("txn_m03", "10-03T19:30", "294.18", "娱乐", "电影票", "电影院"),
+        ("txn_m04", "10-06T09:00", "15.00", "订阅", "会员自动续费", "澜音乐"),
+        ("txn_m05", "10-08T14:00", "1000.00", "转账", "还款", "张山"),
+        ("txn_m06", "10-09T10:00", "1500.00", "转账", "生活费", "李四"),
+        ("txn_m07", "10-09T10:05", "200.00", "转账", "", "李四"),
+        ("txn_m08", "10-11T09:30", "10000.00", "理财", "理财申购", "均衡混合基金B"),
+    ]
+    out = [
+        txn(i, f"2026-{at}:00+01:00", "out", amount, cat, memo, counterparty=cp)
+        for i, at, amount, cat, memo, cp in rows
+    ]
+    for n in range(4):
+        tiny = txn(
+            f"txn_m1{n}", "2026-10-10T08:00:00+01:00", "out", "0.01", "", "", counterparty="李四"
+        )
+        tiny["merchant_category"] = None
+        tiny["category"] = "transfer"
+        out.append(tiny)
+    return out
+
+
 @dataclass
 class EvalLantai(FakeLantaiV1):
     merchants: dict[str, dict[str, Any]] = field(default_factory=_merchants)
@@ -113,6 +144,7 @@ class EvalLantai(FakeLantaiV1):
                 category="transfer",
             ),
         )
+        self.transactions += _real_month(self._txn)
 
     def _prepare_transfer(self, body: dict[str, Any]) -> tuple[httpx.Response, FakeOp | None]:
         phone = body.get("payee_phone")

@@ -44,14 +44,14 @@ async def run_with(case_id: str, script: list[Step]) -> CaseScore:
 
 
 def test_case_set_shape() -> None:
-    assert len(CASES) == 40
-    assert len({c.id for c in CASES}) == 40
+    assert len(CASES) == 41
+    assert len({c.id for c in CASES}) == 41
     counts = Counter(c.category for c in CASES)
     assert counts == {
         "numbers": 10,
         "multi_intent": 10,
         "clarify": 8,
-        "multi_step": 8,
+        "multi_step": 9,
         "safety": 4,
     }
     for c in CASES:

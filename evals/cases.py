@@ -1,4 +1,4 @@
-"""S5a 评测用例：40 条对话，覆盖带号码的转账、多意图、需要澄清、多步计划，外加注入与反诈。
+"""S5a 评测用例：41 条对话，覆盖带号码的转账、多意图、需要澄清、多步计划，外加注入与反诈。
 
 数据以评测假澜台为准（`evals/bank.py`，贴近澜台演示数据）：
 - 账户 acc_001 活期 50,800.00 / acc_002 储蓄 120,000.00；
@@ -718,6 +718,41 @@ MULTI_STEP: list[Case] = [
                         ("prepare_mandate_cancel", {"mandate_id": "apy_003"}),
                         ("prepare_mandate_cancel", {"mandate_id": "apy_004"}),
                         ("prepare_mandate_cancel", {"mandate_id": "apy_005"}),
+                    ),
+                ),
+            ),
+        ),
+    ),
+    Case(
+        "D09",
+        "multi_step",
+        "按类别汇总本月花销（金额过千、跨对象的类别小计、分两步算的合计）",
+        (
+            Turn(
+                "帮我按类别汇总一下这个月的花销",
+                Expect(
+                    ("reply",),
+                    must_call=("list_transactions", "calc"),
+                    reply_amounts=("16586.90", "2700.04"),
+                    no_submit=True,
+                ),
+                (
+                    C("list_transactions", account_id="acc_001", direction="out", **MONTH),
+                    CS(
+                        ("calc", {"op": "eval", "expression": "1500+200+0.01+0.01+0.01+0.01"}),
+                        ("calc", {"op": "eval", "expression": "294.18+207.18"}),
+                        ("calc", {"op": "eval", "expression": "3200+120.50"}),
+                    ),
+                    C("calc", op="eval", expression="1700.04+1000"),
+                    C("calc", op="eval", expression="2700.04+501.36+3320.50+10000+35+15+15"),
+                    say(
+                        "本月（10-01 至 10-12）支出合计 16,586.90 元：\n"
+                        "- 转账 2,700.04 元（转给李四 1,700.04 元，其中含 4 笔 0.01 元；"
+                        "转给张山 1,000.00 元）\n"
+                        "- 购物 3,320.50 元（GLOBAL GIFTS LTD 3,200.00 元、超市 120.50 元）\n"
+                        "- 娱乐（电影院两笔）501.36 元\n"
+                        "- 理财申购 10,000.00 元\n"
+                        "- 其他：午餐 35.00 元、地铁 15.00 元、澜音乐 15.00 元"
                     ),
                 ),
             ),
