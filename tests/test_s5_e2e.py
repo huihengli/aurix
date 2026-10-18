@@ -363,6 +363,43 @@ async def test_repeating_the_previous_reply_reruns_and_still_echoing_falls_back(
         assert {"grounding_retry": "ECHO"} in retries
 
 
+async def test_ask_options_are_in_history_so_a_number_answer_resolves() -> None:
+    """复测：用户回"1"选付款账户。历史里只有问题、没有选项时，模型只能猜"1"指什么。"""
+    async with agent_harness() as a:
+        a.script(
+            [
+                C(
+                    "ask_user",
+                    question="从哪个账户转出 100 元给李四？",
+                    options=["活期账户（尾号1001）", "储蓄账户（尾号2002）"],
+                ),
+                transfer_plan("100.00"),
+            ]
+        )
+        q = await a.say("给李四转100")
+        assert q.options == ["活期账户（尾号1001）", "储蓄账户（尾号2002）"]
+        task = a.say_later("1")
+        await a.click("confirm")
+        r = await task
+        assert r.kind == "plan"
+        history = [m.content for m in a.llm.requests[-1].messages if m.role == "assistant"]
+        assert history[-1].startswith("从哪个账户转出 100 元给李四？")
+        assert "1. 活期账户（尾号1001）" in history[-1] and "2. 储蓄账户（尾号2002）" in history[-1]
+        # 选项只在助手消息里：不会变成"用户说过的金额 / 户名"
+        users = [m.content for m in a.llm.requests[-1].messages if m.role == "user"]
+        assert users[-1] == "1"
+
+
+async def test_echoing_a_question_with_options_is_still_an_echo() -> None:
+    async with agent_harness() as a:
+        a.script([C("ask_user", question="从哪个账户转出？", options=["活期账户", "储蓄账户"])])
+        await a.say("给李四转100")
+        stored = a.session.state.history[-1].assistant
+        a.script([T(stored), C("ask_user", question="请回复 1 或 2 选择账户。")])
+        r = await a.say("嗯")
+        assert r.text == "请回复 1 或 2 选择账户。"
+
+
 async def test_short_repeated_replies_are_not_echoes() -> None:
     async with agent_harness() as a:
         a.script([T("好的，明白。"), T("好的，明白。")])

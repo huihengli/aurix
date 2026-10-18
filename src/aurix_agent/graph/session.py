@@ -489,7 +489,13 @@ class Session:
         norm = _squash(text)
         if len(norm) < ECHO_MIN_CHARS:
             return False
-        recent = [t.assistant for t in self.state.history[-RECENT_TURNS:] if t.plan is None]
+        # 带选项的提问：整段照抄、只抄问题都算
+        recent = [
+            part
+            for t in self.state.history[-RECENT_TURNS:]
+            if t.plan is None
+            for part in (t.assistant, t.assistant.split(OPTIONS_HEAD)[0])
+        ]
         return any(norm == _squash(prev) for prev in recent) or any(
             _squash(fixed) in norm for fixed in FIXED_REPLIES
         )
@@ -569,7 +575,10 @@ class Session:
         """`plan`：计划轮写进对话历史的工具调用与结果（见 `context.history_messages`）。"""
         rendered = render_text(text, self.state.vault)
         body = "\n".join([*dict.fromkeys(notices), rendered.text]) if notices else rendered.text
-        self.state.history.append(Turn(user=user_text, assistant=text, plan=plan))
+        # 提问的选项按钮也写进历史：用户常只回"1""2"，没有选项模型只能猜编号指的是什么。
+        # 只放在助手消息里，不并进用户原话（选项里的余额等数字不能变成"用户说过的金额"）
+        history = text + _options_note(options) if options else text
+        self.state.history.append(Turn(user=user_text, assistant=history, plan=plan))
         self.audit.append(
             AuditEvent.REPLY,
             {
@@ -717,6 +726,13 @@ def _anchor_line(anchor: Mapping[str, Any]) -> str:
 ECHO_MIN_CHARS = 8
 # 系统固定文案：大模型的回复里不该原样出现
 FIXED_REPLIES = (GROUNDING_FALLBACK, LOOP_EXHAUSTED_TEXT, LLM_DOWN_TEXT)
+
+
+OPTIONS_HEAD = "\n〔给用户的选项，用户可以回复编号〕"
+
+
+def _options_note(options: list[str]) -> str:
+    return OPTIONS_HEAD + "".join(f"\n{i}. {o}" for i, o in enumerate(options, 1))
 
 
 def _squash(text: str) -> str:
