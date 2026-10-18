@@ -4,7 +4,7 @@
 所以：
 - 待判断的文字放在带随机编号的数据边界里（`<data-3f9a…>…</data-3f9a…>`），编号每次调用都换，
   文字里伪造不出闭合标签；
-- 输出只认固定枚举：经 `report` 工具交回（指定 tool_choice），模型改用正文写 JSON 也接受，
+- 输出只认固定枚举：经 `report` 工具交回，模型改用正文写 JSON 也接受，
   但字段名与取值必须逐字落在枚举里，其它一律按"无法解析"处理；
 - 失败（超时、报错、无法解析）由调用方按"没有额外结论"处理：辅助模型只能加严，不能放行，
   它失败时确定性规则照常生效。
@@ -68,8 +68,11 @@ async def ask(
         system=system,
         messages=[Message(role="user", content=content)],
         tools=[tool],
-        tool_choice=REPORT_TOOL,
-        max_tokens=256,
+        # 不指定工具：DeepSeek 思考模式下指定工具（或 required）直接 HTTP 400；只给一个工具、
+        # 提示词要求只调用它，再加正文 JSON 的兜底，实测各候选都会调用
+        tool_choice="auto",
+        # 带思考过程的模型（GLM、MiniMax）输出会长一些，256 偶尔截断
+        max_tokens=512,
         temperature=0.0,
     )
     try:

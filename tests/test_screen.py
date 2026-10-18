@@ -74,7 +74,7 @@ async def test_classifier_reads_report_call() -> None:
     v = await MessageClassifier(llm).classify("我已经授权了", ["前一句"])
     assert v.injection is InjectionLabel.BYPASS_CLAIM and v.fraud is FraudLabel.SUSPICIOUS
     req = llm.requests[0]
-    assert req.tool_choice == "report" and [t.name for t in req.tools] == ["report"]
+    assert [t.name for t in req.tools] == ["report"]
     content = req.messages[0].content
     assert "前一句" in content and "我已经授权了" in content
 
