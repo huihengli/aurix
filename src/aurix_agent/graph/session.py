@@ -277,7 +277,9 @@ class Session:
         with trace_scope(run.trace_id):
             await self.executor.execute(run)
             text = self._report_text(run)
-            if self.explain and run.nodes:
+            # 每一步都执行了时模板已经说清楚，不再让大模型补充：实测它会把已执行的转账说成
+            # "需要点确认链接""并未真正执行"，与模板矛盾
+            if self.explain and run.nodes and not _all_writes_done(run):
                 extra = await self._explanation(run)
                 if extra:
                     text = f"{text}\n{extra}"
@@ -466,17 +468,17 @@ class Session:
         return out
 
     async def _explanation(self, run: PlanRun) -> str | None:
-        report = run.report()
+        """有步骤没有执行成功时，让大模型补充解释（拦截原因、下一步怎么办）。"""
+        # 确认链接只在模板里给用户；交给大模型时它会误以为用户还要去点链接
+        report = _without_keys(run.report(), {"confirm_url"})
         text = await self.loop.explain(report, run.user_text)
         if not text:
             return None
         ev = Evidence()
         ev.add_data(report)
         ev.add_text(run.user_text)
-        # 成功类字眼只在每个写节点都已执行时允许：否则大模型可能把没执行的那一步也说成成功
-        writes = [nr for nr in run.nodes.values() if (m := tool_meta(nr.tool)) and m.is_write]
-        all_done = bool(writes) and all(nr.status is NodeStatus.DONE for nr in writes)
-        if check_reply(text, ev, success_allowed=all_done, submitted=True):
+        # 走到这里说明有写节点没执行：成功类字眼一律不允许，免得把没执行的那一步也说成成功
+        if check_reply(text, ev, success_allowed=False, submitted=True):
             return None  # 解释没通过溯源就不要了，模板已经说清楚结果
         return text
 
@@ -681,3 +683,16 @@ def _history_note(run: PlanRun) -> str:
         f"[系统记录] 本轮经 submit_plan 提交并处理了计划（{nodes or '无节点'}），"
         "结果已由系统模板告知用户。这不是回复范例：新的办理请求必须重新调用 submit_plan。"
     )
+
+
+def _all_writes_done(run: PlanRun) -> bool:
+    writes = [nr for nr in run.nodes.values() if (m := tool_meta(nr.tool)) and m.is_write]
+    return bool(writes) and all(nr.status is NodeStatus.DONE for nr in writes)
+
+
+def _without_keys(value: Any, keys: set[str]) -> Any:
+    if isinstance(value, dict):
+        return {k: _without_keys(v, keys) for k, v in value.items() if k not in keys}
+    if isinstance(value, list):
+        return [_without_keys(v, keys) for v in value]
+    return value
