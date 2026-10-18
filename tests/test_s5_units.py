@@ -106,6 +106,18 @@ def test_forbidden_fields_never_offered() -> None:
     assert branch["properties"]["fund_from"]["enum"] == ["rsv_1a2b", None]
 
 
+def test_card_control_switches_are_described() -> None:
+    """模型曾把"关掉"读成 true：开关字段写明 true / false 的含义，只能关闭的工具写明只填 false。"""
+    branches = _branches(_vault())
+    for arg in ("online", "overseas", "atm"):
+        prep = branches["prepare_card_controls"]["properties"]["args"]["properties"][arg]
+        assert "true = 开启" in prep["description"] and "false = 关闭" in prep["description"]
+        close = branches["close_card_controls"]["properties"]["args"]["properties"][arg]
+        assert (
+            "只能关闭" in close["description"] and "prepare_card_controls" in close["description"]
+        )
+
+
 def test_strip_nulls() -> None:
     assert strip_nulls({"a": None, "b": {"c": None, "d": 1}, "e": [{"f": None}]}) == {
         "b": {"d": 1},
