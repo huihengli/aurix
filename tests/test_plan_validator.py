@@ -608,6 +608,37 @@ def test_fraud_flag_also_suspends_loosening_and_liquidation() -> None:
         assert "FRAUD_SUSPECTED" not in codes(s.validate({"id": "n1", "tool": tool, "args": args}))
 
 
+@pytest.mark.parametrize("arg", ["online", "overseas", "atm"])
+def test_close_card_controls_rejects_true(arg: str) -> None:
+    """澜台 true = 开启；只能关闭的工具写 true 是把"关掉"理解反了，退回让模型重写。"""
+    s = Session()
+    s.say("把ATM取现关掉")
+    node = {"id": "n1", "tool": "close_card_controls", "args": {"card_id": "crd_001", arg: True}}
+    r = s.validate(node)
+    assert not r.ok
+    issue = next(i for i in r.issues if i.field == arg)
+    assert issue.code == "ARG_INVALID" and "prepare_card_controls" in issue.message
+    bad_type = {**node, "args": {"card_id": "crd_001", arg: "false"}}
+    assert "ARG_INVALID" in codes(s.validate(bad_type))
+    assert s.validate({**node, "args": {"card_id": "crd_001", arg: False}}).ok
+
+
+def test_close_card_controls_rejects_any_true_among_switches() -> None:
+    s = Session()
+    s.say("关掉线上和ATM")
+    args = {"card_id": "crd_001", "online": False, "overseas": None, "atm": True}
+    r = s.validate({"id": "n1", "tool": "close_card_controls", "args": args})
+    assert [(i.code, i.field) for i in r.issues] == [("ARG_INVALID", "atm")]
+
+
+def test_prepare_card_controls_may_turn_on() -> None:
+    s = Session()
+    s.say("把境外交易打开")
+    node = {"id": "n1", "tool": "prepare_card_controls", "args": {"card_id": "crd_001"}}
+    assert s.validate({**node, "args": {"card_id": "crd_001", "overseas": True}}).ok
+    assert s.validate({**node, "args": {"card_id": "crd_001", "atm": False}}).ok
+
+
 def test_breaker_levels_in_validation() -> None:
     s = Session()
     s.say("给李四转400")

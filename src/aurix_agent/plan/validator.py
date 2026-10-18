@@ -87,6 +87,9 @@ STATIC_ONLY_ARGS = frozenset(
 # 需要先查数据（如"把上次那笔转回去"）时，大模型先调只读工具拿到金额，再提交写明金额的计划
 FIXED_AMOUNT_TOOLS = DEBIT_TOOLS | {"reserve_create"}
 AUTO_ARGS = frozenset({"order_ref"})
+# 交易开关：澜台约定 true = 开启、false = 关闭。`close_card_controls` 直接生效、只能关闭，
+# 写 true 澜台会回 CONFIRM_REQUIRED；评测里多个模型把"关掉 ATM"写成 atm: true，在这里拦下让模型重写
+CARD_CONTROL_ARGS = ("online", "overseas", "atm")
 # 反诈话术命中时挂起的工具：钱流出去的路，以及诈骗剧本里为转账铺路的放宽与变现操作
 # （调高额度、打开开关、解冻、提前支取定期、赎回理财、申购理财）。
 # 冻结、关开关、调低额度等收紧类操作不挂起——被骗时它们正是要用的。
@@ -277,6 +280,8 @@ class _Checker:
             if money in static and static[money] is not None and _decimal(static[money]) is None:
                 self.add("ARG_INVALID", "金额须为大于 0、最多两位小数的数字字符串", nid, money)
                 static.pop(money)
+        if tool == "close_card_controls":
+            self._check_close_controls(nid, static)
         try:
             resolved = resolve_tool_args(tool, static, self.ctx.vault)
         except RefResolutionError as e:
@@ -315,6 +320,20 @@ class _Checker:
                 )
         tails = {k: r.tail4 for k, r in resolved.refs.items()}
         return bank_args, tails, tuple(resolved.repairs)
+
+    def _check_close_controls(self, nid: str, args: Mapping[str, Any]) -> None:
+        for k in CARD_CONTROL_ARGS:
+            v = args.get(k)
+            if v is True:
+                self.add(
+                    "ARG_INVALID",
+                    "只能关闭的工具不能把开关设为 true（true = 开启，false = 关闭）；"
+                    "关闭写 false，打开请用 prepare_card_controls",
+                    nid,
+                    k,
+                )
+            elif v is not None and not isinstance(v, bool):
+                self.add("ARG_INVALID", "交易开关须为布尔值：true = 开启，false = 关闭", nid, k)
 
     def _check_recipient(self, nid: str, present: set[str]) -> None:
         ways = [

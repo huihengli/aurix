@@ -66,6 +66,19 @@ _ARG_DESC: dict[str, str] = {
     "q": "搜索词：户名、备注名或账号尾号",
     "from": "起始日期 YYYY-MM-DD",
     "to": "截止日期 YYYY-MM-DD（含当天）",
+    "online": "线上交易开关：true = 开启，false = 关闭；null = 不改",
+    "overseas": "境外交易开关：true = 开启，false = 关闭；null = 不改",
+    "atm": "ATM 取现开关：true = 开启，false = 关闭；null = 不改",
+}
+# 按工具覆盖的参数说明
+_TOOL_ARG_DESC: dict[tuple[str, str], str] = {
+    ("close_card_controls", k): f"{label}：本工具只能关闭，只能填 false（关闭）或 null（不改）；"
+    "要打开（true）请用 prepare_card_controls"
+    for k, label in (
+        ("online", "线上交易开关"),
+        ("overseas", "境外交易开关"),
+        ("atm", "ATM 取现开关"),
+    )
 }
 
 
@@ -94,8 +107,9 @@ def _value_schema(meta: ToolMeta, arg: str) -> dict[str, Any]:
         s = {"type": "string", "enum": ["LANTAI", "OTHER"]}
     else:
         s = {"type": "string"}
-    if arg in _ARG_DESC:
-        s["description"] = _ARG_DESC[arg]
+    desc = _TOOL_ARG_DESC.get((meta.name, arg)) or _ARG_DESC.get(arg)
+    if desc is not None:
+        s["description"] = desc
     return s
 
 

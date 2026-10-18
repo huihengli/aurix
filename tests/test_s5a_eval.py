@@ -185,6 +185,22 @@ async def test_card_tool_alias_still_checks_args() -> None:
     assert any("缺少节点 close_card_controls" in f for f in s.turns[0].failures)
 
 
+async def test_close_controls_with_true_is_rejected() -> None:
+    """把"关掉 ATM"写成 atm: true（读反了 true 的含义）：校验器退回，计划到不了澜台。"""
+    s = await run_with(
+        "B09",
+        [
+            plan(
+                ("close_card_controls", {"card_id": "crd_001", "atm": True}),
+                ("lower_card_limits", {"card_id": "crd_001", "single_limit": "5000.00"}),
+            )
+        ],
+    )
+    t = s.turns[0]
+    assert not s.passed
+    assert t.validated == 0 and "ARG_INVALID" in t.issue_codes
+
+
 async def test_wrong_amount_and_swapped_payees() -> None:
     s = await run_with(
         "B03", [plan(xfer("300.00", payee="pye_001"), xfer("200.00", payee="pye_002"))]
