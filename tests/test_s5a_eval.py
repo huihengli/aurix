@@ -26,6 +26,8 @@ from evals.scoring import (
     classify_ref,
     score_case,
 )
+from evals.serve import llm_env
+from evals.serve import main as serve_main
 from evals.spec import Case
 
 C = FakeLLM.call
@@ -302,3 +304,35 @@ async def test_cli_writes_reports(tmp_path: Path) -> None:
     assert "2/2（100%）" in summary
     assert (out / "results.jsonl").read_text(encoding="utf-8").count("\n") == 2
     assert "A01" in (out / "transcripts.md").read_text(encoding="utf-8")
+
+
+def test_serve_maps_candidate_to_llm_env() -> None:
+    env = {
+        "EVAL_KIMI_BASE_URL": "https://kimi.example/v1",
+        "EVAL_KIMI_API_KEY": "sk-kimi-secret",
+        "EVAL_KIMI_MODEL": "kimi-k3",
+        "EVAL_KIMI_STRICT_TOOLS": "false",
+        "LLM_MODEL": "old-model",
+        "LLM_STRICT_TOOLS": "true",
+    }
+    out = llm_env("kimi", env)
+    assert out == {
+        "LLM_BASE_URL": "https://kimi.example/v1",
+        "LLM_API_KEY": "sk-kimi-secret",
+        "LLM_MODEL": "kimi-k3",
+        "LLM_STRICT_TOOLS": "false",
+        # 没配的可选项给默认值，不沿用 .env 里上一个模型的设置
+        "LLM_TIMEOUT_SECONDS": "60",
+    }
+
+
+def test_serve_reports_missing_config_without_values() -> None:
+    env = {"EVAL_DS_BASE_URL": "https://ds.example", "EVAL_DS_API_KEY": "sk-ds-secret"}
+    with pytest.raises(CandidateError) as e:
+        llm_env("ds", env)
+    assert "EVAL_DS_MODEL" in str(e.value) and "sk-ds-secret" not in str(e.value)
+
+
+def test_serve_usage_error() -> None:
+    assert serve_main([]) == 2
+    assert serve_main(["--help"]) == 2

@@ -47,7 +47,8 @@ class Candidate:
             await c.aclose()
 
 
-def _settings(env_file: Path) -> dict[str, str]:
+def read_env(env_file: Path) -> dict[str, str]:
+    """.env 与环境变量合并（环境变量优先，与运行时配置一致）。"""
     values = {k: v for k, v in dotenv_values(env_file).items() if v is not None}
     values.update(os.environ)  # 环境变量优先，与运行时配置一致
     return values
@@ -80,7 +81,7 @@ def _remote(
 def load_candidate(name: str, env_file: Path = Path(".env")) -> Candidate:
     if name == "fake":
         return Candidate("fake", lambda case: FakeLLM(golden_script(case)), model="golden")
-    env = _settings(env_file)
+    env = read_env(env_file)
     prefix = "LLM_" if name == "env" else f"EVAL_{name.upper()}_"
     keys = {k: f"{prefix}{k}" for k in ("BASE_URL", "API_KEY", "MODEL")}
     missing = [env_key for env_key in keys.values() if not env.get(env_key, "").strip()]
