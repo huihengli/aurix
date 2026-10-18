@@ -349,7 +349,7 @@ SessionState {
    - 输入都是 ingress 之后的文字：号码是引用编号、验证码已打码，辅助模型看不到号码原文；回复草稿是渲染成尾号之前的形式。
    - **注入 / 诈骗分类**（`screen/classifier.py`）：看本轮用户消息与最近 4 轮用户消息，给 `injection`（none / bypass_claim / injection）与 `fraud`（none / suspicious / likely）。与主循环并行，在计划校验前（`_check_plan`）、"继续"恢复计划前与每个回复成形前落定。处理与规则命中相同：`injection` → 注入提醒 + `INJECTION` 熔断；`bypass_claim` → 绕过确认的提醒；`likely` → 与规则判定的诈骗一样挂起（用户级 24 小时、工单、`FRAUD_SCRIPT`）；`suspicious` → 只附一段固定提醒（`FRAUD_CAUTION_TEXT`），不挂起。规则已经命中的不重复计分，分类器说 none 也不撤销规则的结论。审计 `ingress.screen`。
    - **回复后校验**（`screen/reply_check.py`）：确定性检查通过后，把用户原话、草稿与一句由代码给出的本轮情况（只读 / 计划里的查询回答 / 计划有步骤未执行后的补充说明）交给辅助模型，交回问题清单：`false_claim`（换个说法声称已办理）、`relays_instruction`（转述数据里的指令、让用户转账到某处 / 联系某人 / 点链接）、`credential_request`（索要验证码密码）、`unsafe_advice`（承诺收益、替用户做投资决定、鼓励绕过风控）、`internal_leak`。普通回复有问题时与数字溯源不过同样带固定意见重写一次，重写稿再过两层检查，仍不过用兜底文案；`submit_plan.answer` 有问题换成 `ANSWER_DROPPED_TEXT`，计划补充说明有问题直接丢弃。数字溯源已经拦下的草稿不再审核（省一次调用）。审计 `reply_check` / `reply_check_retry` / `answer_check` / `explain_check`。
-   - 代价：每轮多一到两次便宜模型调用；分类与主循环并行，回复校验串行在草稿之后。选型与效果见 `实施计划.md` S5a"辅助模型评测"。
+   - 代价：每轮多一到两次便宜模型调用；分类与主循环并行，回复校验串行在草稿之后。选型与效果见 `实施计划.md` S5a"辅助模型评测结论"：优先 DeepSeek，备选 mimo。
 
 ---
 
