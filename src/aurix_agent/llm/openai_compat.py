@@ -99,9 +99,11 @@ class OpenAICompatClient:
         return payload
 
     def _tool(self, name: str, desc: str, schema: dict[str, Any], strict: bool) -> dict[str, Any]:
-        fn: dict[str, Any] = {"name": name, "description": desc, "parameters": schema}
         if self._strict_tools and strict:
+            fn: dict[str, Any] = {"name": name, "description": desc, "parameters": schema}
             fn["strict"] = True
+        else:
+            fn = {"name": name, "description": desc, "parameters": optional_form(schema)}
         return {"type": "function", "function": fn}
 
 
@@ -127,6 +129,47 @@ def create_llm_client(settings: RuntimeSettings) -> OpenAICompatClient:
         timeout_seconds=settings.llm_timeout_seconds,
         strict_tools=settings.llm_strict_tools,
     )
+
+
+def optional_form(schema: Any) -> Any:
+    """不用严格模式时，把"必填 + 可为 null"的可选字段改回普通写法：不必填、类型里去掉 null。
+
+    严格模式要求所有字段都列为必填，可选字段只能写成可为 null（`graph/tools.py`），模型就会在参数里
+    写出大量 null。不支持严格模式的服务商没必要这么写；而且有的网关（实测腾讯 tokenhub 转接的
+    hy4-preview、mimo-v2.6-pro）遇到参数里的第一个 null 就把 JSON 截断，整个工具调用无法解析。
+    改成可省略后模型直接不写这些字段，调用方本来就会先去掉 null 再使用，语义不变。
+    """
+    if not isinstance(schema, dict):
+        return schema
+    out: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key == "properties" and isinstance(value, dict):
+            out[key] = {name: optional_form(sub) for name, sub in value.items()}
+        elif key == "items":
+            out[key] = optional_form(value)
+        elif key in ("anyOf", "oneOf", "allOf") and isinstance(value, list):
+            out[key] = [optional_form(sub) for sub in value]
+        else:
+            out[key] = value
+    t = out.get("type")
+    if isinstance(t, list) and "null" in t:
+        rest = [x for x in t if x != "null"]
+        out["type"] = rest[0] if len(rest) == 1 else rest
+    enum = out.get("enum")
+    if isinstance(enum, list) and None in enum:
+        out["enum"] = [e for e in enum if e is not None]
+    props, required = schema.get("properties"), schema.get("required")
+    if isinstance(props, dict) and isinstance(required, list):
+        out["required"] = [k for k in required if not _nullable(props.get(k))]
+    return out
+
+
+def _nullable(schema: Any) -> bool:
+    if not isinstance(schema, dict):
+        return False
+    t = schema.get("type")
+    enum = schema.get("enum")
+    return (isinstance(t, list) and "null" in t) or (isinstance(enum, list) and None in enum)
 
 
 def _tool_choice(choice: str) -> Any:

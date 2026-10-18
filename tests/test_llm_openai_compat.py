@@ -1,9 +1,12 @@
 import json
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 import pytest
 
+from aurix_agent.graph.tools import build_tools
+from aurix_agent.ingress.extract import NumberKind
 from aurix_agent.llm import (
     LLMError,
     LLMRequest,
@@ -13,6 +16,8 @@ from aurix_agent.llm import (
     ToolSpec,
     create_llm_client,
 )
+from aurix_agent.refs import RefSource, RefVault
+from aurix_common.clock import FixedClock
 from aurix_common.config import ExecutorSettings, RuntimeSettings
 
 KEY = "sk-test-0123456789abcdef"
@@ -97,6 +102,72 @@ async def test_strict_can_be_disabled_and_tool_choice_by_name() -> None:
     )
     assert "strict" not in seen["tools"][0]["function"]
     assert seen["tool_choice"] == {"type": "function", "function": {"name": "list_payees"}}
+
+
+def _real_tools() -> list[ToolSpec]:
+    """线上每轮实际给大模型的工具（含 submit_plan 的 anyOf 节点与动态引用枚举）。"""
+    vault = RefVault(FixedClock(datetime(2026, 10, 12, tzinfo=UTC)))
+    vault.add(NumberKind.ACCOUNT, "6217000040003456", RefSource.USER, turn=1)
+    return build_tools(vault, allow_write=True, reservations=["rsv_001"])
+
+
+async def _sent_tools(strict_tools: bool) -> list[dict[str, Any]]:
+    seen: dict[str, Any] = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.update(json.loads(req.content))
+        return ok({"content": "x"})
+
+    await client(handler, strict_tools=strict_tools).complete(
+        LLMRequest(messages=[Message(role="user", content="hi")], tools=_real_tools())
+    )
+    tools: list[dict[str, Any]] = seen["tools"]
+    return tools
+
+
+def _walk(schema: Any) -> list[dict[str, Any]]:
+    if isinstance(schema, list):
+        return [x for s in schema for x in _walk(s)]
+    if not isinstance(schema, dict):
+        return []
+    return [schema, *(x for v in schema.values() for x in _walk(v))]
+
+
+async def test_non_strict_tools_drop_nulls_and_make_optional_fields_omittable() -> None:
+    """不用严格模式时参数里不该出现 null：有的网关遇到 null 会把工具参数 JSON 截断。"""
+    tools = {t["function"]["name"]: t["function"]["parameters"] for t in await _sent_tools(False)}
+    for name, params in tools.items():
+        for node in _walk(params):
+            t = node.get("type")
+            assert t != "null" and not (isinstance(t, list) and "null" in t), name
+            assert None not in node.get("enum", []), name
+    # 只读工具：必填的仍必填，可选的不再列为必填
+    txn = tools["list_transactions"]
+    assert txn["required"] == ["account_id"]
+    assert txn["properties"]["limit"]["type"] == "integer"
+    # 计划节点：tool / args / id / depends_on 仍必填，when、for_each、fund_from 等可省略
+    branch = next(
+        b
+        for b in tools["submit_plan"]["properties"]["nodes"]["items"]["anyOf"]
+        if b["properties"]["tool"]["enum"] == ["prepare_transfer"]
+    )
+    assert set(branch["required"]) == {"id", "tool", "args", "depends_on"}
+    assert branch["properties"]["fund_from"] == {
+        "type": "string",
+        "enum": ["rsv_001"],
+        "description": branch["properties"]["fund_from"]["description"],
+    }
+    args = branch["properties"]["args"]
+    assert set(args["required"]) == {"amount", "from_account_id"}
+    assert args["properties"]["payee_account_ref"]["enum"] == ["sec_acct_01"]
+
+
+async def test_strict_tools_keep_strict_form() -> None:
+    sent = await _sent_tools(True)
+    original = {t.name: t.input_schema for t in _real_tools()}
+    for t in sent:
+        assert t["function"]["strict"] is True
+        assert t["function"]["parameters"] == original[t["function"]["name"]]
 
 
 async def test_parses_tool_calls() -> None:
