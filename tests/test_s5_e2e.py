@@ -114,6 +114,37 @@ async def test_integer_arg_as_string_still_queries() -> None:
         assert a.v1_calls("/transactions") == 1
 
 
+async def test_null_string_filters_are_dropped() -> None:
+    """实测（通义严格模式、GLM）：可选过滤条件写成 "null"，原样到银行查不到流水，模型反复重试。"""
+    async with agent_harness() as a:
+        a.script(
+            [
+                C(
+                    "list_transactions",
+                    account_id="acc_001",
+                    **{"from": "2026-10-01", "to": "2026-10-12"},
+                    direction="out",
+                    category="null",
+                    counterparty="null",
+                    keyword="null",
+                    limit="null",
+                ),
+                C("reply", text="这个月有 3 笔支出。"),
+            ]
+        )
+        r = await a.say("这个月的支出有哪些")
+        assert r.text == "这个月有 3 笔支出。"
+        a.llm.assert_exhausted()
+        assert a.v1_calls("/transactions") == 1
+        content = a.llm.requests[1].messages[-1].content or ""
+        result = json.loads(content[content.index(">") + 1 : content.rindex("<")])
+        assert len(result["items"]) == 3
+        calls = [x["data"] for x in a.audit.records() if x["event"] == "tool_call"]
+        tx = next(c for c in calls if c.get("tool") == "list_transactions")
+        assert not tx.get("error")
+        assert not {"category", "counterparty", "keyword", "limit"} & set(tx.get("args", {}))
+
+
 async def test_rewrite_can_hand_back_text_through_reply() -> None:
     """复测（KIMI）：重写时先补算，再经 reply 交回改好的文字；之前 reply 没提供，整段重写作废。"""
     async with agent_harness() as a:

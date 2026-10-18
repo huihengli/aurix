@@ -15,6 +15,8 @@ from aurix_agent.graph.tools import (
     READ_TOOLS,
     build_tools,
     coerce_ints,
+    drop_null_strings,
+    read_tool_spec,
     strip_nulls,
     submit_plan_spec,
 )
@@ -123,6 +125,52 @@ def test_strip_nulls() -> None:
         "b": {"d": 1},
         "e": [{}],
     }
+
+
+def test_null_strings_dropped_only_for_optional_fields() -> None:
+    """实测（通义严格模式、GLM）：没填的可选参数写成字符串 "null"，原样到银行就成了过滤条件。"""
+    spec = read_tool_spec("list_transactions", _vault())
+    assert spec is not None
+    raw = {
+        "account_id": "acc_001",
+        "category": "null",
+        "counterparty": " NULL ",
+        "keyword": "Null",
+        "limit": "null",
+        "direction": "out",
+    }
+    assert drop_null_strings(spec, raw) == {"account_id": "acc_001", "direction": "out"}
+    # 必填字段写成 "null" 不删，交给正常校验报错
+    assert drop_null_strings(spec, {"account_id": "null"}) == {"account_id": "null"}
+    # 只认整个值是 null：含 null 的真实文字、非字符串都不动
+    for keep in ("nullable", "null 咖啡", "", 0, False):
+        assert drop_null_strings(spec, {"keyword": keep}) == {"keyword": keep}
+
+
+def test_null_strings_in_plan_nodes() -> None:
+    vault = _vault()
+    spec = submit_plan_spec(vault, [])
+    node = {
+        "id": "n1",
+        "tool": "prepare_transfer",
+        "args": {"from_account_id": "acc_001", "amount": "null", "memo": "null"},
+        "depends_on": [],
+        "when": "null",
+        "rationale": "NULL",
+    }
+    got = drop_null_strings(spec, {"goal": "转账", "nodes": [node, "bad", {"tool": "nope"}]})
+    n1 = got["nodes"][0]
+    # 可选的 memo、when、rationale 去掉；必填的 amount 留给校验器拒绝
+    assert n1 == {
+        "id": "n1",
+        "tool": "prepare_transfer",
+        "args": {"from_account_id": "acc_001", "amount": "null"},
+        "depends_on": [],
+    }
+    # 认不出的节点原样交给校验器
+    assert got["nodes"][1:] == ["bad", {"tool": "nope"}]
+    # 必填的 goal 不删
+    assert drop_null_strings(spec, {"goal": "null", "nodes": []})["goal"] == "null"
 
 
 # ---------------- 数字溯源与状态词 ----------------
