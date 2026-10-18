@@ -12,6 +12,7 @@ from decimal import Decimal
 
 from agent_harness import AgentHarness, agent_harness
 from aurix_agent.audit import verify_records
+from aurix_agent.compose.templates import GROUNDING_FALLBACK
 from aurix_agent.graph import PlanStatus
 from aurix_agent.llm import LLMRequest, LLMResponse, Message
 from aurix_agent.llm.fake import FakeLLM
@@ -328,6 +329,46 @@ async def test_echoed_system_text_reruns_the_turn_and_the_transfer_happens() -> 
         assert "submit_plan" in {t.name for t in rerun.tools}
         reruns = [x for x in a.audit.records() if x["event"] == "reply" and "rerun" in x["data"]]
         assert len(reruns) == 1
+
+
+def _fallback_turn() -> list[LLMResponse]:
+    """一轮以兜底文案结束：编造余额、重写仍编造。"""
+    return [C("reply", text="你的余额是 99999.00 元。"), T("你的余额还是 88888.00 元。")]
+
+
+async def test_echoed_fallback_text_reruns_the_turn() -> None:
+    """复测（KIMI）：上一轮落到兜底文案，用户回"1"，模型不调工具、原样照抄兜底文案。"""
+    async with agent_harness() as a:
+        a.script(_fallback_turn())
+        first = await a.say("我还有多少钱")
+        assert first.text == GROUNDING_FALLBACK
+        a.script([T(GROUNDING_FALLBACK), C("ask_user", question="请问你想查哪个账户？")])
+        r = await a.say("1")
+        assert r.kind == "ask" and r.text == "请问你想查哪个账户？"
+        assert "## 系统校验" in (a.llm.requests[-1].system or "")
+        reruns = [
+            x["data"] for x in a.audit.records() if x["event"] == "reply" and "rerun" in x["data"]
+        ]
+        assert reruns == [{"rerun": ["与之前的回复完全相同"]}]
+
+
+async def test_repeating_the_previous_reply_reruns_and_still_echoing_falls_back() -> None:
+    async with agent_harness() as a:
+        a.script([C("ask_user", question="请问要从哪个账户转出？")])
+        await a.say("给李四转100")
+        a.script([T("请问要从哪个账户转出？"), T("请问 要从哪个账户转出？")])
+        r = await a.say("1")
+        assert r.text == GROUNDING_FALLBACK
+        retries = [x["data"] for x in a.audit.records() if x["event"] == "reply"]
+        assert {"grounding_retry": "ECHO"} in retries
+
+
+async def test_short_repeated_replies_are_not_echoes() -> None:
+    async with agent_harness() as a:
+        a.script([T("好的，明白。"), T("好的，明白。")])
+        await a.say("我先看看")
+        r = await a.say("再看看")
+        assert r.text == "好的，明白。" and len(a.llm.requests) == 2
 
 
 async def test_no_rerun_for_honest_replies() -> None:

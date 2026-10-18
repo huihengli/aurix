@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import secrets
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -36,13 +37,16 @@ from aurix_agent.compose.templates import (
     GROUNDING_FALLBACK,
     HANDOFF_TEXT,
     INTERRUPTED_TEXT,
+    LLM_DOWN_TEXT,
     LOCKED_TEXT,
+    LOOP_EXHAUSTED_TEXT,
     PLAN_CANCELLED_TEXT,
     UNLOCK_HINT,
     node_line,
     plan_header,
 )
 from aurix_agent.confirm_client import ConfirmClient
+from aurix_agent.graph.context import RECENT_TURNS
 from aurix_agent.graph.gateway import ToolGateway
 from aurix_agent.graph.loop import AgentLoop, LoopResult, PlanCheck
 from aurix_agent.graph.persist import SessionStore, restore_session
@@ -258,15 +262,21 @@ class Session:
             allow_write = not st.plan_busy()
             evidence = self._evidence(ing.text)
             result = await self.loop.run(ing.text, allow_write=allow_write, evidence=evidence)
-            claims = claim_issues(result.text) if result.kind in ("reply", "ask") else []
-            if claims and allow_write:
-                # 没调用 submit_plan 却声称已提交、或照抄系统记录：只改文字救不回来（用户要办的事
-                # 仍没办），带着校验意见、给全部工具重跑一次本轮
-                self.audit.append(AuditEvent.REPLY, {"rerun": [i.describe() for i in claims]})
+            texty = result.kind in ("reply", "ask")
+            claims = claim_issues(result.text) if texty and allow_write else []
+            echo = texty and self._echo(result.text)
+            if claims or echo:
+                # 没调用 submit_plan 却声称已提交、照抄系统记录、或原样重复之前的回复：只改文字
+                # 救不回来（用户要办的事仍没办），带着校验意见、给全部工具重跑一次本轮
+                why = [i.describe() for i in claims] + (["与之前的回复完全相同"] if echo else [])
+                self.audit.append(AuditEvent.REPLY, {"rerun": why})
                 evidence = self._evidence(ing.text)
                 result = await self.loop.run(
                     ing.text, allow_write=allow_write, evidence=evidence, note=RERUN_NOTE
                 )
+                if result.kind in ("reply", "ask") and self._echo(result.text):
+                    self.audit.append(AuditEvent.REPLY, {"grounding_retry": "ECHO"})
+                    return self._finish_turn(ing.text, GROUNDING_FALLBACK, trace, "reply", notices)
             if result.kind == "plan" and result.validated is not None:
                 run = PlanRun(result.validated, trace_id=trace, turn=st.turn, user_text=ing.text)
                 st.active_run = run
@@ -469,6 +479,20 @@ class Session:
             AuditEvent.REPLY, {"grounding_retry": [i.describe() for i in again], "draft": retry}
         )
         return GROUNDING_FALLBACK
+
+    def _echo(self, text: str) -> bool:
+        """回复是否原样重复了最近的某条回复或系统固定文案。
+
+        实测 KIMI 在用户只回"1"、"我已经授权了…"这类短句时，不调用工具、照抄上一条助手消息：
+        模板结果、系统记录、兜底文案都被照抄过（兜底文案没有数字、没有声称，校验拦不住）。
+        """
+        norm = _squash(text)
+        if len(norm) < ECHO_MIN_CHARS:
+            return False
+        recent = [t.assistant for t in self.state.history[-RECENT_TURNS:] if t.plan is None]
+        return any(norm == _squash(prev) for prev in recent) or any(
+            _squash(fixed) in norm for fixed in FIXED_REPLIES
+        )
 
     def _options(self, options: list[str], evidence: Evidence) -> list[str]:
         """`ask_user` 的选项按钮同样是大模型写的：逐个做数字溯源与引用渲染，通不过的丢掉。"""
@@ -689,8 +713,19 @@ def _anchor_line(anchor: Mapping[str, Any]) -> str:
     return f"审计锚点：执行器公钥指纹 {key}…，检查点 {cp}…（可在审计回放页核对）"
 
 
+# 不比较太短的回复（"好的。"之类重复是正常的）
+ECHO_MIN_CHARS = 8
+# 系统固定文案：大模型的回复里不该原样出现
+FIXED_REPLIES = (GROUNDING_FALLBACK, LOOP_EXHAUSTED_TEXT, LLM_DOWN_TEXT)
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"\s+", "", text)
+
+
 RERUN_NOTE = (
-    "你上一次的回答没有调用任何工具，却声称已经提交、发起了操作，或照抄了系统记录。"
+    "你上一次的回答没有调用任何工具，却声称已经提交、发起了操作，或照抄了系统记录、"
+    "之前的回复或系统提示语。请根据用户这一句话重新处理。"
     "用户要办理业务时必须调用 submit_plan 提交计划（确认框由系统弹出，你不需要也不能确认）；"
     "不需要办理时就如实回答。不要说已提交、已发起，也不要输出系统记录。"
 )
