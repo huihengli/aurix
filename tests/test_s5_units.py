@@ -540,3 +540,33 @@ def test_per_entity_counts_are_evidence() -> None:
     assert [i.kind for i in check_reply("共 15 笔", ev, success_allowed=False)] == [
         "unsourced_number"
     ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "活期账户（尾号1001）可用 50800.00 元，今日已转出 0.00 元。",  # 照抄余额接口的统计字段
+        "本月已支付 3,200.00 元",
+        "今天已转账：200.00 元",
+        "这个月已转出 ￥1,700.04",
+    ],
+)
+def test_time_scoped_statistics_are_not_success_claims(text: str) -> None:
+    """复测（千问、DeepSeek）：照抄"今日已转出 0.00 元"被当成声称办成，整段查询回答被拦。"""
+    issues = check_reply(text, Evidence(), success_allowed=False)
+    assert "success_word" not in {i.kind for i in issues}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "今日已转出给李四 200 元",  # 后面不是金额：声称
+        "已转出 200 元",  # 没有时间范围：声称
+        "好的，已转账。",
+        "今天已经转过去了",
+        "今天已冻结 1 张卡",  # 只放过转出 / 支付类统计
+    ],
+)
+def test_real_success_claims_are_still_flagged(text: str) -> None:
+    issues = check_reply(text, Evidence(), success_allowed=False)
+    assert "success_word" in {i.kind for i in issues}
