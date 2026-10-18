@@ -110,8 +110,13 @@ class AgentLoop:
         self.audit.append(AuditEvent.LLM_CALL, {"error": "LLM_UNAVAILABLE"})
         return None
 
-    async def run(self, user_text: str, *, allow_write: bool, evidence: Evidence) -> LoopResult:
+    async def run(
+        self, user_text: str, *, allow_write: bool, evidence: Evidence, note: str | None = None
+    ) -> LoopResult:
+        """`note`：重跑本轮时附在系统提示末尾的校验意见。"""
         system = system_message(self.state, allow_write=allow_write)
+        if note:
+            system = f"{system}\n\n## 系统校验\n{note}"
         tools = build_tools(
             self.state.vault,
             allow_write=allow_write,

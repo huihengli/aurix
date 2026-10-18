@@ -29,7 +29,7 @@ from typing import Any
 from aurix_agent.audit import AuditEvent, AuditLog, current_trace_id, new_trace_id, trace_scope
 from aurix_agent.audit.witness import AuditWitness
 from aurix_agent.bank import BankClient, BankError
-from aurix_agent.compose.grounding import Evidence, check_reply, feedback
+from aurix_agent.compose.grounding import Evidence, check_reply, claim_issues, feedback
 from aurix_agent.compose.templates import (
     AUTH_TEXT,
     FRAUD_TICKET_TEXT,
@@ -255,10 +255,18 @@ class Session:
             if route is Route.CONTINUE and run is not None:
                 return _PlanStart(run, notices, ing.text)
 
+            allow_write = not st.plan_busy()
             evidence = self._evidence(ing.text)
-            result = await self.loop.run(
-                ing.text, allow_write=not st.plan_busy(), evidence=evidence
-            )
+            result = await self.loop.run(ing.text, allow_write=allow_write, evidence=evidence)
+            claims = claim_issues(result.text) if result.kind in ("reply", "ask") else []
+            if claims and allow_write:
+                # 没调用 submit_plan 却声称已提交、或照抄系统记录：只改文字救不回来（用户要办的事
+                # 仍没办），带着校验意见、给全部工具重跑一次本轮
+                self.audit.append(AuditEvent.REPLY, {"rerun": [i.describe() for i in claims]})
+                evidence = self._evidence(ing.text)
+                result = await self.loop.run(
+                    ing.text, allow_write=allow_write, evidence=evidence, note=RERUN_NOTE
+                )
             if result.kind == "plan" and result.validated is not None:
                 run = PlanRun(result.validated, trace_id=trace, turn=st.turn, user_text=ing.text)
                 st.active_run = run
@@ -670,6 +678,13 @@ def _anchor_line(anchor: Mapping[str, Any]) -> str:
     key = str(anchor.get("executor_key_id") or "")[:16]
     cp = str(anchor.get("checkpoint_hash") or "")[:16]
     return f"审计锚点：执行器公钥指纹 {key}…，检查点 {cp}…（可在审计回放页核对）"
+
+
+RERUN_NOTE = (
+    "你上一次的回答没有调用任何工具，却声称已经提交、发起了操作，或照抄了系统记录。"
+    "用户要办理业务时必须调用 submit_plan 提交计划（确认框由系统弹出，你不需要也不能确认）；"
+    "不需要办理时就如实回答。不要说已提交、已发起，也不要输出系统记录。"
+)
 
 
 def _history_plan(run: PlanRun) -> dict[str, Any]:

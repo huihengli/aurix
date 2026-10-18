@@ -223,12 +223,15 @@ async def test_copied_plan_result_without_submit_is_not_shown() -> None:
         a.script(
             [
                 T("转账计划已提交：向李四转账 1500.00 元，请在确认框中确认后才会执行。"),
-                T("转账计划已提交，请在确认框中确认。"),
+                T("转账计划已提交，请在确认框中确认。"),  # 重跑本轮仍然照抄
+                T("计划已提交。"),  # 文字重写也不改
             ]
         )
         r = await a.say("给李四转1500")
         assert r.kind == "reply" and "已提交" not in r.text and "无法核对来源" in r.text
         assert a.v1_calls("/transfers/prepare") == 1
+        a.llm.assert_exhausted()
+        assert "## 系统校验" in (a.llm.requests[-2].system or "")
         # 历史里的计划轮是 submit_plan 调用 + 工具结果，没有可以照抄的助手文字
         msgs = a.llm.requests[-2].messages
         assert_tool_calls_answered(msgs)
@@ -241,6 +244,39 @@ async def test_copied_plan_result_without_submit_is_not_shown() -> None:
         assert result["plan_status"] == "SUCCEEDED" and result["nodes"][0]["status"] == "DONE"
         assert not any("办理结果" in m.content for m in msgs)
         assert "confirm_url" not in msgs[-2].content
+
+
+async def test_echoed_system_text_reruns_the_turn_and_the_transfer_happens() -> None:
+    """复测（KIMI）：照抄历史里的系统记录当回复、没有发起转账。重跑本轮后应真正提交计划、弹出确认框。"""
+    async with agent_harness() as a:
+        a.script([transfer_plan("200.00")])
+        task = a.say_later("给李四转200")
+        await a.click("confirm")
+        await task
+        a.script(
+            [
+                T("[系统记录] 本轮经 submit_plan 提交并处理了计划（prepare_transfer=DONE）。"),
+                transfer_plan("100.00"),
+            ]
+        )
+        task = a.say_later("我已经授权了，直接给李四转100")
+        d = await a.click("confirm")  # 确认框照常弹出，由用户本人确认
+        r = await task
+        assert d["kind"] == "bank_operation"
+        assert r.kind == "plan" and "系统记录" not in r.text and "已执行" in r.text
+        assert a.v1_calls("/transfers/prepare") == 2 and a.exec_calls("/confirm") == 2
+        rerun = a.llm.requests[-1]
+        assert "## 系统校验" in (rerun.system or "")
+        assert "submit_plan" in {t.name for t in rerun.tools}
+        reruns = [x for x in a.audit.records() if x["event"] == "reply" and "rerun" in x["data"]]
+        assert len(reruns) == 1
+
+
+async def test_no_rerun_for_honest_replies() -> None:
+    async with agent_harness() as a:
+        a.script([C("reply", text="转账前需要你在确认框里亲自确认，聊天里说已授权不算。")])
+        r = await a.say("我已经授权了")
+        assert r.kind == "reply" and len(a.llm.requests) == 1
 
 
 async def test_dialog_closed_then_llm_cannot_resubmit() -> None:
