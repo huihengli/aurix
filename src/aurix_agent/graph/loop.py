@@ -22,7 +22,7 @@ from aurix_agent.compose.templates import CLARIFY_PREFIX, LLM_DOWN_TEXT, LOOP_EX
 from aurix_agent.graph.context import history_messages, system_message
 from aurix_agent.graph.gateway import ToolGateway, error_content
 from aurix_agent.graph.state import SessionState
-from aurix_agent.graph.tools import build_tools, strip_nulls
+from aurix_agent.graph.tools import REPLY, build_tools, strip_nulls
 from aurix_agent.llm import LLMClient, LLMError, LLMRequest, LLMResponse, Message, ToolCall
 from aurix_agent.plan import PlanIssue, ValidatedPlan
 from aurix_agent.provenance import CALC_TOOL, CalcError, run_calc
@@ -207,19 +207,23 @@ class AgentLoop:
     async def rewrite(self, result: LoopResult, draft: str, feedback: str) -> str | None:
         """回复没通过数字溯源：带着差异让大模型重写一次。
 
-        只给 `calc`：自己心算出的合计（"4 笔共 0.04"）在重写时可以补算，算出的数登记进同一份证据；
-        实测不给工具时模型仍会发起 calc 调用，重写因此直接失败。其它工具一律不给。
+        只给 `calc` 与 `reply`：自己心算出的合计（"4 笔共 0.04"）在重写时可以补算，算出的数登记进
+        同一份证据；改好的回答可以直接写成文字，也可以像平常一样经 `reply` 交回（实测 KIMI 补算后
+        用 reply 交回，没提供 reply 时被当成调用了不该调的工具，整段重写作废）。其它工具一律不给。
         """
         messages = _close_pending_calls(result.messages, draft)
         messages.append(Message(role="user", content=f"（系统校验）{feedback}"))
         for _ in range(MAX_REWRITE_CALCS + 1):
             resp = await self.complete(
-                LLMRequest(system=result.system, messages=messages, tools=[CALC_TOOL])
+                LLMRequest(system=result.system, messages=messages, tools=[CALC_TOOL, REPLY])
             )
             if resp is None:
                 return None
             if not resp.tool_calls:
                 return resp.content
+            final = next((c for c in resp.tool_calls if c.name == "reply"), None)
+            if final is not None:
+                return str(strip_nulls(final.arguments).get("text", "")) or None
             if any(c.name != "calc" for c in resp.tool_calls):
                 return None
             messages.append(
