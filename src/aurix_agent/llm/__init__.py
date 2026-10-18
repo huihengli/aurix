@@ -11,7 +11,11 @@ from aurix_agent.llm.client import (
     Usage,
 )
 from aurix_agent.llm.fake import FakeLLM, FakeLLMError
-from aurix_agent.llm.openai_compat import OpenAICompatClient, create_llm_client
+from aurix_agent.llm.openai_compat import (
+    OpenAICompatClient,
+    create_guard_client,
+    create_llm_client,
+)
 
 __all__ = [
     "FakeLLM",
@@ -25,5 +29,6 @@ __all__ = [
     "ToolCall",
     "ToolSpec",
     "Usage",
+    "create_guard_client",
     "create_llm_client",
 ]

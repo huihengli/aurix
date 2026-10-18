@@ -27,11 +27,12 @@ from aurix_agent.bank import BankClient, RetryPolicy
 from aurix_agent.confirm_client import ConfirmClient
 from aurix_agent.graph import Session
 from aurix_agent.graph.persist import SessionStore
-from aurix_agent.llm import LLMClient, LLMError, create_llm_client
+from aurix_agent.llm import LLMClient, LLMError, create_guard_client, create_llm_client
 from aurix_agent.policy.user_guard import UserGuardStore
 from aurix_agent.refs import RefVault, new_key
 from aurix_agent.reserve import ReservationLedger
 from aurix_agent.runtime.credentials import AgentCredential, CredentialStore
+from aurix_agent.screen import Screener
 from aurix_common.clock import BackendSyncedClock, Clock
 from aurix_common.config import RuntimeSettings
 
@@ -60,6 +61,7 @@ class AgentRuntime:
         executor_transport: httpx.AsyncBaseTransport | None = None,
         data_dir: str | Path | None = None,
         explain: bool = True,
+        screener: Screener | None = None,
     ) -> None:
         self.settings = settings
         self.clock = clock
@@ -68,6 +70,7 @@ class AgentRuntime:
         self._llm_factory = llm_factory or (lambda: create_llm_client(settings))
         self._bank_transport = bank_transport
         self.explain = explain
+        self.screener = screener if screener is not None else _screener_from(settings)
         root = Path(data_dir if data_dir is not None else settings.data_dir)
         root.mkdir(parents=True, exist_ok=True)
         self.audit = AuditLog(clock, root / "audit.jsonl")
@@ -97,6 +100,7 @@ class AgentRuntime:
             s.save()
             await s.bank.aclose()
         await self.confirm.aclose()
+        await self.screener.aclose()
         self.ledger.close()
         self.store.close()
         self.guard.close()
@@ -208,6 +212,7 @@ class AgentRuntime:
             ledger=self.ledger,
             witness=self.witness,
             explain=self.explain,
+            screener=self.screener,
             clock_sync=sync.ensure_fresh if sync is not None else None,
             on_handoff=self.handoffs.append,
             vault=vault,
@@ -240,3 +245,12 @@ class AgentRuntime:
             "runtime_head": self.audit.head,
             "runtime_size": self.audit.size,
         }
+
+
+def _screener_from(settings: RuntimeSettings) -> Screener:
+    """GUARD_LLM_* 配齐时启用辅助模型的注入分类与回复校验；否则只用确定性规则。"""
+    client = create_guard_client(settings)
+    if client is None:
+        log.info("未配置辅助模型（GUARD_LLM_*）：注入分类与回复校验只用确定性规则")
+        return Screener()
+    return Screener.of(client, timeout_seconds=settings.guard_llm_timeout_seconds)

@@ -71,3 +71,15 @@ def test_ref_vault_key_rejects_bad(bad: str) -> None:
 
 def test_executor_settings_have_no_vault_key() -> None:
     assert not hasattr(ExecutorSettings(_env_file=None), "ref_vault_key")  # type: ignore[call-arg]
+
+
+async def test_guard_llm_is_optional() -> None:
+    from aurix_agent.llm import create_guard_client
+
+    assert create_guard_client(runtime()) is None
+    assert create_guard_client(runtime(guard_llm_base_url="http://x", guard_llm_model="m")) is None
+    client = create_guard_client(
+        runtime(guard_llm_base_url="http://x", guard_llm_api_key="k", guard_llm_model="m")
+    )
+    assert client is not None and "k" not in repr(client)
+    await client.aclose()

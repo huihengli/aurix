@@ -35,6 +35,8 @@ class Candidate:
     model: str = ""
     price_in: Decimal | None = None
     price_out: Decimal | None = None
+    # 远程候选的客户端（辅助模型评测 `evals.guard` 直接用它，不经 make_llm）
+    client: OpenAICompatClient | None = None
     _clients: list[OpenAICompatClient] = field(default_factory=list, repr=False)
 
     def cost(self, input_tokens: int, output_tokens: int) -> Decimal | None:
@@ -75,7 +77,7 @@ def _remote(
         strict_tools=strict,
     )
     # 所有用例共用一个客户端（连接池）；每条用例另包一层记录器
-    return Candidate(name, lambda _case: client, model=model, _clients=[client])
+    return Candidate(name, lambda _case: client, model=model, client=client, _clients=[client])
 
 
 def load_candidate(name: str, env_file: Path = Path(".env")) -> Candidate:

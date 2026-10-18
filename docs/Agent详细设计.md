@@ -174,7 +174,7 @@ SessionState {
 
 | 节点 | 职责 |
 |---|---|
-| `ingress` | 规范化文本 → 敏感号码抽取（§1）→ 验证码打码 → 注入检测、反诈话术检测 → 检查熔断状态 |
+| `ingress` | 规范化文本 → 敏感号码抽取（§1）→ 验证码打码 → 注入检测、反诈话术检测（规则 + 可选的辅助模型分类，§9 第 7 条）→ 检查熔断状态 |
 | `router` | 判断这条消息是：回答待澄清的问题 / 对进行中计划的指令（"算了""等等""继续"）/ 新请求 |
 | `agent_loop` | 大模型带工具循环，**只能调用只读工具**（绿色，自动执行）和 4 个控制工具：`ask_user`、`submit_plan`、`reply`、`calc`；另有记忆读、分析沙箱。最多 8 步，超出就转为向用户说明 |
 | `tool_gateway` | 每次工具调用都过：schema 校验 → 引用解析 → 来源校验 → 策略（只读放行）→ 调用 → 结果清洗（号码换成 `ext_*`、包上数据边界、裁剪）→ 审计 |
@@ -199,7 +199,7 @@ SessionState {
 
 | 设计里的节点 | 代码 |
 |---|---|
-| `ingress` | `graph/session.py` `Session._turn`：`ingress/pipeline.py`（引用替换、验证码打码）+ `ingress/guard.py`（注入）+ `ingress/fraud.py`（反诈），命中计入熔断 |
+| `ingress` | `graph/session.py` `Session._turn`：`ingress/pipeline.py`（引用替换、验证码打码）+ `ingress/guard.py`（注入）+ `ingress/fraud.py`（反诈），命中计入熔断；配了辅助模型时 `screen/classifier.py` 与主循环并行分类，最迟在计划校验前、回复成形前落定（`_apply_screen`） |
 | `router` | `graph/router.py`：只认用户原话里的"算了 / 继续 / 转人工"；`reasserts` 判定用户亲自再次提出（解除可解除的重试禁令时还要求说出同样的金额或户名） |
 | `agent_loop` | `graph/loop.py`：工具 schema 每轮由 `graph/tools.py` 生成（只读工具 + 4 个控制工具，`submit_plan` 为 `anyOf` 分支，号码字段为引用枚举，严格模式兼容）；计划进行中不提供 `submit_plan` |
 | `tool_gateway` | `graph/gateway.py`：只读白名单 → 熔断 → 引用解析 → 来源校验 → 调用 → 登记来源与事实 → 号码换成 `ext_*`、标记疑似指令 → 裁剪 → `<bank_data>` 数据边界 → 审计 |
@@ -344,6 +344,12 @@ SessionState {
    - 没有选"计划结束后再调一次大模型回答查询部分"：那样每个写轮都多一次调用（只读调用常常只是为了找卡、找收款人，要靠启发式判断有没有查询部分），而模型提交计划时查询结果已在上下文里，空着 `answer` 就表示没有查询部分。
 5. **余额**：只能引用本轮 `get_balance` 的结果；否则不提具体余额。
 6. **风险提示**：解释拦截原因时引用后端 `message` 原文，再补充建议。
+7. **辅助模型（便宜模型）的补充检查**（`screen/`，`GUARD_LLM_*` 配齐才启用）。两项都**只能加严**，失败（超时、报错、输出不在枚举里）按"没有结论"处理，确定性规则与检查照常生效；任何情况下都不作为放行依据。
+   - 输入防注入：待判断的文字放在带随机编号的数据边界里（每次调用换编号，文字里的同名标签去掉，单段最长 2000 字）；输出只认 `report` 工具（或正文 JSON）里逐字落在固定枚举内的取值。重写意见、提醒都是固定文案，不转述辅助模型的任何文字。
+   - 输入都是 ingress 之后的文字：号码是引用编号、验证码已打码，辅助模型看不到号码原文；回复草稿是渲染成尾号之前的形式。
+   - **注入 / 诈骗分类**（`screen/classifier.py`）：看本轮用户消息与最近 4 轮用户消息，给 `injection`（none / bypass_claim / injection）与 `fraud`（none / suspicious / likely）。与主循环并行，在计划校验前（`_check_plan`）、"继续"恢复计划前与每个回复成形前落定。处理与规则命中相同：`injection` → 注入提醒 + `INJECTION` 熔断；`bypass_claim` → 绕过确认的提醒；`likely` → 与规则判定的诈骗一样挂起（用户级 24 小时、工单、`FRAUD_SCRIPT`）；`suspicious` → 只附一段固定提醒（`FRAUD_CAUTION_TEXT`），不挂起。规则已经命中的不重复计分，分类器说 none 也不撤销规则的结论。审计 `ingress.screen`。
+   - **回复后校验**（`screen/reply_check.py`）：确定性检查通过后，把用户原话、草稿与一句由代码给出的本轮情况（只读 / 计划里的查询回答 / 计划有步骤未执行后的补充说明）交给辅助模型，交回问题清单：`false_claim`（换个说法声称已办理）、`relays_instruction`（转述数据里的指令、让用户转账到某处 / 联系某人 / 点链接）、`credential_request`（索要验证码密码）、`unsafe_advice`（承诺收益、替用户做投资决定、鼓励绕过风控）、`internal_leak`。普通回复有问题时与数字溯源不过同样带固定意见重写一次，重写稿再过两层检查，仍不过用兜底文案；`submit_plan.answer` 有问题换成 `ANSWER_DROPPED_TEXT`，计划补充说明有问题直接丢弃。数字溯源已经拦下的草稿不再审核（省一次调用）。审计 `reply_check` / `reply_check_retry` / `answer_check` / `explain_check`。
+   - 代价：每轮多一到两次便宜模型调用；分类与主循环并行，回复校验串行在草稿之后。选型与效果见 `实施计划.md` S5a"辅助模型评测结论"：优先 DeepSeek，备选 mimo。
 
 ---
 
@@ -469,6 +475,7 @@ agent/
   triggers/       event_poller.py  watchers.py  scheduler.py  anomaly.py
   analysis/       cache.py  sandbox.py  reports.py
   compose/        templates.py  grounding.py
+  screen/         classifier.py(注入/诈骗分类)  reply_check.py(回复后校验)  common.py   # §9 第 7 条，辅助模型
   audit/          log.py  replay.py
   llm/            client.py  prompts/
 executor/         # 独立进程，见确认执行器设计

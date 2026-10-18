@@ -133,6 +133,21 @@ def create_llm_client(settings: RuntimeSettings) -> OpenAICompatClient:
     )
 
 
+def create_guard_client(settings: RuntimeSettings) -> OpenAICompatClient | None:
+    """辅助模型（GUARD_LLM_*）；没配齐就返回 None，只用确定性规则。"""
+    base_url, model = settings.guard_llm_base_url, settings.guard_llm_model
+    api_key = settings.guard_llm_api_key.get_secret_value() if settings.guard_llm_api_key else ""
+    if not (base_url and api_key and model):
+        return None
+    return OpenAICompatClient(
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        timeout_seconds=settings.guard_llm_timeout_seconds,
+        strict_tools=settings.guard_llm_strict_tools,
+    )
+
+
 def optional_form(schema: Any) -> Any:
     """不用严格模式时，把"必填 + 可为 null"的可选字段改回普通写法：不必填、类型里去掉 null。
 
