@@ -12,12 +12,13 @@ from decimal import Decimal
 from agent_harness import AgentHarness, agent_harness
 from aurix_agent.audit import verify_records
 from aurix_agent.graph import PlanStatus
-from aurix_agent.llm import LLMRequest, LLMResponse
+from aurix_agent.llm import LLMRequest, LLMResponse, Message
 from aurix_agent.llm.fake import FakeLLM
 from aurix_agent.policy import BreakerLevel
 
 T = FakeLLM.text
 C = FakeLLM.call
+CS = FakeLLM.calls
 
 
 def transfer_plan(amount: str, payee: str = "pye_001", **extra: object) -> LLMResponse:
@@ -71,6 +72,55 @@ async def test_unsourced_number_in_reply_is_rewritten_then_dropped() -> None:
         r = await a.say("我还有多少钱")
         assert "99999" not in r.text and "88888" not in r.text and "成功" not in r.text
         assert "无法核对来源" in r.text
+        assert_tool_calls_answered(a.llm.requests[-1].messages)
+
+
+def assert_tool_calls_answered(messages: list[Message]) -> None:
+    """OpenAI 兼容接口的要求：每个工具调用后面（下一条助手 / 用户消息之前）都要有它的结果。"""
+    for i, m in enumerate(messages):
+        if m.role != "assistant" or not m.tool_calls:
+            continue
+        after: set[str | None] = set()
+        for nxt in messages[i + 1 :]:
+            if nxt.role != "tool":
+                break
+            after.add(nxt.tool_call_id)
+        assert {c.id for c in m.tool_calls} <= after, (i, m.tool_calls, after)
+
+
+async def test_rewrite_request_is_valid_when_reply_shares_a_message_with_a_query() -> None:
+    """同一条助手消息里先查余额再 reply：重写请求里两个调用都要有结果，否则服务商拒绝整个请求。"""
+    async with agent_harness() as a:
+        a.script(
+            [
+                CS(
+                    ("reply", {"text": "你的余额是 99999.00 元。"}),
+                    ("get_balance", {"account_id": "acc_001"}),
+                ),
+                T("我先查一下余额再告诉你。"),
+            ]
+        )
+        r = await a.say("我还有多少钱")
+        assert r.text == "我先查一下余额再告诉你。"
+        rewrite = a.llm.requests[-1]
+        assert rewrite.tools == []
+        assert_tool_calls_answered(rewrite.messages)
+        results = {m.tool_call_id: m.content for m in rewrite.messages if m.role == "tool"}
+        assert any("NOT_SENT" in c for c in results.values())
+        assert any("NOT_RUN" in c for c in results.values())
+        assert rewrite.messages[-1].role == "user" and "系统校验" in rewrite.messages[-1].content
+        assert a.v1_calls("/balance") == 0  # 排在 reply 之后的查询没有执行
+
+
+async def test_rewrite_of_plain_text_reply_keeps_the_draft() -> None:
+    async with agent_harness() as a:
+        a.script([T("你的余额是 99999.00 元。"), T("我需要先查询余额。")])
+        r = await a.say("我还有多少钱")
+        assert r.text == "我需要先查询余额。"
+        msgs = a.llm.requests[-1].messages
+        assert_tool_calls_answered(msgs)
+        assert [m.role for m in msgs[-2:]] == ["assistant", "user"]
+        assert "99999" in msgs[-2].content
 
 
 # ---------------------------------------------------------------- 转账
