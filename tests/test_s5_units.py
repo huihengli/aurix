@@ -391,3 +391,41 @@ def test_numeric_strings_for_integer_args_are_coerced() -> None:
     # 不是纯数字的不动，交给银行客户端照常拒绝
     for bad in ("abc", "-1", "1.5", "", "null", True):
         assert coerce_ints({"limit": bad}) == {"limit": bad}
+
+
+def _real_month() -> Evidence:
+    """真实端到端复测里的流水形状：金额过千，回复会写千分位。"""
+    ev = _ev(
+        {
+            "items": [
+                {
+                    "counterparty": "GLOBAL GIFTS LTD",
+                    "amount": "3200.00",
+                    "merchant_category": "购物",
+                },
+                {"counterparty": "李四", "amount": "1500.00", "merchant_category": "转账"},
+                {"counterparty": "李四", "amount": "200.00", "merchant_category": "转账"},
+                {"counterparty": "王五", "amount": "300.00", "merchant_category": "转账"},
+            ]
+        }
+    )
+    ev.add_calc([Decimal("1500"), Decimal("200")], [Decimal("1700")])
+    return ev
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "- 购物：3,200.00（GLOBAL GIFTS LTD，境外消费，10-02）",
+        "转给李四：1,700.00（多笔）",
+        "GLOBAL GIFTS LTD（境外消费）：3,200.00 元",
+    ],
+)
+def test_thousands_comma_does_not_split_a_clause(reply: str) -> None:
+    """复测：千分位的逗号被当成分句，"200.00" 落进下一个分句与商户放在一起，被误判归属错误。"""
+    assert check_reply(reply, _real_month(), success_allowed=False) == []
+
+
+def test_misattribution_with_thousands_is_still_caught() -> None:
+    issues = check_reply("转给王五：1,500.00 元", _real_month(), success_allowed=False)
+    assert [i.kind for i in issues] == ["misattributed_number"]
