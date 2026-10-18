@@ -429,3 +429,18 @@ def test_thousands_comma_does_not_split_a_clause(reply: str) -> None:
 def test_misattribution_with_thousands_is_still_caught() -> None:
     issues = check_reply("转给王五：1,500.00 元", _real_month(), success_allowed=False)
     assert [i.kind for i in issues] == ["misattributed_number"]
+
+
+def test_per_entity_counts_are_evidence() -> None:
+    """复测：模型按对象数出"转给李四 14 笔"，之前只认列表总长和 ≤12 的小整数。"""
+    items = [{"counterparty": "李四", "amount": "200.00"}] * 14 + [
+        {"counterparty": "王五", "amount": "300.00"}
+    ] * 13
+    ev = _ev({"items": items})
+    assert check_reply("转给李四 14 笔，转给王五 13 笔", ev, success_allowed=False) == []
+    # 笔数也按对象归属：把李四的笔数说成王五的照样拦
+    issues = check_reply("转给王五 14 笔", ev, success_allowed=False)
+    assert [i.kind for i in issues] == ["misattributed_number"]
+    assert [i.kind for i in check_reply("共 15 笔", ev, success_allowed=False)] == [
+        "unsourced_number"
+    ]

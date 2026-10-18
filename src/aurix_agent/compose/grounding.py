@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -159,8 +160,25 @@ class Evidence:
                 self.add_data(v)
         elif isinstance(data, list | tuple):
             self.numbers.add(Decimal(len(data)))
+            self._add_counts(data)
             for v in data:
                 self.add_data(v)
+
+    def _add_counts(self, items: Iterable[Any]) -> None:
+        """列表里每个对象出现了几条（"转给李四 14 笔""电影院两笔"）：笔数归属于该对象。
+
+        之前只认列表总长与 ≤12 的小整数，模型按对象数出来的笔数（实测"14 笔"）被判为无出处。
+        """
+        counts: Counter[str] = Counter(
+            v
+            for item in items
+            if isinstance(item, Mapping)
+            for k, v in item.items()
+            if k in ENTITY_KEYS and isinstance(v, str) and v.strip()
+        )
+        for value, n in counts.items():
+            self.numbers.add(Decimal(n))
+            self.records.append(_Record((value,), frozenset({Decimal(n)})))
 
     def add_calc(self, operands: Iterable[Decimal], results: Iterable[Decimal]) -> None:
         """登记一次 calc：结果可以引用，归属由输入决定（不显眼的小整数输入如人数不计）。"""
