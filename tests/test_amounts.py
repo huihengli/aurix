@@ -107,6 +107,17 @@ def test_parse_amount_always_two_places() -> None:
         ("最近7天花了多少", []),
         ("3分钟后提醒我", []),
         ("一起吃饭", []),
+        # 冒号后面的金额（S5a 实测中模型常这样列余额；用户也会这样说）
+        ("转账金额：200元", ["200"]),
+        ("余额: 50800 元", ["50800"]),
+        ("活期账户（尾号1001）：50,800.00 元", ["50800"]),
+        ("- **金额：1.00 元**", ["1"]),
+        ("尾号1001：50800 元", ["50800"]),
+        ("账户 acc_001：300 元", ["300"]),
+        # 时间里的冒号照旧排除
+        ("10:30 给李四转200", ["200"]),
+        ("明天 9：05 转 500", ["500"]),
+        ("20:05", []),
     ],
 )
 def test_extract_amounts(text: str, expected: list[str]) -> None:
@@ -126,6 +137,15 @@ def test_sources_user_calc_tool() -> None:
     assert src.check("33.33")[0].origin is AmountOrigin.CALC
     assert src.check("50800")[0].origin is AmountOrigin.TOOL
     assert src.check("50800")[0].detail == "get_balance.available"
+
+
+def test_user_amount_after_colon_is_a_source() -> None:
+    """用户写"金额：200 元"，200 就是用户原话里的金额，扣款计划不应因来源校验被误拒。"""
+    src = AmountSources()
+    src.add_user_text("收款人：李四，金额：200元", turn=1)
+    assert src.check("200.00", debit=True)[0].origin is AmountOrigin.USER
+    with pytest.raises(AmountProvenanceError):
+        src.check("2000", debit=True)
 
 
 @pytest.mark.parametrize("amount", ["2600.00", "2499.99", "250", "abc", "0"])
