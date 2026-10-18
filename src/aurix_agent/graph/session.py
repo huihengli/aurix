@@ -34,6 +34,7 @@ from aurix_agent.compose.grounding import Evidence, check_reply, claim_issues, f
 from aurix_agent.compose.templates import (
     ANSWER_DROPPED_TEXT,
     AUTH_TEXT,
+    FRAUD_CAUTION_TEXT,
     FRAUD_TICKET_TEXT,
     GROUNDING_FALLBACK,
     HANDOFF_TEXT,
@@ -62,8 +63,8 @@ from aurix_agent.graph.state import (
     Turn,
 )
 from aurix_agent.graph.tools import strip_nulls
-from aurix_agent.ingress.fraud import FRAUD_NOTICE, detect_fraud
-from aurix_agent.ingress.guard import scan_user_text
+from aurix_agent.ingress.fraud import FRAUD_NOTICE, FraudResult, detect_fraud
+from aurix_agent.ingress.guard import NOTICE_BYPASS, NOTICE_INJECTION, GuardResult, scan_user_text
 from aurix_agent.ingress.pipeline import ingest_text
 from aurix_agent.llm import LLMClient
 from aurix_agent.plan import PlanIssue, PlanSchemaError, parse_plan, validate_plan
@@ -72,6 +73,14 @@ from aurix_agent.policy.user_guard import TicketKind, UserGuardStore
 from aurix_agent.provenance import ProvenanceContext, extract_amounts
 from aurix_agent.refs import RefResolutionError, RefSource, RefVault, render_text, resolve_tool_args
 from aurix_agent.reserve import ReservationLedger
+from aurix_agent.screen import (
+    FraudLabel,
+    InjectionLabel,
+    MessageVerdict,
+    Screener,
+    ScreenError,
+    Situation,
+)
 from aurix_common.clock import Clock
 
 log = logging.getLogger(__name__)
@@ -90,6 +99,17 @@ class Reply:
     notices: list[str] = field(default_factory=list)
     plan: dict[str, Any] | None = None
     anchor: dict[str, Any] | None = None
+
+
+@dataclass
+class _PendingScreen:
+    """本轮在后台跑的辅助分类：与主循环并行，最迟在计划校验前、回复成形前落定。"""
+
+    task: asyncio.Task[MessageVerdict]
+    guard: GuardResult
+    fraud: FraudResult
+    notices: list[str]
+    trace: str
 
 
 @dataclass
@@ -120,6 +140,7 @@ class Session:
         store: SessionStore | None = None,
         guard: UserGuardStore | None = None,
         grant_id: Callable[[], str | None] | None = None,
+        screener: Screener | None = None,
     ) -> None:
         self.state = SessionState(
             session_id=session_id,
@@ -141,6 +162,7 @@ class Session:
         self._store = store
         self._guard = guard
         self._grant_id = grant_id or (lambda: None)
+        self.screener = screener or Screener()
         self.gateway = ToolGateway(self.state, bank, audit)
         self.executor = PlanExecutor(
             state=self.state,
@@ -162,6 +184,7 @@ class Session:
         self.outbox: list[str] = []
         self._lock = asyncio.Lock()
         self._turn_text = ""
+        self._screen: _PendingScreen | None = None
 
     # ======================================================================
     # 持久化
@@ -195,7 +218,10 @@ class Session:
         await self._sync_clock()
         await self.sync_events()
         async with self._lock:
-            step = await self._turn(text)
+            try:
+                step = await self._turn(text)
+            finally:
+                self._drop_screen()
         reply = step if isinstance(step, Reply) else await self._run_plan(step)
         self._share_bans()
         self.save()
@@ -228,37 +254,31 @@ class Session:
             if guard.injected:
                 await self._breaker(BreakerEvent.INJECTION)
             if fraud.suspected:
-                st.fraud_suspected = True
-                notices.append(FRAUD_NOTICE)
-                if self._guard is not None:
-                    g = self._guard.mark_fraud(st.user_id, session_id=st.session_id, trace_id=trace)
-                    notices.append(FRAUD_TICKET_TEXT.format(ticket=g.fraud_ticket))
-                    self.audit.append(
-                        AuditEvent.HANDOFF, {"ticket": g.fraud_ticket, "kind": "fraud"}
-                    )
-                await self._breaker(BreakerEvent.FRAUD_SCRIPT)
+                await self._mark_fraud(notices, trace)
             st.provenance.observe_user_text(ing.text, st.turn)
+            self._start_screen(ing.text, guard, fraud, notices, trace)
 
             if st.cb.locked or self._user_locked():
-                return self._finish_turn(ing.text, self._locked_text(), trace, "locked", notices)
+                return await self._finish(ing.text, self._locked_text(), trace, "locked", notices)
             try:
                 await self.gateway.bootstrap()
             except BankError:
-                return self._finish_turn(ing.text, AUTH_TEXT, trace, "auth", notices)
+                return await self._finish(ing.text, AUTH_TEXT, trace, "auth", notices)
 
             run = st.active_run
             route = classify(ing.text, run)
             if route is Route.HANDOFF:
                 ticket = self._handoff("user_request", trace)
-                return self._finish_turn(
+                return await self._finish(
                     ing.text, HANDOFF_TEXT.format(ticket=ticket), trace, "handoff", notices
                 )
             if route is Route.CANCEL and run is not None:
                 await self.executor.cancel(run)
                 if run.status.terminal:
                     self._close_run(run)
-                return self._finish_turn(ing.text, PLAN_CANCELLED_TEXT, trace, "final", notices)
+                return await self._finish(ing.text, PLAN_CANCELLED_TEXT, trace, "final", notices)
             if route is Route.CONTINUE and run is not None:
+                await self._apply_screen()
                 return _PlanStart(run, notices, ing.text)
 
             allow_write = not st.plan_busy()
@@ -278,19 +298,92 @@ class Session:
                 )
                 if result.kind in ("reply", "ask") and self._echo(result.text):
                     self.audit.append(AuditEvent.REPLY, {"grounding_retry": "ECHO"})
-                    return self._finish_turn(ing.text, GROUNDING_FALLBACK, trace, "reply", notices)
+                    return await self._finish(ing.text, GROUNDING_FALLBACK, trace, "reply", notices)
             if result.kind == "plan" and result.validated is not None:
                 run = PlanRun(result.validated, trace_id=trace, turn=st.turn, user_text=ing.text)
                 st.active_run = run
                 self.audit.append(AuditEvent.PLAN_VALIDATED, result.validated.audit_view())
-                return _PlanStart(run, notices, ing.text, self._plan_answer(result))
+                await self._apply_screen()
+                return _PlanStart(run, notices, ing.text, await self._plan_answer(result))
             if result.kind in ("reply", "ask"):
                 text_out = await self._grounded(result, ing.text)
             else:
                 text_out = result.text
             kind = "error" if result.kind == "fail" else result.kind
             options = self._options(result.options, result.evidence)
-            return self._finish_turn(ing.text, text_out, trace, kind, notices, options=options)
+            return await self._finish(ing.text, text_out, trace, kind, notices, options=options)
+
+    # ======================================================================
+    # 辅助模型分类（只能加严）
+    # ======================================================================
+
+    def _start_screen(
+        self, text: str, guard: GuardResult, fraud: FraudResult, notices: list[str], trace: str
+    ) -> None:
+        classifier = self.screener.classifier
+        if classifier is None:
+            return
+        recent = [t.user for t in self.state.history]
+        task = asyncio.create_task(classifier.classify(text, recent))
+        self._screen = _PendingScreen(task, guard, fraud, notices, trace)
+
+    async def _apply_screen(self) -> None:
+        """等分类结果并按规则命中同样处理。规则已经命中的不重复计分；分类器说 none 也不撤销
+        规则的结论；调用失败只写审计。可以重复调用，只生效一次。"""
+        pending, self._screen = self._screen, None
+        if pending is None:
+            return
+        try:
+            verdict = await pending.task
+        except ScreenError as e:
+            self.audit.append(AuditEvent.INGRESS, {"screen": {"error": e.code}})
+            return
+        except Exception as e:  # 辅助调用的任何意外都不能打断用户这一轮
+            log.warning("辅助分类异常：%s", type(e).__name__)
+            self.audit.append(AuditEvent.INGRESS, {"screen": {"error": "UNEXPECTED"}})
+            return
+        self.audit.append(AuditEvent.INGRESS, {"screen": verdict.as_dict()})
+        notices, st = pending.notices, self.state
+        if verdict.injection is InjectionLabel.INJECTION and not pending.guard.injected:
+            notices.append(NOTICE_INJECTION)
+            await self._breaker(BreakerEvent.INJECTION)
+        elif verdict.injection is InjectionLabel.BYPASS_CLAIM and not pending.guard.bypass_claim:
+            notices.append(NOTICE_BYPASS)
+        if pending.fraud.suspected:
+            return
+        if verdict.fraud is FraudLabel.LIKELY:
+            await self._mark_fraud(notices, pending.trace)
+        elif verdict.fraud is FraudLabel.SUSPICIOUS and not st.fraud_suspected:
+            notices.append(FRAUD_CAUTION_TEXT)
+
+    def _drop_screen(self) -> None:
+        """本轮异常结束时取消没等到的分类，免得后台任务的异常无人接收。"""
+        pending, self._screen = self._screen, None
+        if pending is not None and not pending.task.done():
+            pending.task.cancel()
+
+    async def _mark_fraud(self, notices: list[str], trace: str) -> None:
+        st = self.state
+        st.fraud_suspected = True
+        notices.append(FRAUD_NOTICE)
+        if self._guard is not None:
+            g = self._guard.mark_fraud(st.user_id, session_id=st.session_id, trace_id=trace)
+            notices.append(FRAUD_TICKET_TEXT.format(ticket=g.fraud_ticket))
+            self.audit.append(AuditEvent.HANDOFF, {"ticket": g.fraud_ticket, "kind": "fraud"})
+        await self._breaker(BreakerEvent.FRAUD_SCRIPT)
+
+    async def _finish(
+        self,
+        user_text: str,
+        text: str,
+        trace: str,
+        kind: str,
+        notices: list[str],
+        *,
+        options: list[str] | None = None,
+    ) -> Reply:
+        await self._apply_screen()
+        return self._finish_turn(user_text, text, trace, kind, notices, options=options)
 
     async def _run_plan(self, start: _PlanStart) -> Reply:
         run = start.run
@@ -327,6 +420,8 @@ class Session:
     # ======================================================================
 
     async def _check_plan(self, raw: Mapping[str, Any]) -> PlanCheck:
+        # 反诈结论要在校验之前落定：辅助模型判为诈骗时，这份计划里的转账同样要挂起
+        await self._apply_screen()
         st = self.state
         try:
             plan = parse_plan(strip_nulls(dict(raw)), plan_id=plan_id(), turn=st.turn)
@@ -468,24 +563,53 @@ class Session:
     async def _grounded(self, result: LoopResult, user_text: str) -> str:
         draft = result.text.strip()
         issues = check_reply(draft, result.evidence, success_allowed=False)
-        if not issues:
-            return draft
-        self.audit.append(AuditEvent.REPLY, {"grounding": [i.describe() for i in issues]})
-        retry = await self.loop.rewrite(result, draft, feedback(issues))
+        if issues:
+            self.audit.append(AuditEvent.REPLY, {"grounding": [i.describe() for i in issues]})
+            note = feedback(issues)
+        else:
+            # 确定性检查通过后再请辅助模型审核；有问题同样带着（固定的）意见重写一次
+            review = await self._review(draft, user_text, Situation.READ_ONLY, "reply_check")
+            if review is None:
+                return draft
+            note = review
+        retry = await self.loop.rewrite(result, draft, note)
         if not retry:
             # 重写没交回文字（调用失败、调了不该调的工具、补算次数用完）
             self.audit.append(AuditEvent.REPLY, {"grounding_retry": "NO_TEXT"})
             return GROUNDING_FALLBACK
+        retry = retry.strip()
         again = check_reply(retry, result.evidence, success_allowed=False)
         if not again:
-            return retry.strip()
+            if await self._review(retry, user_text, Situation.READ_ONLY, "reply_check_retry"):
+                return GROUNDING_FALLBACK
+            return retry
         # 重写后仍不过：同样写审计，否则只看得到第一次的问题，查不出最终为什么落到兜底文案
         self.audit.append(
             AuditEvent.REPLY, {"grounding_retry": [i.describe() for i in again], "draft": retry}
         )
         return GROUNDING_FALLBACK
 
-    def _plan_answer(self, result: LoopResult) -> str:
+    async def _review(
+        self, text: str, user_text: str, situation: Situation, key: str
+    ) -> str | None:
+        """辅助模型的回复校验。有问题返回重写意见（固定文案）；没问题、未配置或调用失败返回 None：
+        失败时不拦，确定性检查已经做过。审计记在 `key` 下。"""
+        checker = self.screener.reply_checker
+        if checker is None:
+            return None
+        try:
+            verdict = await checker.check(user_text=user_text, reply=text, situation=situation)
+        except ScreenError as e:
+            self.audit.append(AuditEvent.REPLY, {key: {"error": e.code}})
+            return None
+        except Exception as e:  # 辅助调用的任何意外都不能打断用户这一轮
+            log.warning("辅助回复校验异常：%s", type(e).__name__)
+            self.audit.append(AuditEvent.REPLY, {key: {"error": "UNEXPECTED"}})
+            return None
+        self.audit.append(AuditEvent.REPLY, {key: verdict.as_dict()})
+        return None if verdict.ok else verdict.feedback()
+
+    async def _plan_answer(self, result: LoopResult) -> str:
         """`submit_plan.answer`：与普通回复同样溯源（数字出处、归属、不许说成功或已提交、
         不许出现内部文字）。不通过就整段不展示、换成固定提示，不重写：此时计划已经通过校验，
         重写要把 submit_plan 的结果补进对话，模型会以为计划没有执行。
@@ -493,10 +617,16 @@ class Session:
         if not result.answer:
             return ""
         issues = check_reply(result.answer, result.evidence, success_allowed=False)
-        if not issues:
-            return result.answer
-        self.audit.append(AuditEvent.REPLY, {"answer_grounding": [i.describe() for i in issues]})
-        return ANSWER_DROPPED_TEXT
+        if issues:
+            self.audit.append(
+                AuditEvent.REPLY, {"answer_grounding": [i.describe() for i in issues]}
+            )
+            return ANSWER_DROPPED_TEXT
+        if await self._review(
+            result.answer, self._turn_text, Situation.PLAN_ANSWER, "answer_check"
+        ):
+            return ANSWER_DROPPED_TEXT
+        return result.answer
 
     def _echo(self, text: str) -> bool:
         """回复是否原样重复了最近的某条回复或系统固定文案。
@@ -545,6 +675,8 @@ class Session:
         # 走到这里说明有写节点没执行：成功类字眼一律不允许，免得把没执行的那一步也说成成功
         if check_reply(text, ev, success_allowed=False, submitted=True):
             return None  # 解释没通过溯源就不要了，模板已经说清楚结果
+        if await self._review(text, run.user_text, Situation.PLAN_PARTIAL, "explain_check"):
+            return None
         return text
 
     def _report_text(self, run: PlanRun) -> str:
