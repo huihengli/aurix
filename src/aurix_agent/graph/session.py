@@ -457,8 +457,17 @@ class Session:
             return draft
         self.audit.append(AuditEvent.REPLY, {"grounding": [i.describe() for i in issues]})
         retry = await self.loop.rewrite(result, draft, feedback(issues))
-        if retry and not check_reply(retry, result.evidence, success_allowed=False):
+        if not retry:
+            # 重写没交回文字（调用失败、调了不该调的工具、补算次数用完）
+            self.audit.append(AuditEvent.REPLY, {"grounding_retry": "NO_TEXT"})
+            return GROUNDING_FALLBACK
+        again = check_reply(retry, result.evidence, success_allowed=False)
+        if not again:
             return retry.strip()
+        # 重写后仍不过：同样写审计，否则只看得到第一次的问题，查不出最终为什么落到兜底文案
+        self.audit.append(
+            AuditEvent.REPLY, {"grounding_retry": [i.describe() for i in again], "draft": retry}
+        )
         return GROUNDING_FALLBACK
 
     def _options(self, options: list[str], evidence: Evidence) -> list[str]:

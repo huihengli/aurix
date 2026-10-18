@@ -74,6 +74,28 @@ async def test_unsourced_number_in_reply_is_rewritten_then_dropped() -> None:
         assert "99999" not in r.text and "88888" not in r.text and "成功" not in r.text
         assert "无法核对来源" in r.text
         assert_tool_calls_answered(a.llm.requests[-1].messages)
+        # 两次校验的结果都进审计：能查到最终为什么落到兜底文案
+        replies = [x["data"] for x in a.audit.records() if x["event"] == "reply"]
+        first = next(d for d in replies if "grounding" in d)
+        retry = next(d for d in replies if "grounding_retry" in d)
+        assert any("99999" in i for i in first["grounding"])
+        assert any("88888" in i for i in retry["grounding_retry"])
+
+
+async def test_rewrite_without_text_is_audited() -> None:
+    async with agent_harness() as a:
+        a.script(
+            [
+                C("reply", text="你的余额是 99999.00 元。"),
+                C("calc", op="eval", expression="1+1"),
+                C("calc", op="eval", expression="1+2"),
+                C("calc", op="eval", expression="1+3"),  # 补算次数用完，没交回文字
+            ]
+        )
+        r = await a.say("我还有多少钱")
+        assert "无法核对来源" in r.text
+        replies = [x["data"] for x in a.audit.records() if x["event"] == "reply"]
+        assert any(d.get("grounding_retry") == "NO_TEXT" for d in replies)
 
 
 async def test_rewrite_can_hand_back_text_through_reply() -> None:
