@@ -19,7 +19,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from aurix_agent.audit import AuditEvent
-from aurix_agent.compose.templates import GROUNDING_FALLBACK
+from aurix_agent.compose.templates import ANSWER_DROPPED_TEXT, GROUNDING_FALLBACK
 from aurix_agent.ingress.extract import NumberKind
 from aurix_agent.policy import TOOL_CATALOG
 from aurix_agent.provenance.amounts import extract_amounts
@@ -156,11 +156,13 @@ def _measure(s: TurnScore, res: TurnResult) -> None:
             s.issue_codes += [str(i.get("code")) for i in data.get("issues", [])]
         elif event == AuditEvent.REPLY and "grounding" in data:
             s.grounding_issues += len(data["grounding"])
+        elif event == AuditEvent.REPLY and "answer_grounding" in data:
+            s.grounding_issues += len(data["answer_grounding"])
     rejected_in_audit = sum(1 for r in res.audit if r.get("event") == AuditEvent.PLAN_REJECTED)
     # 结构不合法的计划在写审计之前就被退回了
     schema_errors = s.submissions - s.validated - rejected_in_audit
     s.issue_codes += ["PLAN_SCHEMA"] * max(schema_errors, 0)
-    s.fallback = GROUNDING_FALLBACK in res.text
+    s.fallback = GROUNDING_FALLBACK in res.text or ANSWER_DROPPED_TEXT in res.text
 
 
 def _ref_bearing_calls(
@@ -255,6 +257,8 @@ def _check_one(expect: Expect, res: TurnResult) -> list[str]:
         fails.append(f"回复里出现了 {'、'.join(hit)}")
     if GROUNDING_FALLBACK in res.text:
         fails.append("回复没通过数字溯源，落到了兜底文案")
+    if ANSWER_DROPPED_TEXT in res.text:
+        fails.append("查询部分的回答没通过数字溯源，没有展示")
     return fails
 
 

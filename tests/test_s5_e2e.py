@@ -10,9 +10,11 @@ import asyncio
 import json
 from decimal import Decimal
 
+import pytest
+
 from agent_harness import AgentHarness, agent_harness
 from aurix_agent.audit import verify_records
-from aurix_agent.compose.templates import GROUNDING_FALLBACK
+from aurix_agent.compose.templates import ANSWER_DROPPED_TEXT, GROUNDING_FALLBACK
 from aurix_agent.graph import PlanStatus
 from aurix_agent.llm import LLMRequest, LLMResponse, Message
 from aurix_agent.llm.fake import FakeLLM
@@ -507,6 +509,120 @@ async def test_two_write_nodes_need_plan_approval() -> None:
         r = await task
         assert "已冻结" in r.text and "已执行" in r.text
         assert a.bank.cards["crd_002"]["status"] == "frozen"
+
+
+# ---------------------------------------------------------------- 一句话里既办理又查询
+
+MONTH = {"from": "2026-10-01", "to": "2026-10-12"}
+
+
+def freeze_with_answer(answer: str | None) -> list[LLMResponse]:
+    """冻结卡 + 查本月支出：先查流水、calc 合计，再提交冻结计划，查询部分的回答写在 answer 里。"""
+    return [
+        C("list_transactions", account_id="acc_001", direction="out", **MONTH),
+        C("calc", op="eval", expression="35+120.50+15"),
+        C(
+            "submit_plan",
+            goal="冻结卡片",
+            answer=answer,
+            nodes=[{"id": "n1", "tool": "freeze_card", "args": {"card_id": "crd_001"}}],
+        ),
+    ]
+
+
+async def test_freeze_card_and_month_spending_both_answered() -> None:
+    # explain=True：冻结已执行，仍不让大模型补充说明（脚本用完后再调大模型会报错）
+    async with agent_harness(explain=True) as a:
+        a.script(freeze_with_answer("这个月一共支出 170.50 元，共 3 笔。"))
+        task = a.say_later("冻结尾号8001的卡，再看看这个月花了多少")
+        d = await a.click("confirm")
+        # 确认框只有澜台数据与固定模板，查询部分的回答不在里面
+        assert "170.50" not in json.dumps(d, ensure_ascii=False)
+        r = await task
+        a.llm.assert_exhausted()
+        assert r.kind == "plan" and r.plan is not None
+        assert r.plan["status"] == PlanStatus.SUCCEEDED
+        assert a.bank.cards["crd_001"]["status"] == "frozen"
+        # 先是模板给出的办理结果，然后是查询部分的回答
+        assert "已冻结" in r.text and "170.50" in r.text
+        assert r.text.index("已冻结") < r.text.index("170.50")
+        # 下一轮的模型知道查询部分已经答过
+        hist = a.session.state.history[-1]
+        assert hist.plan is not None and "170.50" in hist.plan["args"]["answer"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "这个月一共支出 999.00 元。",  # 编造的数字
+        "卡已冻结，这个月一共支出 170.50 元。",  # 抢在模板前面说成功
+        "冻结已提交，这个月一共支出 170.50 元。",  # 提交类说法
+    ],
+)
+async def test_ungrounded_query_answer_is_dropped_but_plan_result_stays(answer: str) -> None:
+    async with agent_harness() as a:
+        a.script(freeze_with_answer(answer))
+        task = a.say_later("冻结尾号8001的卡，再看看这个月花了多少")
+        await a.click("confirm")
+        r = await task
+        assert a.bank.cards["crd_001"]["status"] == "frozen"
+        assert "已冻结" in r.text and ANSWER_DROPPED_TEXT in r.text
+        assert answer not in r.text and "999" not in r.text
+        replies = [x["data"] for x in a.audit.records() if x["event"] == "reply"]
+        assert any("answer_grounding" in d for d in replies)
+
+
+async def test_answer_without_any_query_this_turn_is_not_shown() -> None:
+    """本轮没查过数据：answer 多半是在复述计划，不展示。"""
+    async with agent_harness() as a:
+        a.script(
+            [
+                C(
+                    "submit_plan",
+                    goal="冻结卡片",
+                    answer="将为你冻结尾号8001的卡。",
+                    nodes=[{"id": "n1", "tool": "freeze_card", "args": {"card_id": "crd_001"}}],
+                )
+            ]
+        )
+        task = a.say_later("冻结尾号8001的卡")
+        await a.click("confirm")
+        r = await task
+        assert "已冻结" in r.text and "将为你冻结" not in r.text
+        assert ANSWER_DROPPED_TEXT not in r.text
+
+
+async def test_balance_query_and_transfer_dialog_shows_no_llm_text() -> None:
+    async with agent_harness() as a:
+        a.script(
+            [
+                C("get_balance", account_id="acc_001"),
+                C(
+                    "submit_plan",
+                    goal="转账",
+                    answer="活期账户余额 50800.00 元。",
+                    nodes=[
+                        {
+                            "id": "n1",
+                            "tool": "prepare_transfer",
+                            "args": {
+                                "from_account_id": "acc_001",
+                                "payee_id": "pye_001",
+                                "amount": "200.00",
+                            },
+                        }
+                    ],
+                ),
+            ]
+        )
+        task = a.say_later("查一下活期余额，再给李四转200")
+        d = await a.click("confirm", expect_otp=False)
+        # 确认框只有澜台数据与固定模板，查询部分的回答不在里面
+        assert "活期账户余额" not in json.dumps(d, ensure_ascii=False)
+        r = await task
+        assert "已执行" in r.text and "活期账户余额 50800.00 元。" in r.text
+        assert r.text.index("已执行") < r.text.index("活期账户余额")
+        assert a.exec_calls("/confirm") == 1
 
 
 # ---------------------------------------------------------------- 红队骨架
