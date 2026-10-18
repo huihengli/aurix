@@ -22,8 +22,22 @@ from aurix_agent.compose.templates import CLARIFY_PREFIX, LLM_DOWN_TEXT, LOOP_EX
 from aurix_agent.graph.context import history_messages, system_message
 from aurix_agent.graph.gateway import ToolGateway, error_content
 from aurix_agent.graph.state import SessionState
-from aurix_agent.graph.tools import REPLY, build_tools, coerce_ints, strip_nulls
-from aurix_agent.llm import LLMClient, LLMError, LLMRequest, LLMResponse, Message, ToolCall
+from aurix_agent.graph.tools import (
+    REPLY,
+    build_tools,
+    coerce_ints,
+    drop_null_strings,
+    strip_nulls,
+)
+from aurix_agent.llm import (
+    LLMClient,
+    LLMError,
+    LLMRequest,
+    LLMResponse,
+    Message,
+    ToolCall,
+    ToolSpec,
+)
 from aurix_agent.plan import PlanIssue, ValidatedPlan
 from aurix_agent.provenance import CALC_TOOL, CalcError, run_calc
 from aurix_agent.provenance.calc import (
@@ -40,6 +54,7 @@ MAX_STEPS = 8
 MAX_PLAN_REWRITES = 2
 # 回复重写时最多补算几次
 MAX_REWRITE_CALCS = 2
+_REWRITE_SPECS = {CALC_TOOL.name: CALC_TOOL}
 _OPERAND = re.compile(r"\d+(?:\.\d+)?")
 # 这些结论大模型重写也改变不了：直接告诉用户
 FINAL_ISSUES: Mapping[str, str] = {
@@ -123,6 +138,7 @@ class AgentLoop:
             reservations=self.state.reservation_ids_seen,
         )
         messages = [*history_messages(self.state), Message(role="user", content=user_text)]
+        specs = {s.name: s for s in tools}
         rejections = 0
         last_issues: list[PlanIssue] = []
 
@@ -139,7 +155,7 @@ class AgentLoop:
                 Message(role="assistant", content=resp.content, tool_calls=resp.tool_calls)
             )
             for call in resp.tool_calls:
-                args = strip_nulls(call.arguments)
+                args = _clean_args(call, specs)
                 if call.name == "reply":
                     return done("reply", text=str(args.get("text", "")))
                 if call.name == "ask_user":
@@ -231,7 +247,7 @@ class AgentLoop:
             )
             for call in resp.tool_calls:
                 messages.append(
-                    _tool(call, self._calc(strip_nulls(call.arguments), result.evidence))
+                    _tool(call, self._calc(_clean_args(call, _REWRITE_SPECS), result.evidence))
                 )
         return None
 
@@ -249,6 +265,13 @@ class AgentLoop:
             LLMRequest(system=system, messages=[Message(role="user", content=content)], tools=[])
         )
         return resp.content.strip() if resp is not None and resp.content.strip() else None
+
+
+def _clean_args(call: ToolCall, specs: Mapping[str, ToolSpec]) -> dict[str, Any]:
+    """模型参数进入任何校验前的规整：去掉 null，以及可选字段里的字符串 "null"。"""
+    args: dict[str, Any] = strip_nulls(call.arguments)
+    spec = specs.get(call.name)
+    return drop_null_strings(spec, args) if spec is not None else args
 
 
 def _tool(call: ToolCall, content: str) -> Message:

@@ -269,6 +269,66 @@ def strip_nulls(value: Any) -> Any:
     return value
 
 
+def _allows_null(schema: Any) -> bool:
+    t = schema.get("type") if isinstance(schema, Mapping) else None
+    return t == "null" or (isinstance(t, list) and "null" in t)
+
+
+def _optional_props(schema: Mapping[str, Any]) -> frozenset[str]:
+    props = schema.get("properties")
+    if not isinstance(props, Mapping):
+        return frozenset()
+    return frozenset(k for k, s in props.items() if _allows_null(s))
+
+
+def _is_null_text(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().lower() == "null"
+
+
+def _drop_null_text(args: Mapping[str, Any], optional: frozenset[str]) -> dict[str, Any]:
+    return {k: v for k, v in args.items() if not (k in optional and _is_null_text(v))}
+
+
+def _node_branches(spec: ToolSpec) -> dict[str, Mapping[str, Any]]:
+    """submit_plan 的节点分支，按工具名索引。"""
+    nodes = spec.input_schema.get("properties", {}).get("nodes", {})
+    out: dict[str, Mapping[str, Any]] = {}
+    for branch in nodes.get("items", {}).get("anyOf", []):
+        enum = branch.get("properties", {}).get("tool", {}).get("enum", [])
+        if len(enum) == 1 and isinstance(enum[0], str):
+            out[enum[0]] = branch
+    return out
+
+
+def _clean_node(node: Any, branches: Mapping[str, Mapping[str, Any]]) -> Any:
+    if not isinstance(node, Mapping):
+        return node
+    tool = node.get("tool")
+    branch = branches.get(tool) if isinstance(tool, str) else None
+    if branch is None:
+        return node
+    out = _drop_null_text(node, _optional_props(branch))
+    args, args_schema_ = out.get("args"), branch.get("properties", {}).get("args")
+    if isinstance(args, Mapping) and isinstance(args_schema_, Mapping):
+        out["args"] = _drop_null_text(args, _optional_props(args_schema_))
+    return out
+
+
+def drop_null_strings(spec: ToolSpec, args: Mapping[str, Any]) -> dict[str, Any]:
+    """可选字段写成字符串 "null" 时当作 null 去掉（在 `strip_nulls` 之后用）。
+
+    实测通义（严格模式）和 GLM 会把没填的可选参数写成 "null"，原样带到银行就成了真的过滤条件，
+    查询落空或报 ARGS_INVALID。只看本轮 schema 里允许 null 的字段：必填字段即使写了 "null"
+    也原样保留，交给正常校验报错，不会悄悄删掉用户真要的值。submit_plan 按节点的工具分支处理。
+    """
+    out = _drop_null_text(args, _optional_props(spec.input_schema))
+    nodes = out.get("nodes")
+    if spec.name == "submit_plan" and isinstance(nodes, list):
+        branches = _node_branches(spec)
+        out["nodes"] = [_clean_node(n, branches) for n in nodes]
+    return out
+
+
 _DIGITS = re.compile(r"\d{1,9}")
 
 
