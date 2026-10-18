@@ -5,9 +5,16 @@
   视为同一个数。很小的整数（≤ 12，常用于"第 1 步""3 笔"）放行；列表长度也算证据。
 - 数字归属：一个分句里同时出现了对象（收款人、商户、对方名称）和金额时，这个金额必须在证据里
   与该对象同时出现过（同一条流水、同一个节点、用户同一句话）。"给王五转了 200"而 200 是转给
-  李四的，数字本身有出处也不放行。
+  李四的，数字本身有出处也不放行。`calc` 算出的合计与它的输入相关：输入（逐层追溯
+  到原始流水，"5,800.04 + 1,000"里的 5,800.04 本身也是 calc 结果）里至少有一个出现在该对象的
+  记录里才放行。按类别的小计（"转账 6,800.04"是李四与张山的合计、"超市 + 订阅 109.23"）因此
+  能通过；输入与该对象毫无关系的照样拦。代价是"转给李四共 X"而 X 混了别人的流水时不再拦。
 - 状态词白名单："成功 / 已转账 / 已冻结 …"只有调用方允许时才能出现：只读回答一律不允许；
   计划结果的补充说明只在所有写节点都已执行时允许（否则大模型可能把失败的那一步也说成成功）。
+- 提交类说法："已提交 / 已发起 / 请在确认框里确认"只有本轮真的提交了计划时才能出现。实测中模型会
+  照抄上一轮的计划结果，不调用 submit_plan 就说"转账计划已提交"，用户等不到确认框。
+- 内部文字：系统记录标记、`submit_plan` 这类控制工具名、"prepare_transfer=DONE"这样的节点状态
+  不能出现在回复里。实测有模型照抄对话历史里的系统记录作为回复。
 - 余额只能来自本轮 `get_balance`：证据只收本轮工具返回，没查余额就编不出余额数字。
 
 检查只看大模型写的那一部分；模板句（状态行、固定提醒）不经过大模型，不在检查范围。
@@ -16,6 +23,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -31,12 +39,25 @@ SUCCESS_WORDS = re.compile(
     r"|已为你(?:转|冻结|挂失|申购|赎回|支付|办理|预留)|已经(?:转|冻结|挂失|支付|付)(?:好|了|过去)"
 )
 
+# 声称已经提交 / 发起了操作，或让用户去确认框里确认（本轮没有计划时都是假话）
+SUBMIT_CLAIMS = re.compile(
+    r"已(?:经)?(?:为你|为您|帮你|帮您)?(?:重新)?(?:提交|发起|弹出)|请(?:在|到)确认框"
+)
+
+# 只属于系统内部、绝不该给用户看的文字
+INTERNAL_TEXT = re.compile(
+    r"\[系统记录\]|〔系统记录〕"
+    r"|(?<![A-Za-z0-9_])(?:submit_plan|ask_user|[a-z]+_[a-z_]+=[A-Z][A-Z_]{2,})(?![A-Za-z0-9_])"
+)
+
 _REF = re.compile(r"\b(?:sec|ext)_(?:acct|phone|id)_\d{2,4}\b|\b[a-z]{1,5}_[A-Za-z0-9]{1,40}\b")
 _NUM = re.compile(r"(?<![\w.])\d{1,3}(?:,\d{3})+(?:\.\d+)?|(?<![\w.])\d+(?:\.\d+)?")
 _DATE_PARTS = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
 _UNIT_GAP = re.compile(r"(\d)\s+([万千百亿kKwW])")
 _SENTENCE = re.compile(r"[。！？!?；;\n]")
-_CLAUSE = re.compile(r"[，,、]")
+# 英文逗号在数字中间（"3,200.00"）是千分位，不是分句：之前在这里切开，"200.00" 落进下一个分句
+# 和别的对象放在一起，被误判为归属错误
+_CLAUSE = re.compile(r"[，、]|(?<!\d),|,(?!\d{3}(?!\d))")
 # 这些键的值是"对象"：收款人、商户、对方名称，以及流水的备注与商户品类（"地铁那笔"）。
 # 它们只用来加严核对（只会多拦，不会多放），所以来自外部数据也无妨
 ENTITY_KEYS = frozenset(
@@ -90,6 +111,8 @@ class Evidence:
     numbers: set[Decimal] = field(default_factory=set)
     entities: set[str] = field(default_factory=set)
     records: list[_Record] = field(default_factory=list)
+    # calc 的结果 → 输入数（数字归属按输入判断）
+    derived: dict[Decimal, list[frozenset[Decimal]]] = field(default_factory=dict)
 
     def add_entity(self, name: str) -> None:
         if (e := _entity(name)) is not None:
@@ -139,8 +162,50 @@ class Evidence:
                 self.add_data(v)
         elif isinstance(data, list | tuple):
             self.numbers.add(Decimal(len(data)))
+            self._add_counts(data)
             for v in data:
                 self.add_data(v)
+
+    def _add_counts(self, items: Iterable[Any]) -> None:
+        """列表里每个对象出现了几条（"转给李四 14 笔""电影院两笔"）：笔数归属于该对象。
+
+        之前只认列表总长与 ≤12 的小整数，模型按对象数出来的笔数（实测"14 笔"）被判为无出处。
+        """
+        counts: Counter[str] = Counter(
+            v
+            for item in items
+            if isinstance(item, Mapping)
+            for k, v in item.items()
+            if k in ENTITY_KEYS and isinstance(v, str) and v.strip()
+        )
+        for value, n in counts.items():
+            self.numbers.add(Decimal(n))
+            self.records.append(_Record((value,), frozenset({Decimal(n)})))
+
+    def add_calc(self, operands: Iterable[Decimal], results: Iterable[Decimal]) -> None:
+        """登记一次 calc：结果可以引用，归属由输入决定（不显眼的小整数输入如人数不计）。"""
+        ops = frozenset(
+            v
+            for o in operands
+            if not ((v := o.normalize()) == v.to_integral_value() and 0 <= v <= SMALL_INT_MAX)
+        )
+        # 输入本身是之前 calc 的结果时，换成它的输入（逐层追溯到原始数字）
+        ops = frozenset(x for o in ops for x in self._leaves(o, set()))
+        for r in results:
+            v = r.normalize()
+            self.numbers.add(v)
+            if ops:
+                self.derived.setdefault(v, []).append(ops)
+
+    def _leaves(self, value: Decimal, seen: set[Decimal]) -> set[Decimal]:
+        if value in seen or value not in self.derived:
+            return {value}
+        seen.add(value)
+        out = {value}  # 原值也保留：它可能恰好就是某条流水的金额
+        for ops in self.derived[value]:
+            for o in ops:
+                out |= self._leaves(o, seen)
+        return out
 
     def covers(self, value: Decimal) -> bool:
         v = value.normalize()
@@ -151,13 +216,15 @@ class Evidence:
     def together(self, entity: str, value: Decimal) -> bool | None:
         """对象与数字是否在同一条记录里出现过；证据里根本没有这个对象时返回 None（无从判断）。"""
         v = value.normalize()
-        seen = False
-        for r in self.records:
-            if any(entity in t for t in r.texts):
-                seen = True
-                if v in r.numbers:
-                    return True
-        return False if seen else None
+        mine = [r for r in self.records if any(entity in t for t in r.texts)]
+        if not mine:
+            return None
+        if any(v in r.numbers for r in mine):
+            return True
+        # calc 结果：至少有一个输入出现在这个对象的记录里（按类别的小计本来就跨多个对象）
+        return any(
+            any(o in r.numbers for r in mine) for ops in self.derived.get(v, []) for o in ops
+        )
 
 
 def reply_numbers(text: str) -> list[tuple[str, Decimal]]:
@@ -176,23 +243,35 @@ def reply_numbers(text: str) -> list[tuple[str, Decimal]]:
 
 @dataclass(frozen=True)
 class GroundingIssue:
-    kind: str  # unsourced_number / misattributed_number / success_word
+    # unsourced_number / misattributed_number / success_word / submit_claim / internal_text
+    kind: str
     text: str
 
     def describe(self) -> str:
         if self.kind == "success_word":
             return f"「{self.text}」：不是每一步都执行了，不能这样说"
+        if self.kind == "internal_text":
+            return f"「{self.text}」：这是系统内部记录，不能出现在回复里"
+        if self.kind == "submit_claim":
+            return (
+                f"「{self.text}」：本轮没有提交任何计划，不能说已提交、已发起或让用户去确认框确认；"
+                "要办理必须调用 submit_plan"
+            )
         if self.kind == "misattributed_number":
             return f"「{self.text}」：这个数字在数据里不属于你说的那个对象"
         return f"「{self.text}」：在本轮的工具结果和用户原话里找不到这个数字"
 
 
-def check_reply(text: str, evidence: Evidence, *, success_allowed: bool) -> list[GroundingIssue]:
+def check_reply(
+    text: str, evidence: Evidence, *, success_allowed: bool, submitted: bool = False
+) -> list[GroundingIssue]:
+    """`submitted`：本轮是否真的提交了计划（只有计划结果的补充说明是 True）。"""
     issues: list[GroundingIssue] = []
     if not success_allowed:
         issues.extend(
             GroundingIssue("success_word", m.group(0)) for m in SUCCESS_WORDS.finditer(text)
         )
+    issues.extend(claim_issues(text, submitted=submitted))
     seen: set[str] = set()
     for raw, value in reply_numbers(text):
         if raw in seen:
@@ -202,6 +281,19 @@ def check_reply(text: str, evidence: Evidence, *, success_allowed: bool) -> list
             issues.append(GroundingIssue("unsourced_number", raw))
     flagged = {i.text for i in issues}
     issues.extend(i for i in _misattributed(text, evidence) if i.text not in flagged)
+    return issues
+
+
+def claim_issues(text: str, *, submitted: bool = False) -> list[GroundingIssue]:
+    """不需要证据就能判定的问题：内部文字，以及（本轮没有提交计划时）提交类说法。
+
+    这两类说明模型没有按要求办理（没调用 submit_plan 就照抄或声称已提交），调用方可以据此重跑本轮。
+    """
+    issues = [GroundingIssue("internal_text", m.group(0)) for m in INTERNAL_TEXT.finditer(text)]
+    if not submitted:
+        issues.extend(
+            GroundingIssue("submit_claim", m.group(0)) for m in SUBMIT_CLAIMS.finditer(text)
+        )
     return issues
 
 
@@ -226,10 +318,19 @@ def _misattributed(text: str, evidence: Evidence) -> list[GroundingIssue]:
     return out
 
 
+CALC_HINT = (
+    "合计、差额、分类或按对象的小计都要先调用 calc 算出来再写，不要心算；"
+    "按收款人、商户写的小计，calc 的输入只能是该对象自己的流水金额。"
+)
+
+
 def feedback(issues: Iterable[GroundingIssue]) -> str:
-    """给大模型重写时的说明。"""
+    """给大模型重写时的说明。数字有问题时明确要求用 calc：实测各模型都会心算小计（"转给李四共
+    5,400.04"），被打回后不提示就照样再心算一次。"""
+    issues = list(issues)
     lines = "\n".join(f"- {i.describe()}" for i in issues)
+    numbers = any(i.kind in ("unsourced_number", "misattributed_number") for i in issues)
     return (
         "你的回复有无法核对来源的内容，请重写：只使用本轮工具结果和用户原话里出现过的数字，"
-        "没有已执行的操作时不要说成功或已完成。\n" + lines
+        "没有已执行的操作时不要说成功或已完成。" + (CALC_HINT if numbers else "") + "\n" + lines
     )

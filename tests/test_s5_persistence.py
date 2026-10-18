@@ -22,7 +22,7 @@ from aurix_agent.bank import IdRegistry, PendingOperations
 from aurix_agent.graph import NodeRun, NodeStatus, PlanRun, PlanStatus, SessionState
 from aurix_agent.graph.persist import SessionStore, dump_session, restore_session
 from aurix_agent.graph.runner import PlanExecutor
-from aurix_agent.graph.state import SuspendReason
+from aurix_agent.graph.state import SuspendReason, Turn
 from aurix_agent.ingress.extract import NumberKind
 from aurix_agent.llm.fake import FakeLLM
 from aurix_agent.plan import Plan, ValidatedPlan
@@ -299,6 +299,34 @@ def test_snapshot_roundtrip_is_encrypted_and_drops_secrets(tmp_path: Path) -> No
     assert store.resumable("usr_001") == ["s1"]
     assert store.load("s1", "usr_other") is None  # 换了用户：快照作废
     assert store.load("s1", "usr_001") is None
+    store.close()
+    ledger.close()
+
+
+def test_plan_turn_history_survives_restart_and_old_snapshots_load(tmp_path: Path) -> None:
+    clock = FixedClock(T0)
+    ledger = ReservationLedger(clock)
+    st = _state(clock, ledger)
+    plan = {
+        "call_id": "call_pln_x",
+        "args": {"goal": "转账", "nodes": [{"id": "n1", "tool": "prepare_transfer", "args": {}}]},
+        "result": {"plan_status": "SUCCEEDED", "nodes": [{"node": "n1", "status": "DONE"}]},
+    }
+    st.history = [Turn("查余额", "余额 50800"), Turn("给李四转200", "办理结果：…", plan)]
+    store = SessionStore(tmp_path / "s.db", new_key(), clock)
+    store.save(st)
+    loaded = store.load("s1", "usr_001")
+    assert loaded is not None
+    payload, vault = loaded
+    st2 = _state(clock, ledger)
+    st2.vault = vault
+    restore_session(st2, payload)
+    assert [t.plan for t in st2.history] == [None, plan]
+    # 升级前的快照：历史只有 [用户, 助手] 两项
+    payload["history"] = [["查余额", "余额 50800"]]
+    st3 = _state(clock, ledger)
+    restore_session(st3, payload)
+    assert st3.history == [Turn("查余额", "余额 50800")]
     store.close()
     ledger.close()
 

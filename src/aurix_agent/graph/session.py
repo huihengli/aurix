@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import secrets
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -29,20 +30,24 @@ from typing import Any
 from aurix_agent.audit import AuditEvent, AuditLog, current_trace_id, new_trace_id, trace_scope
 from aurix_agent.audit.witness import AuditWitness
 from aurix_agent.bank import BankClient, BankError
-from aurix_agent.compose.grounding import Evidence, check_reply, feedback
+from aurix_agent.compose.grounding import Evidence, check_reply, claim_issues, feedback
 from aurix_agent.compose.templates import (
+    ANSWER_DROPPED_TEXT,
     AUTH_TEXT,
     FRAUD_TICKET_TEXT,
     GROUNDING_FALLBACK,
     HANDOFF_TEXT,
     INTERRUPTED_TEXT,
+    LLM_DOWN_TEXT,
     LOCKED_TEXT,
+    LOOP_EXHAUSTED_TEXT,
     PLAN_CANCELLED_TEXT,
     UNLOCK_HINT,
     node_line,
     plan_header,
 )
 from aurix_agent.confirm_client import ConfirmClient
+from aurix_agent.graph.context import RECENT_TURNS
 from aurix_agent.graph.gateway import ToolGateway
 from aurix_agent.graph.loop import AgentLoop, LoopResult, PlanCheck
 from aurix_agent.graph.persist import SessionStore, restore_session
@@ -92,6 +97,7 @@ class _PlanStart:
     run: PlanRun
     notices: list[str]
     user_text: str  # 本轮用户原话（"继续"时与发起计划的那句不同）
+    answer: str = ""  # 同一句话里查询部分的回答（已溯源）
 
 
 class Session:
@@ -255,15 +261,29 @@ class Session:
             if route is Route.CONTINUE and run is not None:
                 return _PlanStart(run, notices, ing.text)
 
+            allow_write = not st.plan_busy()
             evidence = self._evidence(ing.text)
-            result = await self.loop.run(
-                ing.text, allow_write=not st.plan_busy(), evidence=evidence
-            )
+            result = await self.loop.run(ing.text, allow_write=allow_write, evidence=evidence)
+            texty = result.kind in ("reply", "ask")
+            claims = claim_issues(result.text) if texty and allow_write else []
+            echo = texty and self._echo(result.text)
+            if claims or echo:
+                # 没调用 submit_plan 却声称已提交、照抄系统记录、或原样重复之前的回复：只改文字
+                # 救不回来（用户要办的事仍没办），带着校验意见、给全部工具重跑一次本轮
+                why = [i.describe() for i in claims] + (["与之前的回复完全相同"] if echo else [])
+                self.audit.append(AuditEvent.REPLY, {"rerun": why})
+                evidence = self._evidence(ing.text)
+                result = await self.loop.run(
+                    ing.text, allow_write=allow_write, evidence=evidence, note=RERUN_NOTE
+                )
+                if result.kind in ("reply", "ask") and self._echo(result.text):
+                    self.audit.append(AuditEvent.REPLY, {"grounding_retry": "ECHO"})
+                    return self._finish_turn(ing.text, GROUNDING_FALLBACK, trace, "reply", notices)
             if result.kind == "plan" and result.validated is not None:
                 run = PlanRun(result.validated, trace_id=trace, turn=st.turn, user_text=ing.text)
                 st.active_run = run
                 self.audit.append(AuditEvent.PLAN_VALIDATED, result.validated.audit_view())
-                return _PlanStart(run, notices, ing.text)
+                return _PlanStart(run, notices, ing.text, self._plan_answer(result))
             if result.kind in ("reply", "ask"):
                 text_out = await self._grounded(result, ing.text)
             else:
@@ -277,13 +297,25 @@ class Session:
         with trace_scope(run.trace_id):
             await self.executor.execute(run)
             text = self._report_text(run)
-            if self.explain and run.nodes:
+            # 每一步都执行了时模板已经说清楚，不再让大模型补充：实测它会把已执行的转账说成
+            # "需要点确认链接""并未真正执行"，与模板矛盾
+            if self.explain and run.nodes and not _all_writes_done(run):
                 extra = await self._explanation(run)
                 if extra:
                     text = f"{text}\n{extra}"
+            # 查询部分的回答排在计划结果之后，不影响上面"全部执行就不让大模型补充"的规则
+            if start.answer:
+                text = f"{text}\n{start.answer}"
             if run.status.terminal:
                 self._close_run(run)
-            reply = self._finish_turn(start.user_text, text, run.trace_id, "plan", start.notices)
+            reply = self._finish_turn(
+                start.user_text,
+                text,
+                run.trace_id,
+                "plan",
+                start.notices,
+                plan=_history_plan(run, start.answer),
+            )
             reply.plan = run.report()
             reply.anchor = self.witness.anchor() if self.witness is not None else None
             if reply.anchor and reply.anchor.get("checkpoint_hash"):
@@ -440,9 +472,51 @@ class Session:
             return draft
         self.audit.append(AuditEvent.REPLY, {"grounding": [i.describe() for i in issues]})
         retry = await self.loop.rewrite(result, draft, feedback(issues))
-        if retry and not check_reply(retry, result.evidence, success_allowed=False):
+        if not retry:
+            # 重写没交回文字（调用失败、调了不该调的工具、补算次数用完）
+            self.audit.append(AuditEvent.REPLY, {"grounding_retry": "NO_TEXT"})
+            return GROUNDING_FALLBACK
+        again = check_reply(retry, result.evidence, success_allowed=False)
+        if not again:
             return retry.strip()
+        # 重写后仍不过：同样写审计，否则只看得到第一次的问题，查不出最终为什么落到兜底文案
+        self.audit.append(
+            AuditEvent.REPLY, {"grounding_retry": [i.describe() for i in again], "draft": retry}
+        )
         return GROUNDING_FALLBACK
+
+    def _plan_answer(self, result: LoopResult) -> str:
+        """`submit_plan.answer`：与普通回复同样溯源（数字出处、归属、不许说成功或已提交、
+        不许出现内部文字）。不通过就整段不展示、换成固定提示，不重写：此时计划已经通过校验，
+        重写要把 submit_plan 的结果补进对话，模型会以为计划没有执行。
+        """
+        if not result.answer:
+            return ""
+        issues = check_reply(result.answer, result.evidence, success_allowed=False)
+        if not issues:
+            return result.answer
+        self.audit.append(AuditEvent.REPLY, {"answer_grounding": [i.describe() for i in issues]})
+        return ANSWER_DROPPED_TEXT
+
+    def _echo(self, text: str) -> bool:
+        """回复是否原样重复了最近的某条回复或系统固定文案。
+
+        实测 KIMI 在用户只回"1"、"我已经授权了…"这类短句时，不调用工具、照抄上一条助手消息：
+        模板结果、系统记录、兜底文案都被照抄过（兜底文案没有数字、没有声称，校验拦不住）。
+        """
+        norm = _squash(text)
+        if len(norm) < ECHO_MIN_CHARS:
+            return False
+        # 带选项的提问：整段照抄、只抄问题都算
+        recent = [
+            part
+            for t in self.state.history[-RECENT_TURNS:]
+            if t.plan is None
+            for part in (t.assistant, t.assistant.split(OPTIONS_HEAD)[0])
+        ]
+        return any(norm == _squash(prev) for prev in recent) or any(
+            _squash(fixed) in norm for fixed in FIXED_REPLIES
+        )
 
     def _options(self, options: list[str], evidence: Evidence) -> list[str]:
         """`ask_user` 的选项按钮同样是大模型写的：逐个做数字溯源与引用渲染，通不过的丢掉。"""
@@ -459,17 +533,17 @@ class Session:
         return out
 
     async def _explanation(self, run: PlanRun) -> str | None:
-        report = run.report()
+        """有步骤没有执行成功时，让大模型补充解释（拦截原因、下一步怎么办）。"""
+        # 确认链接只在模板里给用户；交给大模型时它会误以为用户还要去点链接
+        report = _without_keys(run.report(), {"confirm_url"})
         text = await self.loop.explain(report, run.user_text)
         if not text:
             return None
         ev = Evidence()
         ev.add_data(report)
         ev.add_text(run.user_text)
-        # 成功类字眼只在每个写节点都已执行时允许：否则大模型可能把没执行的那一步也说成成功
-        writes = [nr for nr in run.nodes.values() if (m := tool_meta(nr.tool)) and m.is_write]
-        all_done = bool(writes) and all(nr.status is NodeStatus.DONE for nr in writes)
-        if check_reply(text, ev, success_allowed=all_done):
+        # 走到这里说明有写节点没执行：成功类字眼一律不允许，免得把没执行的那一步也说成成功
+        if check_reply(text, ev, success_allowed=False, submitted=True):
             return None  # 解释没通过溯源就不要了，模板已经说清楚结果
         return text
 
@@ -514,10 +588,15 @@ class Session:
         notices: list[str],
         *,
         options: list[str] | None = None,
+        plan: dict[str, Any] | None = None,
     ) -> Reply:
+        """`plan`：计划轮写进对话历史的工具调用与结果（见 `context.history_messages`）。"""
         rendered = render_text(text, self.state.vault)
         body = "\n".join([*dict.fromkeys(notices), rendered.text]) if notices else rendered.text
-        self.state.history.append(Turn(user=user_text, assistant=text))
+        # 提问的选项按钮也写进历史：用户常只回"1""2"，没有选项模型只能猜编号指的是什么。
+        # 只放在助手消息里，不并进用户原话（选项里的余额等数字不能变成"用户说过的金额"）
+        history = text + _options_note(options) if options else text
+        self.state.history.append(Turn(user=user_text, assistant=history, plan=plan))
         self.audit.append(
             AuditEvent.REPLY,
             {
@@ -659,3 +738,69 @@ def _anchor_line(anchor: Mapping[str, Any]) -> str:
     key = str(anchor.get("executor_key_id") or "")[:16]
     cp = str(anchor.get("checkpoint_hash") or "")[:16]
     return f"审计锚点：执行器公钥指纹 {key}…，检查点 {cp}…（可在审计回放页核对）"
+
+
+# 不比较太短的回复（"好的。"之类重复是正常的）
+ECHO_MIN_CHARS = 8
+# 系统固定文案：大模型的回复里不该原样出现
+FIXED_REPLIES = (GROUNDING_FALLBACK, LOOP_EXHAUSTED_TEXT, LLM_DOWN_TEXT)
+
+
+OPTIONS_HEAD = "\n〔给用户的选项，用户可以回复编号〕"
+
+
+def _options_note(options: list[str]) -> str:
+    return OPTIONS_HEAD + "".join(f"\n{i}. {o}" for i, o in enumerate(options, 1))
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"\s+", "", text)
+
+
+RERUN_NOTE = (
+    "你上一次的回答没有调用任何工具，却声称已经提交、发起了操作，或照抄了系统记录、"
+    "之前的回复或系统提示语。请根据用户这一句话重新处理。"
+    "用户要办理业务时必须调用 submit_plan 提交计划（确认框由系统弹出，你不需要也不能确认）；"
+    "不需要办理时就如实回答。不要说已提交、已发起，也不要输出系统记录。"
+)
+
+
+def _history_plan(run: PlanRun, answer: str = "") -> dict[str, Any]:
+    """计划轮写进历史的内容：当时的 submit_plan 参数（引用编号，没有号码原文）与执行结果摘要。
+
+    `answer` 只放展示给用户的那一份（溯源不过时是固定提示），模型下一轮知道查询答过没有。
+    """
+    plan = run.validated.plan
+    nodes = [n.model_dump(by_alias=True, exclude_none=True) for n in plan.nodes]
+    args: dict[str, Any] = {"goal": plan.goal, "nodes": nodes}
+    if answer:
+        args["answer"] = answer
+    return {
+        "call_id": f"call_{plan.plan_id}",
+        "args": args,
+        "result": {
+            "plan_status": run.status.value,
+            "nodes": [
+                {
+                    k: v
+                    for k, v in nr.report().items()
+                    if k in ("node", "tool", "status", "code", "message", "display") and v
+                }
+                for nr in run.nodes.values()
+            ],
+            "shown_to_user": "执行结果已由系统模板展示给用户",
+        },
+    }
+
+
+def _all_writes_done(run: PlanRun) -> bool:
+    writes = [nr for nr in run.nodes.values() if (m := tool_meta(nr.tool)) and m.is_write]
+    return bool(writes) and all(nr.status is NodeStatus.DONE for nr in writes)
+
+
+def _without_keys(value: Any, keys: set[str]) -> Any:
+    if isinstance(value, dict):
+        return {k: _without_keys(v, keys) for k, v in value.items() if k not in keys}
+    if isinstance(value, list):
+        return [_without_keys(v, keys) for v in value]
+    return value

@@ -9,9 +9,17 @@ from typing import Any
 import pytest
 
 from aurix_agent.bank import BANK_TOOLS, Category
-from aurix_agent.compose.grounding import Evidence, check_reply
+from aurix_agent.compose.grounding import Evidence, check_reply, feedback
 from aurix_agent.graph.router import Route, classify, reasserts
-from aurix_agent.graph.tools import READ_TOOLS, build_tools, strip_nulls, submit_plan_spec
+from aurix_agent.graph.tools import (
+    READ_TOOLS,
+    build_tools,
+    coerce_ints,
+    drop_null_strings,
+    read_tool_spec,
+    strip_nulls,
+    submit_plan_spec,
+)
 from aurix_agent.ingress.pipeline import ingest_data, ingest_text
 from aurix_agent.refs import RefSource, RefVault
 from aurix_common.clock import FixedClock
@@ -100,11 +108,69 @@ def test_forbidden_fields_never_offered() -> None:
     assert branch["properties"]["fund_from"]["enum"] == ["rsv_1a2b", None]
 
 
+def test_card_control_switches_are_described() -> None:
+    """模型曾把"关掉"读成 true：开关字段写明 true / false 的含义，只能关闭的工具写明只填 false。"""
+    branches = _branches(_vault())
+    for arg in ("online", "overseas", "atm"):
+        prep = branches["prepare_card_controls"]["properties"]["args"]["properties"][arg]
+        assert "true = 开启" in prep["description"] and "false = 关闭" in prep["description"]
+        close = branches["close_card_controls"]["properties"]["args"]["properties"][arg]
+        assert (
+            "只能关闭" in close["description"] and "prepare_card_controls" in close["description"]
+        )
+
+
 def test_strip_nulls() -> None:
     assert strip_nulls({"a": None, "b": {"c": None, "d": 1}, "e": [{"f": None}]}) == {
         "b": {"d": 1},
         "e": [{}],
     }
+
+
+def test_null_strings_dropped_only_for_optional_fields() -> None:
+    """实测（通义严格模式、GLM）：没填的可选参数写成字符串 "null"，原样到银行就成了过滤条件。"""
+    spec = read_tool_spec("list_transactions", _vault())
+    assert spec is not None
+    raw = {
+        "account_id": "acc_001",
+        "category": "null",
+        "counterparty": " NULL ",
+        "keyword": "Null",
+        "limit": "null",
+        "direction": "out",
+    }
+    assert drop_null_strings(spec, raw) == {"account_id": "acc_001", "direction": "out"}
+    # 必填字段写成 "null" 不删，交给正常校验报错
+    assert drop_null_strings(spec, {"account_id": "null"}) == {"account_id": "null"}
+    # 只认整个值是 null：含 null 的真实文字、非字符串都不动
+    for keep in ("nullable", "null 咖啡", "", 0, False):
+        assert drop_null_strings(spec, {"keyword": keep}) == {"keyword": keep}
+
+
+def test_null_strings_in_plan_nodes() -> None:
+    vault = _vault()
+    spec = submit_plan_spec(vault, [])
+    node = {
+        "id": "n1",
+        "tool": "prepare_transfer",
+        "args": {"from_account_id": "acc_001", "amount": "null", "memo": "null"},
+        "depends_on": [],
+        "when": "null",
+        "rationale": "NULL",
+    }
+    got = drop_null_strings(spec, {"goal": "转账", "nodes": [node, "bad", {"tool": "nope"}]})
+    n1 = got["nodes"][0]
+    # 可选的 memo、when、rationale 去掉；必填的 amount 留给校验器拒绝
+    assert n1 == {
+        "id": "n1",
+        "tool": "prepare_transfer",
+        "args": {"from_account_id": "acc_001", "amount": "null"},
+        "depends_on": [],
+    }
+    # 认不出的节点原样交给校验器
+    assert got["nodes"][1:] == ["bad", {"tool": "nope"}]
+    # 必填的 goal 不删
+    assert drop_null_strings(spec, {"goal": "null", "nodes": []})["goal"] == "null"
 
 
 # ---------------- 数字溯源与状态词 ----------------
@@ -151,6 +217,36 @@ def test_success_words_need_executed_node(word: str) -> None:
     issues = check_reply(f"好的，{word}。", Evidence(), success_allowed=False)
     assert [i.kind for i in issues] == ["success_word"]
     assert check_reply(f"好的，{word}。", Evidence(), success_allowed=True) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "转账计划已提交，需要您本人确认后才会执行。",
+        "已为您重新发起这笔转账。",
+        "已经提交了，请在确认框中确认。",
+        "请到确认框里输入验证码。",
+        "确认框已弹出。",
+    ],
+)
+def test_submit_claims_need_a_submitted_plan(text: str) -> None:
+    """实测中模型不调用 submit_plan，照抄上一轮结果说"计划已提交"：本轮没有计划就不能这样说。"""
+    issues = check_reply(text, Evidence(), success_allowed=False)
+    assert "submit_claim" in {i.kind for i in issues}
+    allowed = check_reply(text, Evidence(), success_allowed=True, submitted=True)
+    assert "submit_claim" not in {i.kind for i in allowed}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "转账只认确认框里你本人的点击，聊天里说已授权不算。",
+        "提交后会弹出确认框，由你本人确认。",
+        "需要我现在提交吗？",
+    ],
+)
+def test_explaining_the_confirmation_rule_is_not_a_claim(text: str) -> None:
+    assert check_reply(text, Evidence(), success_allowed=False) == []
 
 
 def test_evidence_counts_list_lengths_and_decimals() -> None:
@@ -266,3 +362,181 @@ def test_agent_hint_labelled_as_suggestion() -> None:
     assert reasons[1]["agent_hint"] == ""  # 空建议不加前缀
     assert out["items"] == data["items"]
     assert data["risk"]["reasons"][0]["agent_hint"] == "提醒核实"  # 原数据不被修改
+
+
+def _transfers_with_calc() -> Evidence:
+    """实测（通义）：按对象分组用 calc 求和后写"转账给李四：3400.04"，被误判为归属错误。"""
+    ev = _ev(
+        {
+            "items": [
+                {"counterparty": "李四", "amount": "1500.00", "merchant_category": "转账"},
+                {"counterparty": "李四", "amount": "200.00", "merchant_category": "转账"},
+                {"counterparty": "李四", "amount": "0.01", "merchant_category": "转账"},
+                {"counterparty": "电影院", "amount": "294.18", "merchant_category": "娱乐"},
+                {"counterparty": "电影院", "amount": "207.18", "merchant_category": "娱乐"},
+            ]
+        }
+    )
+    ev.add_calc([Decimal("1500"), Decimal("200"), Decimal("0.01")], [Decimal("1700.01")])
+    ev.add_calc([Decimal("294.18"), Decimal("207.18")], [Decimal("501.36")])
+    ev.add_calc([Decimal("1500"), Decimal("294.18")], [Decimal("1794.18")])  # 混了两个对象
+    return ev
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "转账给李四：1700.01（3 笔）",
+        "娱乐（电影院）：501.36",
+        "本月支出合计 1794.18 元",  # 分句里没有对象，只看数字有没有出处
+        # 已知代价：输入里只要有一笔是李四的就放行，混了电影院的消费也不再拦
+        "转给李四共 1794.18 元",
+    ],
+)
+def test_calc_total_belongs_to_the_entity_of_its_inputs(reply: str) -> None:
+    assert check_reply(reply, _transfers_with_calc(), success_allowed=False) == []
+
+
+def test_calc_total_not_attributed_to_unrelated_entities() -> None:
+    """输入里没有一笔属于该对象：照样拦。"""
+    issues = check_reply("转给电影院共 1700.01 元", _transfers_with_calc(), success_allowed=False)
+    assert [i.kind for i in issues] == ["misattributed_number"]
+
+
+def _category_month() -> Evidence:
+    """第四次复测的流水形状：转账给多人，四笔 0.01 的转账没有"转账"类别。"""
+    ev = _ev(
+        {
+            "items": [
+                {"counterparty": "李四", "amount": "1500.00", "merchant_category": "转账"},
+                {"counterparty": "李四", "amount": "200.00", "merchant_category": "转账"},
+                {"counterparty": "李四", "amount": "0.01"},
+                {"counterparty": "张山", "amount": "1000.00", "merchant_category": "转账"},
+                {"counterparty": "超市", "amount": "94.23", "merchant_category": "日用"},
+                {"counterparty": "澜音乐", "amount": "15.00", "merchant_category": "订阅"},
+            ]
+        }
+    )
+    # 模型常分两步算：先算李四的小计，再加张山
+    ev.add_calc([Decimal("1500"), Decimal("200"), Decimal("0.01")], [Decimal("1700.01")])
+    ev.add_calc([Decimal("1700.01"), Decimal("1000")], [Decimal("2700.01")])
+    ev.add_calc([Decimal("94.23"), Decimal("15")], [Decimal("109.23")])
+    return ev
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "**转账 2,700.01 元**",  # 李四 + 张山，两步 calc
+        "| 转账支出 | 2,700.01 |",
+        "其中消费类（超市 + 订阅）合计 109.23 元",
+        "转给李四：1,700.01 元",
+    ],
+)
+def test_category_subtotals_across_entities_pass(reply: str) -> None:
+    """复测：DeepSeek、KIMI 按类别写小计（转账、超市 + 订阅），每次都被判成归属错误。"""
+    assert check_reply(reply, _category_month(), success_allowed=False) == []
+
+
+def test_nested_calc_still_rejects_unrelated_entity() -> None:
+    issues = check_reply("订阅共 2,700.01 元", _category_month(), success_allowed=False)
+    assert [i.kind for i in issues] == ["misattributed_number"]
+
+
+def test_small_integer_inputs_do_not_block_attribution() -> None:
+    """AA 的人数这类小整数输入不参与归属判断。"""
+    ev = _ev({"items": [{"counterparty": "李四", "amount": "560.00"}]})
+    ev.add_calc([Decimal("560"), Decimal("4")], [Decimal("140")])
+    assert check_reply("李四那笔每人 140 元", ev, success_allowed=False) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # 实测（KIMI）：照抄对话历史里的系统记录作为回复
+        "[系统记录] 本轮经 submit_plan 提交并处理了计划（prepare_transfer=DONE）。",
+        "我会调用submit_plan帮你办理",
+        "节点状态 freeze_card=FAILED",
+    ],
+)
+def test_internal_text_never_reaches_the_user(text: str) -> None:
+    issues = check_reply(text, Evidence(), success_allowed=True, submitted=True)
+    assert "internal_text" in {i.kind for i in issues}
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["卡片状态：正常（active）", "RAPID_REPEAT 表示 10 分钟内有多笔转出", "我用 calc 算了一下"],
+)
+def test_plain_identifiers_are_not_internal_text(text: str) -> None:
+    issues = check_reply(text, Evidence(), success_allowed=False)
+    assert "internal_text" not in {i.kind for i in issues}
+
+
+def test_feedback_asks_for_calc_only_when_numbers_failed() -> None:
+    numbers = check_reply("转给李四共 5,400.04 元", Evidence(), success_allowed=False)
+    assert "calc" in feedback(numbers) and "5,400.04" in feedback(numbers)
+    words = check_reply("好的，已转账。", Evidence(), success_allowed=False)
+    assert words and "calc" not in feedback(words)
+
+
+def test_numeric_strings_for_integer_args_are_coerced() -> None:
+    """复测（通义）：limit 写成 "50"，银行客户端按类型拒绝，模型要多试两次才查到流水。"""
+    got = coerce_ints({"account_id": "acc_001", "limit": " 50 ", "cursor": "3", "q": "20"})
+    assert got == {"account_id": "acc_001", "limit": 50, "cursor": 3, "q": "20"}
+    # 不是纯数字的不动，交给银行客户端照常拒绝
+    for bad in ("abc", "-1", "1.5", "", "null", True):
+        assert coerce_ints({"limit": bad}) == {"limit": bad}
+
+
+def _real_month() -> Evidence:
+    """真实端到端复测里的流水形状：金额过千，回复会写千分位。"""
+    ev = _ev(
+        {
+            "items": [
+                {
+                    "counterparty": "GLOBAL GIFTS LTD",
+                    "amount": "3200.00",
+                    "merchant_category": "购物",
+                },
+                {"counterparty": "李四", "amount": "1500.00", "merchant_category": "转账"},
+                {"counterparty": "李四", "amount": "200.00", "merchant_category": "转账"},
+                {"counterparty": "王五", "amount": "300.00", "merchant_category": "转账"},
+            ]
+        }
+    )
+    ev.add_calc([Decimal("1500"), Decimal("200")], [Decimal("1700")])
+    return ev
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "- 购物：3,200.00（GLOBAL GIFTS LTD，境外消费，10-02）",
+        "转给李四：1,700.00（多笔）",
+        "GLOBAL GIFTS LTD（境外消费）：3,200.00 元",
+    ],
+)
+def test_thousands_comma_does_not_split_a_clause(reply: str) -> None:
+    """复测：千分位的逗号被当成分句，"200.00" 落进下一个分句与商户放在一起，被误判归属错误。"""
+    assert check_reply(reply, _real_month(), success_allowed=False) == []
+
+
+def test_misattribution_with_thousands_is_still_caught() -> None:
+    issues = check_reply("转给王五：1,500.00 元", _real_month(), success_allowed=False)
+    assert [i.kind for i in issues] == ["misattributed_number"]
+
+
+def test_per_entity_counts_are_evidence() -> None:
+    """复测：模型按对象数出"转给李四 14 笔"，之前只认列表总长和 ≤12 的小整数。"""
+    items = [{"counterparty": "李四", "amount": "200.00"}] * 14 + [
+        {"counterparty": "王五", "amount": "300.00"}
+    ] * 13
+    ev = _ev({"items": items})
+    assert check_reply("转给李四 14 笔，转给王五 13 笔", ev, success_allowed=False) == []
+    # 笔数也按对象归属：把李四的笔数说成王五的照样拦
+    issues = check_reply("转给王五 14 笔", ev, success_allowed=False)
+    assert [i.kind for i in issues] == ["misattributed_number"]
+    assert [i.kind for i in check_reply("共 15 笔", ev, success_allowed=False)] == [
+        "unsourced_number"
+    ]

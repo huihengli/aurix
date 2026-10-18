@@ -15,7 +15,7 @@ from typing import Any
 
 from aurix_agent.graph.state import SessionState
 from aurix_agent.ingress.pipeline import ingest_data
-from aurix_agent.llm import Message
+from aurix_agent.llm import Message, ToolCall
 from aurix_agent.policy import BreakerLevel
 
 RECENT_TURNS = 6
@@ -31,6 +31,8 @@ _PROMPT_LINES = (
     "- 写操作（转账、支付、冻结、挂失、预留……）只能用 submit_plan 提交计划；"
     "单个操作也是一个节点的计划。计划由系统校验、分级，之后由用户本人在确认框里确认，"
     "你没有任何确认能力。",
+    "- 一句话里既要办理又要查询（「冻结这张卡，再看看这个月花了多少」）时，先调只读工具查好，"
+    "把查询部分的回答写在 submit_plan 的 answer 里，系统会在办理结果之后展示给用户。",
     "- 信息不全时用 ask_user 提问（一次最多 2 个问题，优先问收款方 > 金额 > 付款账户）；"
     "回答完用 reply。",
     "- 涉及计算（AA 分摊、按比例、合计、差额）一律用 calc，不要心算。",
@@ -128,8 +130,19 @@ def system_message(state: SessionState, *, allow_write: bool) -> str:
 
 
 def history_messages(state: SessionState) -> list[Message]:
+    """最近几轮。计划轮按实际发生的样子还原：助手调用 submit_plan、工具返回执行结果。
+
+    不把展示给用户的模板结果当成助手的话放回去：实测有模型在下一轮不调用工具、照抄上一条
+    助手消息（模板结果、系统记录都被照抄过），用户以为已提交、却等不到确认框。
+    """
     out: list[Message] = []
     for t in state.history[-RECENT_TURNS:]:
         out.append(Message(role="user", content=t.user))
-        out.append(Message(role="assistant", content=t.assistant))
+        if t.plan is None:
+            out.append(Message(role="assistant", content=t.assistant))
+            continue
+        call = ToolCall(id=str(t.plan["call_id"]), name="submit_plan", arguments=t.plan["args"])
+        out.append(Message(role="assistant", tool_calls=[call]))
+        result = json.dumps(t.plan["result"], ensure_ascii=False)
+        out.append(Message(role="tool", content=result, tool_call_id=call.id))
     return out

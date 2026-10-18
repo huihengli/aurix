@@ -160,6 +160,8 @@ class PlanRun:
 class Turn:
     user: str  # 已替换引用
     assistant: str  # 渲染前（仍是引用编号）
+    # 计划轮：当时提交的 submit_plan 参数与执行结果摘要，历史里按工具调用 + 工具结果还原
+    plan: dict[str, Any] | None = None
 
 
 @dataclass

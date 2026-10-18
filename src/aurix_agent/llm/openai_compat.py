@@ -7,6 +7,8 @@ API 密钥只放在请求头里，不进入任何异常信息或日志。
 from __future__ import annotations
 
 import json
+import re
+import uuid
 from typing import Any
 
 import httpx
@@ -191,12 +193,16 @@ def _parse_response(body: dict[str, Any]) -> LLMResponse:
         )
         for c in msg.get("tool_calls") or []
     ]
+    content = msg.get("content") or ""
+    if DSML_MARK.search(content):
+        content, leaked = _parse_dsml(content)
+        calls += leaked
     usage = body.get("usage") or {}
     stop: StopReason = _STOP.get(choice.get("finish_reason") or "", "end_turn")
     if calls:
         stop = "tool_use"
     return LLMResponse(
-        content=msg.get("content") or "",
+        content=content,
         tool_calls=calls,
         stop_reason=stop,
         usage=Usage(
@@ -204,6 +210,41 @@ def _parse_response(body: dict[str, Any]) -> LLMResponse:
             output_tokens=usage.get("completion_tokens", 0),
         ),
     )
+
+
+# DeepSeek 偶尔把工具调用以自家标记写进正文（finish_reason 仍是 stop），例如
+#   <｜DSML｜invoke name="calc">
+#   <｜DSML｜parameter name="op" string="true">eval</｜DSML｜parameter>
+#   </｜DSML｜invoke>
+# 外面可能再包一层 <｜DSML｜calls> / function_calls。实测原样当成回复显示给了用户。
+_TAG = r"[｜|]+\s*DSML\s*[｜|]+\s*"
+_OPEN, _CLOSE = rf"<\s*{_TAG}", rf"<\s*/\s*{_TAG}"
+DSML_MARK = re.compile(rf"<\s*/?\s*{_TAG}")
+_DSML_INVOKE = re.compile(rf'{_OPEN}invoke\s+name="([^"]+)"\s*>(.*?){_CLOSE}invoke\s*>', re.DOTALL)
+_DSML_PARAM = re.compile(
+    rf'{_OPEN}parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?\s*>(.*?){_CLOSE}parameter\s*>',
+    re.DOTALL,
+)
+
+
+def _parse_dsml(content: str) -> tuple[str, list[ToolCall]]:
+    """把正文里的 DSML 工具调用标记还原成工具调用；正文只保留标记之前的文字。
+
+    标记残缺、解析不出任何调用时抛 ValueError：按"响应无法解析"处理（重试、降级），
+    无论如何不能把这种标记当成回复显示给用户。
+    """
+    calls: list[ToolCall] = []
+    for inv in _DSML_INVOKE.finditer(content):
+        args: dict[str, Any] = {}
+        for name, is_string, raw in _DSML_PARAM.findall(inv.group(2)):
+            args[name] = raw if is_string != "false" else json.loads(raw)
+        call_id = f"call_dsml_{uuid.uuid4().hex[:12]}"
+        calls.append(ToolCall(id=call_id, name=inv.group(1), arguments=args))
+    if not calls:
+        raise ValueError("正文里有残缺的 DSML 工具调用标记")
+    first = DSML_MARK.search(content)
+    head = content[: first.start()].strip() if first is not None else ""
+    return head, calls
 
 
 def _parse_arguments(raw: str | dict[str, Any]) -> dict[str, Any]:

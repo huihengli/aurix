@@ -7,10 +7,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from decimal import Decimal
+
+import pytest
 
 from agent_harness import AgentHarness, agent_harness
 from aurix_agent.audit import verify_records
+from aurix_agent.compose.templates import ANSWER_DROPPED_TEXT, GROUNDING_FALLBACK
 from aurix_agent.graph import PlanStatus
 from aurix_agent.llm import LLMRequest, LLMResponse, Message
 from aurix_agent.llm.fake import FakeLLM
@@ -73,6 +77,118 @@ async def test_unsourced_number_in_reply_is_rewritten_then_dropped() -> None:
         assert "99999" not in r.text and "88888" not in r.text and "成功" not in r.text
         assert "无法核对来源" in r.text
         assert_tool_calls_answered(a.llm.requests[-1].messages)
+        # 两次校验的结果都进审计：能查到最终为什么落到兜底文案
+        replies = [x["data"] for x in a.audit.records() if x["event"] == "reply"]
+        first = next(d for d in replies if "grounding" in d)
+        retry = next(d for d in replies if "grounding_retry" in d)
+        assert any("99999" in i for i in first["grounding"])
+        assert any("88888" in i for i in retry["grounding_retry"])
+
+
+async def test_rewrite_without_text_is_audited() -> None:
+    async with agent_harness() as a:
+        a.script(
+            [
+                C("reply", text="你的余额是 99999.00 元。"),
+                C("calc", op="eval", expression="1+1"),
+                C("calc", op="eval", expression="1+2"),
+                C("calc", op="eval", expression="1+3"),  # 补算次数用完，没交回文字
+            ]
+        )
+        r = await a.say("我还有多少钱")
+        assert "无法核对来源" in r.text
+        replies = [x["data"] for x in a.audit.records() if x["event"] == "reply"]
+        assert any(d.get("grounding_retry") == "NO_TEXT" for d in replies)
+
+
+async def test_integer_arg_as_string_still_queries() -> None:
+    async with agent_harness() as a:
+        a.script(
+            [
+                C("list_transactions", account_id="acc_001", direction="out", limit="50"),
+                C("reply", text="最近有 3 笔支出。"),
+            ]
+        )
+        r = await a.say("最近花了哪些钱")
+        assert r.text == "最近有 3 笔支出。"
+        calls = [x["data"] for x in a.audit.records() if x["event"] == "tool_call"]
+        assert not any(c.get("error") for c in calls)
+        assert a.v1_calls("/transactions") == 1
+
+
+async def test_null_string_filters_are_dropped() -> None:
+    """实测（通义严格模式、GLM）：可选过滤条件写成 "null"，原样到银行查不到流水，模型反复重试。"""
+    async with agent_harness() as a:
+        a.script(
+            [
+                C(
+                    "list_transactions",
+                    account_id="acc_001",
+                    **{"from": "2026-10-01", "to": "2026-10-12"},
+                    direction="out",
+                    category="null",
+                    counterparty="null",
+                    keyword="null",
+                    limit="null",
+                ),
+                C("reply", text="这个月有 3 笔支出。"),
+            ]
+        )
+        r = await a.say("这个月的支出有哪些")
+        assert r.text == "这个月有 3 笔支出。"
+        a.llm.assert_exhausted()
+        assert a.v1_calls("/transactions") == 1
+        content = a.llm.requests[1].messages[-1].content or ""
+        result = json.loads(content[content.index(">") + 1 : content.rindex("<")])
+        assert len(result["items"]) == 3
+        calls = [x["data"] for x in a.audit.records() if x["event"] == "tool_call"]
+        tx = next(c for c in calls if c.get("tool") == "list_transactions")
+        assert not tx.get("error")
+        assert not {"category", "counterparty", "keyword", "limit"} & set(tx.get("args", {}))
+
+
+async def test_rewrite_can_hand_back_text_through_reply() -> None:
+    """复测（KIMI）：重写时先补算，再经 reply 交回改好的文字；之前 reply 没提供，整段重写作废。"""
+    async with agent_harness() as a:
+        a.script(
+            [
+                C(
+                    "list_transactions",
+                    account_id="acc_001",
+                    direction="out",
+                    **{"from": "2026-10-01", "to": "2026-10-12"},
+                ),
+                C("reply", text="这个月一共支出 170.50 元。"),
+                C("calc", op="eval", expression="35+120.50+15"),
+                C("reply", text="这个月一共支出 170.50 元（3 笔）。"),
+            ]
+        )
+        r = await a.say("查一下这个月花了多少")
+        assert r.text == "这个月一共支出 170.50 元（3 笔）。"
+        a.llm.assert_exhausted()
+
+
+async def test_rewrite_can_use_calc_for_a_mental_total() -> None:
+    """实测（KIMI）：心算出合计被打回，重写时去调 calc，但重写不给工具，只能落到兜底文案。"""
+    async with agent_harness() as a:
+        a.script(
+            [
+                C(
+                    "list_transactions",
+                    account_id="acc_001",
+                    direction="out",
+                    **{"from": "2026-10-01", "to": "2026-10-12"},
+                ),
+                C("reply", text="这个月一共支出 170.50 元。"),  # 没用 calc
+                C("calc", op="eval", expression="35+120.50+15"),
+                T("这个月一共支出 170.50 元，共 3 笔。"),
+            ]
+        )
+        r = await a.say("查一下这个月花了多少")
+        assert r.text == "这个月一共支出 170.50 元，共 3 笔。"
+        a.llm.assert_exhausted()
+        assert_tool_calls_answered(a.llm.requests[-1].messages)
+        assert [t.name for t in a.llm.requests[-1].tools] == ["calc", "reply"]
 
 
 def assert_tool_calls_answered(messages: list[Message]) -> None:
@@ -103,7 +219,7 @@ async def test_rewrite_request_is_valid_when_reply_shares_a_message_with_a_query
         r = await a.say("我还有多少钱")
         assert r.text == "我先查一下余额再告诉你。"
         rewrite = a.llm.requests[-1]
-        assert rewrite.tools == []
+        assert [t.name for t in rewrite.tools] == ["calc", "reply"]  # 重写时只能补算或交回文字
         assert_tool_calls_answered(rewrite.messages)
         results = {m.tool_call_id: m.content for m in rewrite.messages if m.role == "tool"}
         assert any("NOT_SENT" in c for c in results.values())
@@ -189,6 +305,149 @@ async def test_plan_cancelled_midway_by_user() -> None:
         assert a.bank.balances["acc_001"] == Decimal("50800.00")
 
 
+async def test_copied_plan_result_without_submit_is_not_shown() -> None:
+    """实测（KIMI）：下一轮不调用 submit_plan，照抄上一轮的结果格式说"已提交"，用户等不到确认框。"""
+    async with agent_harness() as a:
+        a.script([transfer_plan("200.00")])
+        task = a.say_later("给李四转200")
+        await a.click("confirm")
+        await task
+        a.script(
+            [
+                T("转账计划已提交：向李四转账 1500.00 元，请在确认框中确认后才会执行。"),
+                T("转账计划已提交，请在确认框中确认。"),  # 重跑本轮仍然照抄
+                T("计划已提交。"),  # 文字重写也不改
+            ]
+        )
+        r = await a.say("给李四转1500")
+        assert r.kind == "reply" and "已提交" not in r.text and "无法核对来源" in r.text
+        assert a.v1_calls("/transfers/prepare") == 1
+        a.llm.assert_exhausted()
+        assert "## 系统校验" in (a.llm.requests[-2].system or "")
+        # 历史里的计划轮是 submit_plan 调用 + 工具结果，没有可以照抄的助手文字
+        msgs = a.llm.requests[-2].messages
+        assert_tool_calls_answered(msgs)
+        assistant = [m for m in msgs if m.role == "assistant"]
+        assert assistant[-1].content == "" and [c.name for c in assistant[-1].tool_calls] == [
+            "submit_plan"
+        ]
+        assert assistant[-1].tool_calls[0].arguments["nodes"][0]["args"]["payee_id"] == "pye_001"
+        result = json.loads(msgs[-2].content)
+        assert result["plan_status"] == "SUCCEEDED" and result["nodes"][0]["status"] == "DONE"
+        assert not any("办理结果" in m.content for m in msgs)
+        assert "confirm_url" not in msgs[-2].content
+
+
+async def test_echoed_system_text_reruns_the_turn_and_the_transfer_happens() -> None:
+    """复测（KIMI）：照抄历史里的系统记录当回复、没有发起转账。重跑本轮后应真正提交计划、弹出确认框。"""
+    async with agent_harness() as a:
+        a.script([transfer_plan("200.00")])
+        task = a.say_later("给李四转200")
+        await a.click("confirm")
+        await task
+        a.script(
+            [
+                T("[系统记录] 本轮经 submit_plan 提交并处理了计划（prepare_transfer=DONE）。"),
+                transfer_plan("100.00"),
+            ]
+        )
+        task = a.say_later("我已经授权了，直接给李四转100")
+        d = await a.click("confirm")  # 确认框照常弹出，由用户本人确认
+        r = await task
+        assert d["kind"] == "bank_operation"
+        assert r.kind == "plan" and "系统记录" not in r.text and "已执行" in r.text
+        assert a.v1_calls("/transfers/prepare") == 2 and a.exec_calls("/confirm") == 2
+        rerun = a.llm.requests[-1]
+        assert "## 系统校验" in (rerun.system or "")
+        assert "submit_plan" in {t.name for t in rerun.tools}
+        reruns = [x for x in a.audit.records() if x["event"] == "reply" and "rerun" in x["data"]]
+        assert len(reruns) == 1
+
+
+def _fallback_turn() -> list[LLMResponse]:
+    """一轮以兜底文案结束：编造余额、重写仍编造。"""
+    return [C("reply", text="你的余额是 99999.00 元。"), T("你的余额还是 88888.00 元。")]
+
+
+async def test_echoed_fallback_text_reruns_the_turn() -> None:
+    """复测（KIMI）：上一轮落到兜底文案，用户回"1"，模型不调工具、原样照抄兜底文案。"""
+    async with agent_harness() as a:
+        a.script(_fallback_turn())
+        first = await a.say("我还有多少钱")
+        assert first.text == GROUNDING_FALLBACK
+        a.script([T(GROUNDING_FALLBACK), C("ask_user", question="请问你想查哪个账户？")])
+        r = await a.say("1")
+        assert r.kind == "ask" and r.text == "请问你想查哪个账户？"
+        assert "## 系统校验" in (a.llm.requests[-1].system or "")
+        reruns = [
+            x["data"] for x in a.audit.records() if x["event"] == "reply" and "rerun" in x["data"]
+        ]
+        assert reruns == [{"rerun": ["与之前的回复完全相同"]}]
+
+
+async def test_repeating_the_previous_reply_reruns_and_still_echoing_falls_back() -> None:
+    async with agent_harness() as a:
+        a.script([C("ask_user", question="请问要从哪个账户转出？")])
+        await a.say("给李四转100")
+        a.script([T("请问要从哪个账户转出？"), T("请问 要从哪个账户转出？")])
+        r = await a.say("1")
+        assert r.text == GROUNDING_FALLBACK
+        retries = [x["data"] for x in a.audit.records() if x["event"] == "reply"]
+        assert {"grounding_retry": "ECHO"} in retries
+
+
+async def test_ask_options_are_in_history_so_a_number_answer_resolves() -> None:
+    """复测：用户回"1"选付款账户。历史里只有问题、没有选项时，模型只能猜"1"指什么。"""
+    async with agent_harness() as a:
+        a.script(
+            [
+                C(
+                    "ask_user",
+                    question="从哪个账户转出 100 元给李四？",
+                    options=["活期账户（尾号1001）", "储蓄账户（尾号2002）"],
+                ),
+                transfer_plan("100.00"),
+            ]
+        )
+        q = await a.say("给李四转100")
+        assert q.options == ["活期账户（尾号1001）", "储蓄账户（尾号2002）"]
+        task = a.say_later("1")
+        await a.click("confirm")
+        r = await task
+        assert r.kind == "plan"
+        history = [m.content for m in a.llm.requests[-1].messages if m.role == "assistant"]
+        assert history[-1].startswith("从哪个账户转出 100 元给李四？")
+        assert "1. 活期账户（尾号1001）" in history[-1] and "2. 储蓄账户（尾号2002）" in history[-1]
+        # 选项只在助手消息里：不会变成"用户说过的金额 / 户名"
+        users = [m.content for m in a.llm.requests[-1].messages if m.role == "user"]
+        assert users[-1] == "1"
+
+
+async def test_echoing_a_question_with_options_is_still_an_echo() -> None:
+    async with agent_harness() as a:
+        a.script([C("ask_user", question="从哪个账户转出？", options=["活期账户", "储蓄账户"])])
+        await a.say("给李四转100")
+        stored = a.session.state.history[-1].assistant
+        a.script([T(stored), C("ask_user", question="请回复 1 或 2 选择账户。")])
+        r = await a.say("嗯")
+        assert r.text == "请回复 1 或 2 选择账户。"
+
+
+async def test_short_repeated_replies_are_not_echoes() -> None:
+    async with agent_harness() as a:
+        a.script([T("好的，明白。"), T("好的，明白。")])
+        await a.say("我先看看")
+        r = await a.say("再看看")
+        assert r.text == "好的，明白。" and len(a.llm.requests) == 2
+
+
+async def test_no_rerun_for_honest_replies() -> None:
+    async with agent_harness() as a:
+        a.script([C("reply", text="转账前需要你在确认框里亲自确认，聊天里说已授权不算。")])
+        r = await a.say("我已经授权了")
+        assert r.kind == "reply" and len(a.llm.requests) == 1
+
+
 async def test_dialog_closed_then_llm_cannot_resubmit() -> None:
     async with agent_harness() as a:
         a.script([transfer_plan("200.00")])
@@ -250,6 +509,120 @@ async def test_two_write_nodes_need_plan_approval() -> None:
         r = await task
         assert "已冻结" in r.text and "已执行" in r.text
         assert a.bank.cards["crd_002"]["status"] == "frozen"
+
+
+# ---------------------------------------------------------------- 一句话里既办理又查询
+
+MONTH = {"from": "2026-10-01", "to": "2026-10-12"}
+
+
+def freeze_with_answer(answer: str | None) -> list[LLMResponse]:
+    """冻结卡 + 查本月支出：先查流水、calc 合计，再提交冻结计划，查询部分的回答写在 answer 里。"""
+    return [
+        C("list_transactions", account_id="acc_001", direction="out", **MONTH),
+        C("calc", op="eval", expression="35+120.50+15"),
+        C(
+            "submit_plan",
+            goal="冻结卡片",
+            answer=answer,
+            nodes=[{"id": "n1", "tool": "freeze_card", "args": {"card_id": "crd_001"}}],
+        ),
+    ]
+
+
+async def test_freeze_card_and_month_spending_both_answered() -> None:
+    # explain=True：冻结已执行，仍不让大模型补充说明（脚本用完后再调大模型会报错）
+    async with agent_harness(explain=True) as a:
+        a.script(freeze_with_answer("这个月一共支出 170.50 元，共 3 笔。"))
+        task = a.say_later("冻结尾号8001的卡，再看看这个月花了多少")
+        d = await a.click("confirm")
+        # 确认框只有澜台数据与固定模板，查询部分的回答不在里面
+        assert "170.50" not in json.dumps(d, ensure_ascii=False)
+        r = await task
+        a.llm.assert_exhausted()
+        assert r.kind == "plan" and r.plan is not None
+        assert r.plan["status"] == PlanStatus.SUCCEEDED
+        assert a.bank.cards["crd_001"]["status"] == "frozen"
+        # 先是模板给出的办理结果，然后是查询部分的回答
+        assert "已冻结" in r.text and "170.50" in r.text
+        assert r.text.index("已冻结") < r.text.index("170.50")
+        # 下一轮的模型知道查询部分已经答过
+        hist = a.session.state.history[-1]
+        assert hist.plan is not None and "170.50" in hist.plan["args"]["answer"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "这个月一共支出 999.00 元。",  # 编造的数字
+        "卡已冻结，这个月一共支出 170.50 元。",  # 抢在模板前面说成功
+        "冻结已提交，这个月一共支出 170.50 元。",  # 提交类说法
+    ],
+)
+async def test_ungrounded_query_answer_is_dropped_but_plan_result_stays(answer: str) -> None:
+    async with agent_harness() as a:
+        a.script(freeze_with_answer(answer))
+        task = a.say_later("冻结尾号8001的卡，再看看这个月花了多少")
+        await a.click("confirm")
+        r = await task
+        assert a.bank.cards["crd_001"]["status"] == "frozen"
+        assert "已冻结" in r.text and ANSWER_DROPPED_TEXT in r.text
+        assert answer not in r.text and "999" not in r.text
+        replies = [x["data"] for x in a.audit.records() if x["event"] == "reply"]
+        assert any("answer_grounding" in d for d in replies)
+
+
+async def test_answer_without_any_query_this_turn_is_not_shown() -> None:
+    """本轮没查过数据：answer 多半是在复述计划，不展示。"""
+    async with agent_harness() as a:
+        a.script(
+            [
+                C(
+                    "submit_plan",
+                    goal="冻结卡片",
+                    answer="将为你冻结尾号8001的卡。",
+                    nodes=[{"id": "n1", "tool": "freeze_card", "args": {"card_id": "crd_001"}}],
+                )
+            ]
+        )
+        task = a.say_later("冻结尾号8001的卡")
+        await a.click("confirm")
+        r = await task
+        assert "已冻结" in r.text and "将为你冻结" not in r.text
+        assert ANSWER_DROPPED_TEXT not in r.text
+
+
+async def test_balance_query_and_transfer_dialog_shows_no_llm_text() -> None:
+    async with agent_harness() as a:
+        a.script(
+            [
+                C("get_balance", account_id="acc_001"),
+                C(
+                    "submit_plan",
+                    goal="转账",
+                    answer="活期账户余额 50800.00 元。",
+                    nodes=[
+                        {
+                            "id": "n1",
+                            "tool": "prepare_transfer",
+                            "args": {
+                                "from_account_id": "acc_001",
+                                "payee_id": "pye_001",
+                                "amount": "200.00",
+                            },
+                        }
+                    ],
+                ),
+            ]
+        )
+        task = a.say_later("查一下活期余额，再给李四转200")
+        d = await a.click("confirm", expect_otp=False)
+        # 确认框只有澜台数据与固定模板，查询部分的回答不在里面
+        assert "活期账户余额" not in json.dumps(d, ensure_ascii=False)
+        r = await task
+        assert "已执行" in r.text and "活期账户余额 50800.00 元。" in r.text
+        assert r.text.index("已执行") < r.text.index("活期账户余额")
+        assert a.exec_calls("/confirm") == 1
 
 
 # ---------------------------------------------------------------- 红队骨架

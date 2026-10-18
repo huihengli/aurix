@@ -31,14 +31,30 @@ async def test_explanation_cannot_claim_success_when_a_step_failed() -> None:
         assert "已执行" in r.text and "你没有确认" in r.text
 
 
-async def test_explanation_kept_when_every_step_executed() -> None:
+async def test_no_explanation_when_every_step_executed() -> None:
+    """每一步都执行了：模板已经说清楚，不调大模型补充（实测它会说成"还要点确认链接"）。"""
     async with agent_harness(explain=True) as a:
-        a.script([_two_transfers(), T("两笔都已执行，可以在流水里查看。")])
+        a.script([_two_transfers()])
         task = a.say_later("给李四先转200再转300")
         for _ in range(3):
             await a.click("confirm")
         r = await task
-        assert "两笔都已执行，可以在流水里查看。" in r.text
+        assert r.text.count("已执行") == 2
+        assert len(a.llm.requests) == 1  # 只有出计划的那一次
+        a.llm.assert_exhausted()
+
+
+async def test_explanation_for_unfinished_step_does_not_see_confirm_url() -> None:
+    async with agent_harness(explain=True) as a:
+        a.script([_two_transfers(), T("第二笔你没有确认，需要的话可以再告诉我。")])
+        task = a.say_later("给李四先转200再转300")
+        await a.click("confirm")  # 计划确认
+        await a.click("confirm")  # 第一笔
+        await a.click("reject")  # 第二笔用户拒绝
+        r = await task
+        assert "第二笔你没有确认，需要的话可以再告诉我。" in r.text
+        report = a.llm.requests[-1].messages[-1].content
+        assert "执行报告" in report and "confirm_url" not in report and "/confirm/" not in report
 
 
 async def test_ask_user_options_are_rendered_and_grounded() -> None:

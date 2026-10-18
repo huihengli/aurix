@@ -13,7 +13,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import re
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from aurix_agent.bank import BANK_TOOLS, Category
@@ -65,6 +66,19 @@ _ARG_DESC: dict[str, str] = {
     "q": "搜索词：户名、备注名或账号尾号",
     "from": "起始日期 YYYY-MM-DD",
     "to": "截止日期 YYYY-MM-DD（含当天）",
+    "online": "线上交易开关：true = 开启，false = 关闭；null = 不改",
+    "overseas": "境外交易开关：true = 开启，false = 关闭；null = 不改",
+    "atm": "ATM 取现开关：true = 开启，false = 关闭；null = 不改",
+}
+# 按工具覆盖的参数说明
+_TOOL_ARG_DESC: dict[tuple[str, str], str] = {
+    ("close_card_controls", k): f"{label}：本工具只能关闭，只能填 false（关闭）或 null（不改）；"
+    "要打开（true）请用 prepare_card_controls"
+    for k, label in (
+        ("online", "线上交易开关"),
+        ("overseas", "境外交易开关"),
+        ("atm", "ATM 取现开关"),
+    )
 }
 
 
@@ -93,8 +107,9 @@ def _value_schema(meta: ToolMeta, arg: str) -> dict[str, Any]:
         s = {"type": "string", "enum": ["LANTAI", "OTHER"]}
     else:
         s = {"type": "string"}
-    if arg in _ARG_DESC:
-        s["description"] = _ARG_DESC[arg]
+    desc = _TOOL_ARG_DESC.get((meta.name, arg)) or _ARG_DESC.get(arg)
+    if desc is not None:
+        s["description"] = desc
     return s
 
 
@@ -194,6 +209,14 @@ def submit_plan_spec(vault: RefVault, reservations: Iterable[str]) -> ToolSpec:
             "type": "object",
             "properties": {
                 "goal": {"type": "string", "description": "计划目标（只写审计，不展示在确认框）"},
+                "answer": {
+                    "type": ["string", "null"],
+                    "description": (
+                        "用户这句话里除了要办理的事还有查询或提问时（如「再看看这个月花了多少」），"
+                        "在这里写对查询部分的简短回答，只用本轮工具结果里的数字，合计先用 calc 算；"
+                        "不要描述本计划、不要说已提交或成功。没有查询部分时为 null"
+                    ),
+                },
                 "nodes": {
                     "type": "array",
                     "minItems": 1,
@@ -201,7 +224,7 @@ def submit_plan_spec(vault: RefVault, reservations: Iterable[str]) -> ToolSpec:
                     "items": {"anyOf": branches},
                 },
             },
-            "required": ["goal", "nodes"],
+            "required": ["answer", "goal", "nodes"],
             "additionalProperties": False,
         },
     )
@@ -266,3 +289,80 @@ def strip_nulls(value: Any) -> Any:
     if isinstance(value, list):
         return [strip_nulls(v) for v in value]
     return value
+
+
+def _allows_null(schema: Any) -> bool:
+    t = schema.get("type") if isinstance(schema, Mapping) else None
+    return t == "null" or (isinstance(t, list) and "null" in t)
+
+
+def _optional_props(schema: Mapping[str, Any]) -> frozenset[str]:
+    props = schema.get("properties")
+    if not isinstance(props, Mapping):
+        return frozenset()
+    return frozenset(k for k, s in props.items() if _allows_null(s))
+
+
+def _is_null_text(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().lower() == "null"
+
+
+def _drop_null_text(args: Mapping[str, Any], optional: frozenset[str]) -> dict[str, Any]:
+    return {k: v for k, v in args.items() if not (k in optional and _is_null_text(v))}
+
+
+def _node_branches(spec: ToolSpec) -> dict[str, Mapping[str, Any]]:
+    """submit_plan 的节点分支，按工具名索引。"""
+    nodes = spec.input_schema.get("properties", {}).get("nodes", {})
+    out: dict[str, Mapping[str, Any]] = {}
+    for branch in nodes.get("items", {}).get("anyOf", []):
+        enum = branch.get("properties", {}).get("tool", {}).get("enum", [])
+        if len(enum) == 1 and isinstance(enum[0], str):
+            out[enum[0]] = branch
+    return out
+
+
+def _clean_node(node: Any, branches: Mapping[str, Mapping[str, Any]]) -> Any:
+    if not isinstance(node, Mapping):
+        return node
+    tool = node.get("tool")
+    branch = branches.get(tool) if isinstance(tool, str) else None
+    if branch is None:
+        return node
+    out = _drop_null_text(node, _optional_props(branch))
+    args, args_schema_ = out.get("args"), branch.get("properties", {}).get("args")
+    if isinstance(args, Mapping) and isinstance(args_schema_, Mapping):
+        out["args"] = _drop_null_text(args, _optional_props(args_schema_))
+    return out
+
+
+def drop_null_strings(spec: ToolSpec, args: Mapping[str, Any]) -> dict[str, Any]:
+    """可选字段写成字符串 "null" 时当作 null 去掉（在 `strip_nulls` 之后用）。
+
+    实测通义（严格模式）和 GLM 会把没填的可选参数写成 "null"，原样带到银行就成了真的过滤条件，
+    查询落空或报 ARGS_INVALID。只看本轮 schema 里允许 null 的字段：必填字段即使写了 "null"
+    也原样保留，交给正常校验报错，不会悄悄删掉用户真要的值。submit_plan 按节点的工具分支处理。
+    """
+    out = _drop_null_text(args, _optional_props(spec.input_schema))
+    nodes = out.get("nodes")
+    if spec.name == "submit_plan" and isinstance(nodes, list):
+        branches = _node_branches(spec)
+        out["nodes"] = [_clean_node(n, branches) for n in nodes]
+    return out
+
+
+_DIGITS = re.compile(r"\d{1,9}")
+
+
+def coerce_ints(args: Mapping[str, Any]) -> dict[str, Any]:
+    """整数参数（limit、cursor、after_id）写成数字字符串时转成整数，其它原样。
+
+    schema 写明了 integer，但不走严格模式的服务商照样会传 "50"（实测通义），银行客户端按类型
+    严格拒绝，模型要多试两次才查到流水。只接受纯数字："abc"、"-1"、"1.5" 仍交给客户端拒绝。
+    """
+    out = dict(args)
+    for k in _INT_ARGS & out.keys():
+        v = out[k]
+        if isinstance(v, str) and _DIGITS.fullmatch(v.strip()):
+            out[k] = int(v.strip())
+    return out

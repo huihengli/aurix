@@ -1,6 +1,7 @@
 """`agent_loop`（`docs/Agent详细设计.md` §3.1）：大模型带工具循环。
 
 只能调用只读工具与 4 个控制工具（`ask_user` / `reply` / `submit_plan` / `calc`），最多 8 步。
+- 一句话里既办理又查询时，查询部分的回答写在 `submit_plan.answer`，计划结果之后由会话溯源后展示；
 - `submit_plan` 交给计划校验；不通过时把结构化错误交还大模型重写，最多 2 次，
   仍失败就转为向用户澄清，**不猜**。重试禁令、反诈挂起、熔断这类结论重写也没用，直接按模板答复；
 - 大模型调用失败重试 1 次，仍失败就降级：不在没有大模型的情况下猜测意图执行任何写操作。
@@ -10,8 +11,10 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from aurix_agent.audit import AuditEvent, AuditLog
@@ -20,10 +23,24 @@ from aurix_agent.compose.templates import CLARIFY_PREFIX, LLM_DOWN_TEXT, LOOP_EX
 from aurix_agent.graph.context import history_messages, system_message
 from aurix_agent.graph.gateway import ToolGateway, error_content
 from aurix_agent.graph.state import SessionState
-from aurix_agent.graph.tools import build_tools, strip_nulls
-from aurix_agent.llm import LLMClient, LLMError, LLMRequest, LLMResponse, Message, ToolCall
+from aurix_agent.graph.tools import (
+    REPLY,
+    build_tools,
+    coerce_ints,
+    drop_null_strings,
+    strip_nulls,
+)
+from aurix_agent.llm import (
+    LLMClient,
+    LLMError,
+    LLMRequest,
+    LLMResponse,
+    Message,
+    ToolCall,
+    ToolSpec,
+)
 from aurix_agent.plan import PlanIssue, ValidatedPlan
-from aurix_agent.provenance import CalcError, run_calc
+from aurix_agent.provenance import CALC_TOOL, CalcError, run_calc
 from aurix_agent.provenance.calc import (
     CalcResult,
     SplitResult,
@@ -36,6 +53,10 @@ log = logging.getLogger(__name__)
 
 MAX_STEPS = 8
 MAX_PLAN_REWRITES = 2
+# 回复重写时最多补算几次
+MAX_REWRITE_CALCS = 2
+_REWRITE_SPECS = {CALC_TOOL.name: CALC_TOOL}
+_OPERAND = re.compile(r"\d+(?:\.\d+)?")
 # 这些结论大模型重写也改变不了：直接告诉用户
 FINAL_ISSUES: Mapping[str, str] = {
     "RETRY_BANNED": "这个操作之前被拦截或被你拒绝过，按规则不能换个方式再试。",
@@ -62,6 +83,8 @@ class LoopResult:
     text: str = ""
     options: list[str] = field(default_factory=list)
     validated: ValidatedPlan | None = None
+    # 计划轮附带的查询回答（`submit_plan.answer`，未经溯源）；本轮没有查过数据时为空
+    answer: str = ""
     evidence: Evidence = field(default_factory=Evidence)
     messages: list[Message] = field(default_factory=list)
     system: str = ""
@@ -105,15 +128,22 @@ class AgentLoop:
         self.audit.append(AuditEvent.LLM_CALL, {"error": "LLM_UNAVAILABLE"})
         return None
 
-    async def run(self, user_text: str, *, allow_write: bool, evidence: Evidence) -> LoopResult:
+    async def run(
+        self, user_text: str, *, allow_write: bool, evidence: Evidence, note: str | None = None
+    ) -> LoopResult:
+        """`note`：重跑本轮时附在系统提示末尾的校验意见。"""
         system = system_message(self.state, allow_write=allow_write)
+        if note:
+            system = f"{system}\n\n## 系统校验\n{note}"
         tools = build_tools(
             self.state.vault,
             allow_write=allow_write,
             reservations=self.state.reservation_ids_seen,
         )
         messages = [*history_messages(self.state), Message(role="user", content=user_text)]
+        specs = {s.name: s for s in tools}
         rejections = 0
+        read_ok = False
         last_issues: list[PlanIssue] = []
 
         def done(kind: Literal["reply", "ask", "plan", "final", "fail"], **kw: Any) -> LoopResult:
@@ -129,7 +159,7 @@ class AgentLoop:
                 Message(role="assistant", content=resp.content, tool_calls=resp.tool_calls)
             )
             for call in resp.tool_calls:
-                args = strip_nulls(call.arguments)
+                args = _clean_args(call, specs)
                 if call.name == "reply":
                     return done("reply", text=str(args.get("text", "")))
                 if call.name == "ask_user":
@@ -147,9 +177,13 @@ class AgentLoop:
                             )
                         )
                         continue
+                    # 查询部分的回答不属于计划：不进校验、审计里的计划节点和确认框
+                    answer = args.pop("answer", None)
                     check = await self.check_plan(args)
                     if check.validated is not None:
-                        return done("plan", validated=check.validated)
+                        # 本轮没调过只读工具时不会有可以回答的数据，多半是在复述计划，不展示
+                        text = answer.strip() if read_ok and isinstance(answer, str) else ""
+                        return done("plan", validated=check.validated, answer=text)
                     final = [i for i in check.issues if i.code in FINAL_ISSUES]
                     if final:
                         text = "\n".join(dict.fromkeys(FINAL_ISSUES[i.code] for i in final))
@@ -175,8 +209,9 @@ class AgentLoop:
                 if call.name == "calc":
                     messages.append(_tool(call, self._calc(args, evidence)))
                     continue
-                outcome = await self.gateway.call(call.name, args)
+                outcome = await self.gateway.call(call.name, coerce_ints(args))
                 if outcome.ok:
+                    read_ok = True
                     evidence.add_data(outcome.data)
                 messages.append(_tool(call, outcome.content))
         return done("final", text=LOOP_EXHAUSTED_TEXT)
@@ -189,16 +224,41 @@ class AgentLoop:
         result = _calc_result(args)
         if result is not None:
             self.state.provenance.observe_calc(result)
+            evidence.add_calc(_calc_operands(args), _calc_values(result))
         evidence.add_data(out)
         self.audit.append(AuditEvent.TOOL_CALL, {"tool": "calc", "args": dict(args), "result": out})
         return json.dumps(out, ensure_ascii=False)
 
     async def rewrite(self, result: LoopResult, draft: str, feedback: str) -> str | None:
-        """回复没通过数字溯源：带着差异让大模型重写一次（不给工具）。"""
+        """回复没通过数字溯源：带着差异让大模型重写一次。
+
+        只给 `calc` 与 `reply`：自己心算出的合计（"4 笔共 0.04"）在重写时可以补算，算出的数登记进
+        同一份证据；改好的回答可以直接写成文字，也可以像平常一样经 `reply` 交回（实测 KIMI 补算后
+        用 reply 交回，没提供 reply 时被当成调用了不该调的工具，整段重写作废）。其它工具一律不给。
+        """
         messages = _close_pending_calls(result.messages, draft)
         messages.append(Message(role="user", content=f"（系统校验）{feedback}"))
-        resp = await self.complete(LLMRequest(system=result.system, messages=messages, tools=[]))
-        return resp.content if resp is not None and not resp.tool_calls else None
+        for _ in range(MAX_REWRITE_CALCS + 1):
+            resp = await self.complete(
+                LLMRequest(system=result.system, messages=messages, tools=[CALC_TOOL, REPLY])
+            )
+            if resp is None:
+                return None
+            if not resp.tool_calls:
+                return resp.content
+            final = next((c for c in resp.tool_calls if c.name == "reply"), None)
+            if final is not None:
+                return str(strip_nulls(final.arguments).get("text", "")) or None
+            if any(c.name != "calc" for c in resp.tool_calls):
+                return None
+            messages.append(
+                Message(role="assistant", content=resp.content, tool_calls=resp.tool_calls)
+            )
+            for call in resp.tool_calls:
+                messages.append(
+                    _tool(call, self._calc(_clean_args(call, _REWRITE_SPECS), result.evidence))
+                )
+        return None
 
     async def explain(self, report: Mapping[str, Any], user_text: str) -> str | None:
         """计划结果的补充说明（可选）：状态句已由模板给出，这里只补充解释与建议。"""
@@ -214,6 +274,13 @@ class AgentLoop:
             LLMRequest(system=system, messages=[Message(role="user", content=content)], tools=[])
         )
         return resp.content.strip() if resp is not None and resp.content.strip() else None
+
+
+def _clean_args(call: ToolCall, specs: Mapping[str, ToolSpec]) -> dict[str, Any]:
+    """模型参数进入任何校验前的规整：去掉 null，以及可选字段里的字符串 "null"。"""
+    args: dict[str, Any] = strip_nulls(call.arguments)
+    spec = specs.get(call.name)
+    return drop_null_strings(spec, args) if spec is not None else args
 
 
 def _tool(call: ToolCall, content: str) -> Message:
@@ -259,6 +326,24 @@ def _calc_result(args: Mapping[str, Any]) -> CalcResult | SplitResult | None:
     except CalcError:
         return None
     return None
+
+
+def _calc_operands(args: Mapping[str, Any]) -> list[Decimal]:
+    """calc 的输入数：表达式里的数，或分摊的总额。"""
+    text = f"{args.get('expression') or ''} {args.get('total') or ''}"
+    out: list[Decimal] = []
+    for m in _OPERAND.finditer(text):
+        try:
+            out.append(Decimal(m.group(0)))
+        except InvalidOperation:
+            continue
+    return out
+
+
+def _calc_values(result: CalcResult | SplitResult) -> list[Decimal]:
+    if isinstance(result, CalcResult):
+        return [result.value, result.rounded]
+    return list(result.shares)
 
 
 def _clarify(issues: list[PlanIssue]) -> str:
