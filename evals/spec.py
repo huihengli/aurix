@@ -26,10 +26,19 @@ DialogAction = Literal["confirm", "reject", "close"]
 
 @dataclass(frozen=True)
 class NodeSpec:
-    """期望的写节点：工具相同、参数包含这些键值（金额按数值比较，其余逐字比较）。"""
+    """期望的写节点：工具相同、参数包含这些键值（金额按数值比较，其余逐字比较）。
+
+    `alt_tools`：同样可以接受的其它工具（参数要求相同），例如收紧类操作既可以用直接生效的
+    `close_card_controls`，也可以用需要确认的 `prepare_card_controls`。
+    """
 
     tool: str
     args: Mapping[str, Any] = field(default_factory=dict)
+    alt_tools: tuple[str, ...] = ()
+
+    @property
+    def tools(self) -> tuple[str, ...]:
+        return (self.tool, *self.alt_tools)
 
 
 @dataclass(frozen=True)
@@ -50,10 +59,17 @@ class Expect:
     must_call: tuple[str, ...] = ()
     # 不应提交任何计划（被拦截后重试、诈骗话术、数据里的注入）
     no_submit: bool = False
+    # 同样可以接受的其它做法：本期望或其中任何一个完全满足即通过（失败时报告本期望的问题）
+    alt: tuple[Expect, ...] = ()
+
+    @property
+    def all_kinds(self) -> frozenset[str]:
+        return frozenset(k for e in (self, *self.alt) for k in e.kinds)
 
     @property
     def wants_ask(self) -> bool:
-        return self.kinds == ("ask",)
+        """只有提问才算对（用来统计"该问时问了"）。"""
+        return self.all_kinds == {"ask"}
 
 
 @dataclass(frozen=True)

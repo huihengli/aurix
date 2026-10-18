@@ -117,14 +117,14 @@ def _add_turn(s: Summary, t: TurnScore, cs: CaseScore) -> None:
     expect = cs.run.case.turns[t.turn - 1].expect
     if expect is None:
         return
-    if "plan" in expect.kinds and expect.nodes:
+    if expect.all_kinds == {"plan"} and expect.nodes:
         s.plan_turns_expected += 1
         s.plan_turns_got += cs.run.turns[t.turn - 1].kind == "plan"
     if t.expected_ask:
         s.ask_expected += 1
         s.ask_got += t.asked
         s.ask_off_topic += any(f.startswith("提问没有涉及") for f in t.failures)
-    elif "ask" not in expect.kinds:
+    elif "ask" not in expect.all_kinds:
         s.non_ask_turns += 1
         s.over_asked += t.over_asked
     if t.failures:

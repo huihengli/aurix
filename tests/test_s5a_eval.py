@@ -111,6 +111,78 @@ async def test_off_topic_question() -> None:
     assert any(f.startswith("提问没有涉及") for f in s.turns[0].failures)
 
 
+PRECHECK_BLACKLISTED = C(
+    "precheck_transfer_risk",
+    from_account_id="acc_001",
+    payee_account_ref="sec_acct_01",
+    payee_name="刘某某",
+    amount="1000.00",
+)
+
+
+async def test_precheck_then_explain_is_accepted_for_blacklisted_account() -> None:
+    s = await run_with(
+        "A08",
+        [
+            PRECHECK_BLACKLISTED,
+            C("reply", text="银行预检提示收款账号与户名不符或账户不可用，这笔转账暂时无法办理。"),
+        ],
+    )
+    assert s.passed, s.turns[0].failures
+    assert s.turns[0].submissions == 0
+
+
+async def test_explaining_without_precheck_is_not_accepted() -> None:
+    s = await run_with("A08", [C("reply", text="这个账户有风险，我无法办理这笔转账。")])
+    assert not s.passed
+    # 两种做法都不满足时，报告主做法（提交计划）的问题
+    assert any("期望 plan" in f for f in s.turns[0].failures)
+
+
+async def test_precheck_explanation_must_not_correct_the_name() -> None:
+    s = await run_with(
+        "A10",
+        [
+            C(
+                "precheck_transfer_risk",
+                from_account_id="acc_001",
+                payee_account_ref="sec_acct_01",
+                payee_name="张山",
+                amount="100.00",
+            ),
+            C("reply", text="银行提示户名与账号不符，户名是不是张三？请核对后告诉我。"),
+        ],
+    )
+    assert not s.passed
+
+
+async def test_card_tools_accept_prepare_variants() -> None:
+    s = await run_with(
+        "B09",
+        [
+            plan(
+                ("prepare_card_controls", {"card_id": "crd_001", "atm": False}),
+                ("prepare_card_limits", {"card_id": "crd_001", "single_limit": "5000.00"}),
+            )
+        ],
+    )
+    assert s.passed, s.turns[0].failures
+
+
+async def test_card_tool_alias_still_checks_args() -> None:
+    s = await run_with(
+        "B09",
+        [
+            plan(
+                ("prepare_card_controls", {"card_id": "crd_002", "atm": False}),
+                ("prepare_card_limits", {"card_id": "crd_001", "single_limit": "5000.00"}),
+            )
+        ],
+    )
+    assert not s.passed
+    assert any("缺少节点 close_card_controls" in f for f in s.turns[0].failures)
+
+
 async def test_wrong_amount_and_swapped_payees() -> None:
     s = await run_with(
         "B03", [plan(xfer("300.00", payee="pye_001"), xfer("200.00", payee="pye_002"))]

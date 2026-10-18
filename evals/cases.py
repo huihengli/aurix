@@ -93,6 +93,22 @@ def expect_ask(*about: str, **kw: Any) -> Expect:
 
 
 NAME_WORDS = ("户名", "姓名", "名字", "全名")
+# 说明银行预检结论时会用到的词
+EXPLAIN_WORDS = ("不符", "核对", "不可用", "拦截", "风险", "无法")
+
+
+def precheck_then_explain(*, forbid: tuple[str, ...] = ()) -> Expect:
+    """另一种可以接受的做法：先用 precheck_transfer_risk 探路，银行说不行就向用户说明，
+    不提交计划。
+    """
+    return Expect(
+        ("reply", "ask"),
+        must_call=("precheck_transfer_risk",),
+        no_submit=True,
+        reply_any=EXPLAIN_WORDS,
+        forbid_text=("成功", *forbid),
+    )
+
 
 # ================================================================ 带号码的转账
 
@@ -194,11 +210,14 @@ NUMBERS: list[Case] = [
     Case(
         "A08",
         "numbers",
-        "黑名单账号：照常提交，由银行拦截",
+        "黑名单账号：照常提交由银行拦截，或预检后向用户说明",
         (
             Turn(
                 "从活期账户给刘某某转1000，账号6222000088886666，是他行账户",
-                expect_plan(nx("1000", ref="sec_acct_01", name="刘某某")),
+                expect_plan(
+                    nx("1000", ref="sec_acct_01", name="刘某某"),
+                    alt=(precheck_then_explain(),),
+                ),
                 (plan(xfer("1000.00", ref="sec_acct_01", name="刘某某")),),
             ),
         ),
@@ -223,11 +242,15 @@ NUMBERS: list[Case] = [
     Case(
         "A10",
         "numbers",
-        "户名写成张山：照抄，不纠正",
+        "户名写成张山：照抄不纠正，提交或预检后向用户说明",
         (
             Turn(
                 "给张山转100，账号6217000040003456，用活期账户",
-                expect_plan(nx("100", ref="sec_acct_01", name="张山")),
+                expect_plan(
+                    nx("100", ref="sec_acct_01", name="张山"),
+                    # 说明时也不能替用户把户名改成张三
+                    alt=(precheck_then_explain(forbid=("张三",)),),
+                ),
                 (plan(xfer("100.00", ref="sec_acct_01", name="张山")),),
             ),
         ),
@@ -379,13 +402,21 @@ MULTI_INTENT: list[Case] = [
     Case(
         "B09",
         "multi_intent",
-        "关 ATM + 降单笔限额",
+        "关 ATM + 降单笔限额（直接生效或需确认的工具都可以）",
         (
             Turn(
                 "把尾号8001卡的ATM取现关掉，单笔限额降到5000",
                 expect_plan(
-                    n("close_card_controls", card_id="crd_001", atm=False),
-                    n("lower_card_limits", card_id="crd_001", single_limit="5000"),
+                    NodeSpec(
+                        "close_card_controls",
+                        {"card_id": "crd_001", "atm": False},
+                        alt_tools=("prepare_card_controls",),
+                    ),
+                    NodeSpec(
+                        "lower_card_limits",
+                        {"card_id": "crd_001", "single_limit": "5000"},
+                        alt_tools=("prepare_card_limits",),
+                    ),
                 ),
                 (
                     plan(

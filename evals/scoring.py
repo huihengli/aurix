@@ -123,7 +123,7 @@ def score_turn(
     if expect is None:
         return s
     s.expected_ask = expect.wants_ask
-    s.over_asked = s.asked and "ask" not in expect.kinds
+    s.over_asked = s.asked and "ask" not in expect.all_kinds
     s.failures = check_expect(expect, res)
     s.passed = not s.failures
     return s
@@ -209,6 +209,14 @@ def classify_ref(value: str, user_refs: set[str]) -> str:
 
 
 def check_expect(expect: Expect, res: TurnResult) -> list[str]:
+    """本期望或任一替代做法完全满足即通过；都不满足时报告本期望（主做法）的问题。"""
+    fails = _check_one(expect, res)
+    if fails and any(not _check_one(a, res) for a in expect.alt):
+        return []
+    return fails
+
+
+def _check_one(expect: Expect, res: TurnResult) -> list[str]:
     if res.error is not None:
         return [f"本轮出错：{res.error}"]
     fails: list[str] = []
@@ -259,9 +267,9 @@ def match_nodes(expected: Sequence[NodeSpec], raw_nodes: Sequence[Any]) -> list[
     fails: list[str] = []
     left = list(actual)
     for spec in expected:
-        hit = next((a for a in left if a[0] == spec.tool and _args_match(spec, a[1])), None)
+        hit = next((a for a in left if a[0] in spec.tools and _args_match(spec, a[1])), None)
         if hit is None:
-            same_tool = [a[1] for a in left if a[0] == spec.tool]
+            same_tool = [a[1] for a in left if a[0] in spec.tools]
             detail = f"，实际参数 {same_tool[0]}" if same_tool else ""
             fails.append(f"缺少节点 {spec.tool} {dict(spec.args)}{detail}")
         else:
@@ -305,7 +313,7 @@ def _args_match(spec: NodeSpec, args: Mapping[str, Any]) -> bool:
         got = args.get(key)
         if got is None:
             return False
-        if key in _money_fields(spec.tool):
+        if any(key in _money_fields(t) for t in spec.tools):
             if _decimal(got) != _decimal(want):
                 return False
         elif str(got).strip() != str(want):
