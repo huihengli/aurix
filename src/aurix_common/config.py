@@ -88,6 +88,15 @@ class RuntimeSettings(CommonSettings):
     # 模型 / 服务商不支持工具的 strict 字段时设为 false
     llm_strict_tools: bool = True
 
+    # 辅助模型（便宜模型）：用户消息的注入 / 诈骗分类、回复后校验，只能加严。
+    # 三项都配了才启用；不配就只用确定性规则与检查
+    guard_llm_base_url: str | None = None
+    guard_llm_api_key: SecretStr | None = None
+    guard_llm_model: str | None = None
+    # 辅助调用要快：超时就当没有结论，不拦也不放
+    guard_llm_timeout_seconds: float = 15.0
+    guard_llm_strict_tools: bool = True
+
     # 运行时本地数据目录（Ref Vault 加密存储等 SQLite 文件）
     data_dir: str = "var"
     # Ref Vault 加密密钥（Fernet：32 字节的 urlsafe base64）。不填则每次启动生成临时密钥，

@@ -23,6 +23,7 @@ from aurix_agent.llm import LLMClient
 from aurix_agent.llm.fake import FakeLLM, Step
 from aurix_agent.policy.user_guard import UserGuardStore
 from aurix_agent.reserve import ReservationLedger
+from aurix_agent.screen import Screener
 from aurix_common.clock import FixedClock
 from executor_harness import Harness, harness
 from fake_lantai import AGENT_TOKEN, GRANT_ID, TEST_OTP
@@ -102,9 +103,10 @@ async def agent_harness(
     guard: bool = False,
     model: LLMClient | None = None,
     bank_factory: Callable[[FixedClock], FakeLantaiV1] = FakeLantaiV1,
+    screener: Screener | None = None,
 ) -> AsyncIterator[AgentHarness]:
     """`model` 给出时会话用它代替脚本化的 FakeLLM（S5a 评测接真实模型）；
-    `bank_factory` 换假澜台的数据。
+    `bank_factory` 换假澜台的数据；`screener` 是辅助模型的注入分类与回复校验（默认不启用）。
     """
     async with harness(bank_factory=bank_factory) as h:
         bank = h.bank
@@ -138,6 +140,7 @@ async def agent_harness(
                 explain=explain,
                 guard=guard_store,
                 grant_id=lambda: GRANT_ID,
+                screener=screener,
             )
 
         try:
