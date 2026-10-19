@@ -51,3 +51,14 @@ def classify(text: str, run: PlanRun | None) -> Route:
 def reasserts(text: str) -> bool:
     """用户原话里有明确的再次请求（"再转一次""还是转给他""帮我重新办"）。"""
     return bool(_REASSERT.search(text)) and not _CANCEL.search(text)
+
+
+# 用户这句话里有没有查询或提问（只决定"查询部分没能展示"的提示要不要出现，不参与任何放行判断）
+_QUERY_CUE = re.compile(
+    r"查|看看|看下|看一下|瞧|多少|几笔|几张|余额|花了|花销|支出|收入|进账|明细|流水|账单|记录"
+    r"|收益|赚|亏|持仓|统计|汇总|列一下|列出|哪些|哪个|什么|吗|呢|？|\?"
+)
+
+
+def asks_query(text: str) -> bool:
+    return bool(_QUERY_CUE.search(text))

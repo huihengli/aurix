@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -10,7 +10,7 @@ import pytest
 
 from aurix_agent.bank import BANK_TOOLS, Category
 from aurix_agent.compose.grounding import Evidence, check_reply, feedback
-from aurix_agent.graph.router import Route, classify, reasserts
+from aurix_agent.graph.router import Route, asks_query, classify, reasserts
 from aurix_agent.graph.tools import (
     READ_TOOLS,
     build_tools,
@@ -570,3 +570,27 @@ def test_time_scoped_statistics_are_not_success_claims(text: str) -> None:
 def test_real_success_claims_are_still_flagged(text: str) -> None:
     issues = check_reply(text, Evidence(), success_allowed=False)
     assert "success_word" in {i.kind for i in issues}
+
+
+@pytest.mark.parametrize(
+    ("text", "want"),
+    [
+        ("冻结尾号8001的卡，再看看这个月花了多少", True),
+        ("查一下活期余额，再给李四转200", True),
+        ("顺便告诉我理财赚了多少", True),
+        ("我的卡现在能用吗", True),
+        ("从活期给李四转200，给老王转300", False),
+        ("不对，账号是6217000040003456，从活期转", False),
+        ("把澜视频会员的代扣取消了", False),
+        ("关掉尾号8001卡的境外交易", False),
+    ],
+)
+def test_asks_query(text: str, want: bool) -> None:
+    assert asks_query(text) is want
+
+
+def test_answer_field_says_not_for_balance_checked_only_to_transact() -> None:
+    vault = RefVault(FixedClock(datetime(2026, 10, 12, tzinfo=UTC)))
+    spec = submit_plan_spec(vault, [])
+    desc = spec.input_schema["properties"]["answer"]["description"]
+    assert "只是为了办理而查的数据" in desc
