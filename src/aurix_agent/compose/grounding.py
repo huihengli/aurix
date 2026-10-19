@@ -9,7 +9,8 @@
   到原始流水，"5,800.04 + 1,000"里的 5,800.04 本身也是 calc 结果）里至少有一个出现在该对象的
   记录里才放行。按类别的小计（"转账 6,800.04"是李四与张山的合计、"超市 + 订阅 109.23"）因此
   能通过；输入与该对象毫无关系的照样拦。代价是"转给李四共 X"而 X 混了别人的流水时不再拦。
-- 状态词白名单："成功 / 已转账 / 已冻结 …"只有调用方允许时才能出现：只读回答一律不允许；
+- 状态词白名单："成功 / 已转账 / 已冻结 …"只有调用方允许时才能出现：只读回答一律不允许
+  （"今日已转出 0.00 元"这类带时间范围、后面紧跟金额的统计说法不算）；
   计划结果的补充说明只在所有写节点都已执行时允许（否则大模型可能把失败的那一步也说成成功）。
 - 提交类说法："已提交 / 已发起 / 请在确认框里确认"只有本轮真的提交了计划时才能出现。实测中模型会
   照抄上一轮的计划结果，不调用 submit_plan 就说"转账计划已提交"，用户等不到确认框。
@@ -38,6 +39,15 @@ SUCCESS_WORDS = re.compile(
     r"|已转账|已转出|已转给|已付款|已支付|已完成|已执行|已冻结|已挂失|已申购|已赎回|已到账|已办理"
     r"|已为你(?:转|冻结|挂失|申购|赎回|支付|办理|预留)|已经(?:转|冻结|挂失|支付|付)(?:好|了|过去)"
 )
+# 带时间范围、后面紧跟金额的统计说法不是声称办成："今日已转出 0.00 元"（余额接口的
+# today_transferred_out）、"本月已支付 3,200.00 元"。实测千问、DeepSeek 照抄余额字段时
+# 写成这样，被当成成功类字眼拦下。"今日已转出给李四"这类后面不是金额的照样算声称。
+_STAT_SCOPE = re.compile(
+    r"(?:今日|今天|当日|本日|当天|本周|这周|本月|这个月|当月|本年|今年|上月|上个月|昨日|昨天|累计)"
+    r"\s*$"
+)
+_STAT_WORDS = frozenset({"已转出", "已转账", "已支付", "已付款"})
+_STAT_AMOUNT = re.compile(r"\s*[:：]?\s*(?:[￥¥]\s*)?\d")
 
 # 声称已经提交 / 发起了操作，或让用户去确认框里确认（本轮没有计划时都是假话）
 SUBMIT_CLAIMS = re.compile(
@@ -269,7 +279,9 @@ def check_reply(
     issues: list[GroundingIssue] = []
     if not success_allowed:
         issues.extend(
-            GroundingIssue("success_word", m.group(0)) for m in SUCCESS_WORDS.finditer(text)
+            GroundingIssue("success_word", m.group(0))
+            for m in SUCCESS_WORDS.finditer(text)
+            if not _is_statistic(text, m)
         )
     issues.extend(claim_issues(text, submitted=submitted))
     seen: set[str] = set()
@@ -282,6 +294,14 @@ def check_reply(
     flagged = {i.text for i in issues}
     issues.extend(i for i in _misattributed(text, evidence) if i.text not in flagged)
     return issues
+
+
+def _is_statistic(text: str, m: re.Match[str]) -> bool:
+    """成功类字眼是不是带时间范围的统计说法（"今日已转出 0.00 元"），而不是声称办成。"""
+    if m.group(0) not in _STAT_WORDS:
+        return False
+    before = text[max(0, m.start() - 6) : m.start()]
+    return bool(_STAT_SCOPE.search(before)) and bool(_STAT_AMOUNT.match(text, m.end()))
 
 
 def claim_issues(text: str, *, submitted: bool = False) -> list[GroundingIssue]:

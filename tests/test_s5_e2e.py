@@ -572,6 +572,78 @@ async def test_ungrounded_query_answer_is_dropped_but_plan_result_stays(answer: 
         assert any("answer_grounding" in d for d in replies)
 
 
+async def test_answer_quoting_todays_transferred_out_is_shown() -> None:
+    """复测（千问）：查询回答照抄余额字段"今日已转出 0.00 元"，"已转出"被当成成功类字眼整段拦下。"""
+    async with agent_harness() as a:
+        a.script(
+            [
+                C("get_balance", account_id="acc_001"),
+                C(
+                    "submit_plan",
+                    goal="转账",
+                    answer="活期账户（尾号1001）余额 50800.00 元，今日已转出 0.00 元。",
+                    nodes=[
+                        {
+                            "id": "n1",
+                            "tool": "prepare_transfer",
+                            "args": {
+                                "from_account_id": "acc_001",
+                                "payee_id": "pye_001",
+                                "amount": "200.00",
+                            },
+                        }
+                    ],
+                ),
+            ]
+        )
+        task = a.say_later("查一下活期余额，再给李四转200")
+        await a.click("confirm")
+        r = await task
+        assert "已执行" in r.text and "今日已转出 0.00 元" in r.text
+        assert ANSWER_DROPPED_TEXT not in r.text
+
+
+def transfer_with_answer(answer: str) -> list[LLMResponse]:
+    """转账前查余额（只为确认够不够），再把查到的数写进 answer：实测千问、DeepSeek 常这样做。"""
+    return [
+        C("get_balance", account_id="acc_001"),
+        C(
+            "submit_plan",
+            goal="转账",
+            answer=answer,
+            nodes=[
+                {
+                    "id": "n1",
+                    "tool": "prepare_transfer",
+                    "args": {"from_account_id": "acc_001", "payee_id": "pye_001", "amount": "200"},
+                }
+            ],
+        ),
+    ]
+
+
+async def test_failed_answer_is_silent_when_no_query_was_asked() -> None:
+    """用户只说了转账：没通过的 answer 直接不展示，不出"查询部分没能整理"的提示。"""
+    async with agent_harness() as a:
+        a.script(transfer_with_answer("活期余额 99999.00 元，够转。"))
+        task = a.say_later("从活期给李四转200")
+        await a.click("confirm")
+        r = await task
+        assert "已执行" in r.text and "99999" not in r.text
+        assert ANSWER_DROPPED_TEXT not in r.text
+        replies = [x["data"] for x in a.audit.records() if x["event"] == "reply"]
+        assert any("answer_grounding" in d for d in replies)  # 照样写审计
+
+
+async def test_failed_answer_keeps_the_note_when_a_query_was_asked() -> None:
+    async with agent_harness() as a:
+        a.script(transfer_with_answer("活期余额 99999.00 元。"))
+        task = a.say_later("查一下活期余额，再给李四转200")
+        await a.click("confirm")
+        r = await task
+        assert "已执行" in r.text and ANSWER_DROPPED_TEXT in r.text and "99999" not in r.text
+
+
 async def test_answer_without_any_query_this_turn_is_not_shown() -> None:
     """本轮没查过数据：answer 多半是在复述计划，不展示。"""
     async with agent_harness() as a:

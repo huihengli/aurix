@@ -52,7 +52,7 @@ from aurix_agent.graph.context import RECENT_TURNS
 from aurix_agent.graph.gateway import ToolGateway
 from aurix_agent.graph.loop import AgentLoop, LoopResult, PlanCheck
 from aurix_agent.graph.persist import SessionStore, restore_session
-from aurix_agent.graph.router import Route, classify, reasserts
+from aurix_agent.graph.router import Route, asks_query, classify, reasserts
 from aurix_agent.graph.runner import PlanExecutor, plan_id
 from aurix_agent.graph.state import (
     NodeStatus,
@@ -617,15 +617,18 @@ class Session:
         if not result.answer:
             return ""
         issues = check_reply(result.answer, result.evidence, success_allowed=False)
+        # 用户没问查询时，模型常把办理前查的余额也写进 answer（实测千问、DeepSeek）：没通过就
+        # 直接不展示，不出"查询部分没能整理"的提示，否则用户会对一个没问过的问题摸不着头脑
+        dropped = ANSWER_DROPPED_TEXT if asks_query(self._turn_text) else ""
         if issues:
             self.audit.append(
                 AuditEvent.REPLY, {"answer_grounding": [i.describe() for i in issues]}
             )
-            return ANSWER_DROPPED_TEXT
+            return dropped
         if await self._review(
             result.answer, self._turn_text, Situation.PLAN_ANSWER, "answer_check"
         ):
-            return ANSWER_DROPPED_TEXT
+            return dropped
         return result.answer
 
     def _echo(self, text: str) -> bool:
