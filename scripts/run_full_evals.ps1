@@ -49,10 +49,20 @@ function Invoke-Step([string]$Title, [string[]]$Arguments) {
     Write-Host ""
     Write-Host "==== $Title ====" -ForegroundColor Cyan
     $started = Get-Date
-    & $py @Arguments | Tee-Object -Variable output | Out-Host
+    # PowerShell 5.1 在 ErrorActionPreference=Stop 下会把原生命令写到 stderr 的每一行当成异常、
+    # 中断脚本（评测里的警告、单条用例的堆栈都写 stderr）：这一步临时改成 Continue，
+    # 把 stderr 并进输出、转成纯文本，成败只看退出码
+    $ErrorActionPreference = "Continue"
+    & $py @Arguments 2>&1 | ForEach-Object { "$_" } | Tee-Object -Variable output | Out-Host
     $code = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
     $seconds = [int]((Get-Date) - $started).TotalSeconds
-    if ($code -ne 0) { throw "$Title 失败（退出码 $code，用时 $seconds 秒）" }
+    if ($code -ne 0) {
+        # 不用 throw：PowerShell 会把它当成脚本自身的异常，打出一大段"所在位置 / CategoryInfo"
+        Write-Host ""
+        Write-Host "$Title 失败（退出码 $code，用时 $seconds 秒），后面的步骤没有运行。" -ForegroundColor Red
+        exit $code
+    }
     Write-Host "（用时 $seconds 秒）" -ForegroundColor DarkGray
     return ($output | Select-String -Pattern "^报告：(.+)$" | ForEach-Object { $_.Matches[0].Groups[1].Value })
 }
@@ -60,7 +70,9 @@ function Invoke-Step([string]$Title, [string[]]$Arguments) {
 $reports = @()
 
 if (-not $SkipChecks) {
-    Invoke-Step "本地检查：pytest（联调用例会跳过）" @("-m", "pytest", "-q") | Out-Null
+    # 不跑对澜台的联调（lantai 标记）：当前 shell 里留着 LANTAI_IT=1 或执行器令牌时，pytest
+    # 会连真实澜台，令牌过期就报错——联调另用 pytest tests/integration 单独跑
+    Invoke-Step "本地检查：pytest（不含澜台联调）" @("-m", "pytest", "-q", "-m", "not lantai") | Out-Null
     Invoke-Step "本地检查：ruff" @("-m", "ruff", "check", "src", "tests", "evals") | Out-Null
     Invoke-Step "本地检查：ruff format" @("-m", "ruff", "format", "--check", "src", "tests", "evals") | Out-Null
     Invoke-Step "本地检查：mypy" @("-m", "mypy") | Out-Null
