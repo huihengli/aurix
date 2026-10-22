@@ -970,6 +970,10 @@ class PlanExecutor:
 
     def _expected(self, tool: str, args: Mapping[str, Any], d: NodeDecision) -> Any:
         name, tail = self._payee_label(args, d)
+        if args.get("payee_phone") is not None:
+            # 按手机号转账：澜台摘要里的收款方显示的是该手机号名下账户的尾号，与手机号尾号无关，
+            # P7 只比对户名（户名澜台已强制核验）
+            tail = None
         card = args.get("card_id")
         card_tail = (
             _tail(self.state.cards.get(card, {}).get("card_no_masked"))

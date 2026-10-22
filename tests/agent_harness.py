@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -58,6 +58,7 @@ class AgentHarness:
     exec_switch: Switch
     guard: UserGuardStore | None = None
     make_session: Callable[[str], Session] | None = None
+    clicks: list[tuple[str, str]] = field(default_factory=list)  # (确认框类型, 用户的操作)
 
     def other_session(self, session_id: str) -> Session:
         """同一用户、同一授权下的另一个会话（换会话编号）。"""
@@ -87,7 +88,12 @@ class AgentHarness:
             otp = TEST_OTP
         r = await self.h.act(d, action, otp=otp)
         assert r.status_code == 200, r.text
+        self.clicks.append((d["kind"], action))
         return d
+
+    def bank_confirm_clicks(self) -> int:
+        """用户在银行操作确认框里点"确认"的次数（计划确认、Agent 侧确认不调用 /api/exec）。"""
+        return sum(1 for kind, act in self.clicks if kind == "bank_operation" and act == "confirm")
 
     def exec_calls(self, kind: str | None = None) -> int:
         return len(self.bank.exec_calls(kind))
