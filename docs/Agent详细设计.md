@@ -379,8 +379,22 @@ Watcher { id, type: aa_collect | txn_alert | op_status | reservation_shortfall .
 主动消息先写入每个用户的 outbox，由渠道适配器投递（现阶段先用命令行或简易网页展示）。主动消息也走数字溯源和渲染。
 
 ### 10.5 实时异常提醒
-`txn_out` 事件进入规则引擎：凌晨（0–6 点）、境外、单笔超过近 90 天均值的 3 倍、首次商户。命中后推送提醒，并附"立即冻结卡片"的快捷确认（`agent_action`）。
-凌晨只作辅助信号（S6 联调：真实演示数据里夜间小额消费有上百笔，单独提醒全是噪音），与 `analysis/reports.py` 的 `find_anomalies` 同一口径。
+`txn_out` 事件进入规则引擎：凌晨（0–6 点）、境外、单笔超过近 90 天均值的 3 倍、首次商户。命中后推送提醒，并附"立即冻结卡片"的快捷回复。
+凌晨只作辅助信号（S6 联调：真实演示数据里夜间小额消费有上百笔，单独提醒全是噪音），与 `analysis/reports.py` 的 `find_anomalies` 同一口径（`anomaly_reasons`）。
+"冻结卡片"是提醒里的快捷回复，不是主动弹出的确认框：用户回复后走正常的冻结计划（`freeze_card` 的 `agent_action` 一键确认样式）。与 §10.3 同理，确认框只在用户回应后由计划流程弹出。
+
+### 10.6 实现（S7）
+
+| 设计 | 代码 |
+|---|---|
+| Event Poller | `triggers/engine.py` `TriggerEngine.tick()`：运行时每次轮询（默认 5 秒）跑一轮，按用户；游标存 `TriggerStore.state`，首次接入从最新事件之后开始（返回有 `latest_id` 就用它，没有就翻到最后一页） |
+| 监听器 | AA 跟踪 `aa`（每个参与人一行应收）：`txn_in` 的对方名称包含参与人称呼、金额等于应收即记为已收，每笔只匹配一人；到期列出谁还没转。异常与缺口不需要逐条登记监听，事件到达时按规则判断 |
+| 调度器 | 定时提醒 `schedules`（每月 1–28 日或某一天；到点后每月的推到下一个还没到的日子，离线很久只补一次）、续费提醒（代扣日前 3 天，附代扣预测）、生日联动（来自长期记忆的生日：生日所在月或前 7 天提醒预留，前两天提醒订花订蛋糕并带上相关预留的余额）、定期到期（`deposit` 事件）、预留到期释放、每天一次的预留缺口检查 |
+| Outbox | 去重与留存在 `TriggerStore.notices`（键按"哪件事 + 哪一天 / 哪个状态"，同一件事只提醒一次，重启不重复）；投递到运行时的用户级出口 `GET /outbox`；最近 3 天的提醒进入下一轮上下文，用户常常是在回应它们 |
+
+- 引擎只调用只读接口（`get_events`、`list_mandates`、`get_balance`、`list_payees`、`list_accounts`、`list_transactions`），没有 prepare、没有确认框。
+- 主动消息全部是模板：数字来自澜台数据或本地存储里用户确认过的值，不经大模型，所以不需要数字溯源；银行数据里的商户名、对方名称先过注入检查（含疑似指令的整段隐藏）与号码打码。提醒不写余额本身（会落盘、进上下文）。
+- 定时提醒、AA 跟踪的创建与取消是计划节点（`schedule_create` / `aa_track` / `trigger_cancel`，黄色 `agent_action`）；进行中的提醒进入上下文，定时转账提醒的金额登记为扣款金额来源（用户确认过），用户回应提醒时不用再说一遍金额。
 
 ---
 
@@ -395,6 +409,13 @@ Watcher { id, type: aa_collect | txn_alert | op_status | reservation_shortfall .
 | `facts_log` | 记忆每次变更的来源（哪一轮、哪句话） | 自动 |
 
 **防记忆投毒**：工具返回的内容（备注、商户名等）永远不能写入记忆；记忆在提示词中同样放在数据边界内。
+
+**实现（S7）**：`memory/store.py`（`DATA_DIR/memory.sqlite3`，按用户，跨会话）。
+- 计划工具 `remember_relation`（关系、`payee_id`、称呼、生日 MM-DD）、`remember_preference`（`default_account` / `nickname`）、`forget_memory`；大模型没有直接读写记忆的工具，记忆由运行时放进上下文（`<local_data source="memory" trust="user_confirmed">`）。
+- 来源规则（`plan/local_rules.py`）：关系、称呼逐字来自用户本会话的话，不含号码、引用编号、占位符；生日必须是用户说过的月日（"11月22日""11-22""十一月二十二日"）；`payee_id` / 账户 ID 必须在 ID 登记表里。
+- 每条记忆单独弹 `memory_write` 确认框（计划确认不覆盖它），确认框只显示关系、收款人户名与尾号、称呼、生日；核销凭证后用 `LocalApproval`（绑定这条变更的哈希）写入，否则存储拒绝。同一关系后记的字段与先记的合并。
+- 记忆里的称呼登记为户名来源（§1.6）；`facts_log` 记下每次变更的内容与来源计划、轮次；审计 `memory`。
+- `schedules` / `watchers` 实际放在 `triggers/store.py`（§10.6），与记忆分库。
 
 ---
 
@@ -472,13 +493,14 @@ agent/
   bank/           client.py  errors.py  models.py  tools.py(工具定义与元数据)
                   registry.py(ID 登记表 · 待处理操作表)  idempotency.py  clock.py
   graph/          build.py  nodes/(ingress, router, agent_loop, plan_check, plan_executor, compose)
-  plan/           dsl.py  expr.py(表达式解释器)  validator.py  constraints.py
+  plan/           dsl.py  expr.py(表达式解释器)  validator.py  constraints.py  local_rules.py(记忆/提醒的来源规则)
   policy/         catalog.py(银行 + 本地工具表)  tiers.py  cumulative.py  retry_ban.py  breaker.py
   confirm_client/ client.py   # 与确认执行器服务通信
-  memory/         store.py
-  reserve/        ledger.py  spend_check.py  monitor.py              # §17 Aurix 预留
-  triggers/       event_poller.py  watchers.py  scheduler.py  anomaly.py
-  analysis/       cache.py  reports.py  sandbox.py  _sql_worker.py(子进程)  tools.py
+  local_change.py # 本地数据变更凭证 LocalApproval（记忆、提醒）
+  memory/         store.py                                             # §11
+  reserve/        ledger.py  spend_check.py  monitor.py(缺口与代扣预测)  # §17 Aurix 预留
+  triggers/       store.py(定时提醒 · AA · 已发提醒 · 游标)  engine.py(事件轮询 + 调度 + 实时异常)   # §10
+  analysis/       cache.py  reports.py  subscriptions.py(订阅识别)  sandbox.py  _sql_worker.py(子进程)  tools.py
   compose/        templates.py  grounding.py
   screen/         classifier.py(注入/诈骗分类)  reply_check.py(回复后校验)  common.py   # §9 第 7 条，辅助模型
   audit/          log.py  replay.py
@@ -560,6 +582,8 @@ Aurix 可用 = 澜台 get_balance.available
 - 事件轮询收到 `txn_out`（含代扣、刷卡）或每次读到余额时，若 `澜台 available < 有效预留 remaining 合计`，推送**预留缺口**提醒：缺多少、哪笔扣款导致，建议补充资金或调整预留。
 - 代扣预测：结合 `list_mandates.next_debit_date`，扣款日前 3 天内若 `available − 预留合计 < 本次代扣金额`，提前提醒"这笔代扣可能会用到你的预留"。
 - 同一缺口只提醒一次，状态变化（加深或恢复）再提醒。
+- 实现：`reserve/monitor.py`（`ShortfallMonitor`、`mandate_gap`），由提醒引擎调用（§10.6）。检查时机：有预留的账户收到 `txn_out` 时，以及每天一次（"每次读到余额"改为这两个时机，避免每轮轮询都查余额）。缺口状态按账户存在 `TriggerStore.state`，重启不重复提醒；缺口变小但没补齐时只更新状态，之后再加深照常提醒。提醒不写可用余额本身，只写预留合计与缺口。代扣预测并在续费提醒里（"这笔代扣可能会用到预留的钱，约 X 元"）。
+- 到期释放：账本 `expire_due` 关闭到期预留，引擎随后发通知"剩余 X 元已释放，回到可用余额"（§17.6"到期自动释放"）。
 
 ### 17.6 生命周期与分级
 
