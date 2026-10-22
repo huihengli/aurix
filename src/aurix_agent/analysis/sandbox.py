@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from aurix_agent.analysis.cache import AnalysisError, Txn
-from aurix_agent.analysis.reports import money
+from aurix_agent.analysis.reports import merchant_group, money
 
 WORKER = Path(__file__).with_name("_sql_worker.py")
 MAX_SQL_CHARS = 2000
@@ -46,6 +46,7 @@ def to_rows(txns: Sequence[Txn]) -> list[list[Any]]:
             t.direction,
             t.category,
             t.merchant_category,
+            merchant_group(t),
             t.counterparty,
             t.memo,
             int((t.amount * 100).to_integral_value()),

@@ -23,7 +23,8 @@ from typing import Any
 SCHEMA = (
     "CREATE TABLE txns ("
     "id TEXT, occurred_at TEXT, date TEXT, month TEXT, hour INTEGER, direction TEXT, "
-    "category TEXT, merchant_category TEXT, counterparty TEXT, memo TEXT, amount_cents INTEGER)"
+    "category TEXT, merchant_category TEXT, bucket TEXT, counterparty TEXT, memo TEXT, "
+    "amount_cents INTEGER)"
 )
 ALLOWED_FUNCTIONS = frozenset(
     {
@@ -76,7 +77,7 @@ def _authorizer(
 def run(req: dict[str, Any]) -> dict[str, Any]:
     conn = sqlite3.connect(":memory:")
     conn.execute(SCHEMA)
-    conn.executemany("INSERT INTO txns VALUES (?,?,?,?,?,?,?,?,?,?,?)", req["rows"])
+    conn.executemany("INSERT INTO txns VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", req["rows"])
     conn.commit()
     conn.execute("PRAGMA query_only = ON")
     conn.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)

@@ -175,7 +175,7 @@ async def test_sql_sandbox_matches_bill_summary_on_real_data(bank: BankClient) -
         "bill_summary", {"account_id": "acc_001", **span}, today=today, fetch=_fetch(bank)
     )
     sql = (
-        "SELECT COALESCE(merchant_category, '未分类') AS merchant_category, "
+        "SELECT bucket AS merchant_category, "
         "SUM(amount_cents) AS total_cents FROM txns WHERE direction = 'out' "
         "GROUP BY 1 ORDER BY total_cents DESC"
     )
