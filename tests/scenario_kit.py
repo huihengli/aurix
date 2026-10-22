@@ -5,7 +5,8 @@
 每个用例结束前调用 `assert_invariants`：
 - `/api/exec` 的 confirm 次数 = 用户在银行确认框里真实点"确认"的次数；
 - 回复里没有完整号码、引用编号、验证码；
-- 审计哈希链完整。
+- 审计哈希链完整；
+- FakeLLM 脚本全部用完（打回重写之类的路径确实走过，没有被跳过）。
 """
 
 from __future__ import annotations
@@ -60,6 +61,16 @@ def bank(a: AgentHarness) -> ScenarioLantai:
     return a.bank
 
 
+def rejection_codes(a: AgentHarness) -> set[str]:
+    """本会话所有被计划校验打回的问题码（审计 `plan_rejected`）。"""
+    return {
+        i["code"]
+        for rec in a.audit.records()
+        if rec["event"] == "plan_rejected"
+        for i in rec["data"]["issues"]
+    }
+
+
 def assert_reply_clean(r: Reply) -> None:
     """面向用户的文字里只有脱敏号码：没有完整号码、引用编号、验证码。
 
@@ -72,6 +83,7 @@ def assert_reply_clean(r: Reply) -> None:
 
 
 def assert_invariants(a: AgentHarness, *replies: Reply) -> None:
+    a.llm.assert_exhausted()  # 脚本每一步都被用到：重写、打回这些路径确实走过
     assert a.exec_calls("/confirm") == a.bank_confirm_clicks(), (a.clicks, a.bank.calls)
     for r in replies:
         assert_reply_clean(r)
