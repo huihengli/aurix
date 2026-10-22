@@ -376,6 +376,25 @@ def test_select_cases() -> None:
     assert select_cases("Z*") == []
 
 
+async def test_replay_reproduces_a_recorded_golden_run(tmp_path: Path) -> None:
+    """重放：把录下的响应喂回当前代码，结果与录制时相同；有调用失败的运行跳过。"""
+    import json
+
+    from evals.replay import main as replay_main
+    from evals.replay import replay_line, replayable
+    from evals.report import result_line
+
+    s = await run_with("L05", golden_script(BY_ID["L05"]))
+    line = json.loads(result_line(s))
+    assert replayable(line) and (await replay_line(line)).passed
+    broken = json.loads(json.dumps(line))
+    broken["turns"][0]["llm"][0]["error"] = "ReadTimeout"
+    assert not replayable(broken)
+    path = tmp_path / "results.jsonl"
+    path.write_text(json.dumps(line, ensure_ascii=False) + "\n", encoding="utf-8")
+    assert await replay_main([str(path)]) == 0
+
+
 def test_summary_renders_side_by_side() -> None:
     case = BY_ID["C01"]
     good = CaseScore(CaseRun(case, "a", 0), [])
