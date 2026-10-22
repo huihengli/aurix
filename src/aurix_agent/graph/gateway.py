@@ -38,6 +38,7 @@ from aurix_agent.policy import (
 )
 from aurix_agent.provenance import ProvenanceIssue
 from aurix_agent.refs import RefResolutionError, resolve_tool_args
+from aurix_agent.refs.resolver import RefRepair
 
 log = logging.getLogger(__name__)
 
@@ -162,6 +163,7 @@ class ToolGateway:
                 {"field": i.field, "code": i.code.value, "message": i.message} for i in e.issues
             ]
             return self._refuse(name, "REF_INVALID", "号码参数不合法", {"errors": issues})
+        audit_repairs(self.audit, name, None, resolved.repairs)
         report = self.state.provenance.check_tool_args(name, resolved.args)
         if report.issues:
             return self._refuse(
@@ -351,6 +353,18 @@ class ToolGateway:
             await self.internal("get_risk_profile")
         if "prepare_merchant_payment" in tools and not self.state.merchants:
             await self.internal("list_merchants")
+
+
+def audit_repairs(
+    audit: AuditLog, tool: str, node: str | None, repairs: Iterable[RefRepair]
+) -> None:
+    """号码参数被修复（照抄了尾号装饰、占位符取尾号、写了完整号码）时各记一条 `ref_repaired`：
+    只有引用编号与修复方式，不含号码原文。"""
+    for r in repairs:
+        audit.append(
+            AuditEvent.REF_REPAIRED,
+            {"tool": tool, "node": node, "field": r.field, "ref": r.ref_id, "kind": r.kind.value},
+        )
 
 
 def _evidence(name: str, clean: Any, args: Mapping[str, Any]) -> Any:

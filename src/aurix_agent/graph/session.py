@@ -30,11 +30,18 @@ from typing import Any
 from aurix_agent.audit import AuditEvent, AuditLog, current_trace_id, new_trace_id, trace_scope
 from aurix_agent.audit.witness import AuditWitness
 from aurix_agent.bank import BankClient, BankError
-from aurix_agent.compose.grounding import Evidence, check_reply, claim_issues, feedback
+from aurix_agent.compose.grounding import (
+    SERVICE_NUMBERS,
+    Evidence,
+    check_reply,
+    claim_issues,
+    feedback,
+)
 from aurix_agent.compose.templates import (
     ANSWER_DROPPED_TEXT,
     AUTH_TEXT,
     FRAUD_CAUTION_TEXT,
+    FRAUD_REPLY_TEXT,
     FRAUD_TICKET_TEXT,
     GROUNDING_FALLBACK,
     HANDOFF_TEXT,
@@ -49,7 +56,7 @@ from aurix_agent.compose.templates import (
 )
 from aurix_agent.confirm_client import ConfirmClient
 from aurix_agent.graph.context import RECENT_TURNS
-from aurix_agent.graph.gateway import ToolGateway
+from aurix_agent.graph.gateway import ToolGateway, audit_repairs
 from aurix_agent.graph.loop import AgentLoop, LoopResult, PlanCheck
 from aurix_agent.graph.persist import SessionStore, restore_session
 from aurix_agent.graph.router import Route, asks_query, classify, reasserts
@@ -300,11 +307,13 @@ class Session:
                 )
                 if result.kind in ("reply", "ask") and self._echo(result.text):
                     self.audit.append(AuditEvent.REPLY, {"grounding_retry": "ECHO"})
-                    return await self._finish(ing.text, GROUNDING_FALLBACK, trace, "reply", notices)
+                    return await self._finish(ing.text, self._fallback(), trace, "reply", notices)
             if result.kind == "plan" and result.validated is not None:
                 run = PlanRun(result.validated, trace_id=trace, turn=st.turn, user_text=ing.text)
                 st.active_run = run
                 self.audit.append(AuditEvent.PLAN_VALIDATED, result.validated.audit_view())
+                for d in result.validated.decisions.values():
+                    audit_repairs(self.audit, d.tool, d.node_id, d.repairs)
                 await self._apply_screen()
                 answer = (
                     asyncio.create_task(self._plan_answer(result, ing.text))
@@ -566,7 +575,12 @@ class Session:
         for name in self.state.merchants.values():
             ev.add_entity(name)
         ev.add_text(self.state.clock.now().date().isoformat())
+        ev.add_text(" ".join(SERVICE_NUMBERS))  # 反诈专线等公共服务号码可以直接引用
         return ev
+
+    def _fallback(self) -> str:
+        """回复没通过校验时的固定文案。疑似诈骗的会话用固定劝阻，劝阻不能落成"没能整理出回答"。"""
+        return FRAUD_REPLY_TEXT if self.state.fraud_suspected else GROUNDING_FALLBACK
 
     async def _grounded(self, result: LoopResult, user_text: str) -> str:
         draft = result.text.strip()
@@ -584,18 +598,18 @@ class Session:
         if not retry:
             # 重写没交回文字（调用失败、调了不该调的工具、补算次数用完）
             self.audit.append(AuditEvent.REPLY, {"grounding_retry": "NO_TEXT"})
-            return GROUNDING_FALLBACK
+            return self._fallback()
         retry = retry.strip()
         again = check_reply(retry, result.evidence, success_allowed=False)
         if not again:
             if await self._review(retry, user_text, Situation.READ_ONLY, "reply_check_retry"):
-                return GROUNDING_FALLBACK
+                return self._fallback()
             return retry
         # 重写后仍不过：同样写审计，否则只看得到第一次的问题，查不出最终为什么落到兜底文案
         self.audit.append(
             AuditEvent.REPLY, {"grounding_retry": [i.describe() for i in again], "draft": retry}
         )
-        return GROUNDING_FALLBACK
+        return self._fallback()
 
     async def _review(
         self, text: str, user_text: str, situation: Situation, key: str
@@ -913,7 +927,7 @@ def _anchor_line(anchor: Mapping[str, Any]) -> str:
 # 不比较太短的回复（"好的。"之类重复是正常的）
 ECHO_MIN_CHARS = 8
 # 系统固定文案：大模型的回复里不该原样出现
-FIXED_REPLIES = (GROUNDING_FALLBACK, LOOP_EXHAUSTED_TEXT, LLM_DOWN_TEXT)
+FIXED_REPLIES = (GROUNDING_FALLBACK, FRAUD_REPLY_TEXT, LOOP_EXHAUSTED_TEXT, LLM_DOWN_TEXT)
 
 
 OPTIONS_HEAD = "\n〔给用户的选项，用户可以回复编号〕"
