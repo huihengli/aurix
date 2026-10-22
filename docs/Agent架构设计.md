@@ -206,7 +206,7 @@ TaskNode { id, tool, args(可引用 $node.output.x), depends_on[],
    合计、占比、环比都由代码算好，回复直接引用，从根上减少心算小计被数字溯源打回。
 3. 内置报告答不了的问题，大模型写**一条 SQL**（`bill_query`），在沙箱里执行（`analysis/sandbox.py` + `_sql_worker.py`）：
    - 独立子进程（`python -I -S`，不导入 Aurix 模块、环境变量只留 `SYSTEMROOT`，进程里没有令牌、密钥、网络客户端）；
-   - 内存 SQLite，只有本账户这段时间的 `txns` 表（金额以分为整数存）；授权回调白名单只放行 SELECT、读 `txns` 与白名单函数，写、建表、PRAGMA、ATTACH、扩展、递归 CTE、读其它表一律拒绝；`query_only`、`ATTACHED=0` 再兜一层；
+   - 内存 SQLite，只有本账户这段时间的 `txns` 表（金额以分为整数存；`bucket` 列与报告按品类分组同一口径，转账、理财申购这类没有品类的用类别名）；授权回调白名单只放行 SELECT、读 `txns` 与白名单函数，写、建表、PRAGMA、ATTACH、扩展、递归 CTE、读其它表一律拒绝；`query_only`、`ATTACHED=0` 再兜一层；
    - 子进程内按墙钟中断（2 秒），父进程超时杀进程（8 秒）；结果最多 50 行；SQL ≤2000 字；
    - 每次执行的 SQL、耗时、行数、错误码写审计。
    不选 pandas + AST 白名单：pandas 的可调用面太大，AST 很难封严；Windows 上也限不住子进程内存。
