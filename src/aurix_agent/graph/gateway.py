@@ -3,6 +3,9 @@
     schema（只读白名单）→ 引用解析 → 来源校验（ID、户名、金额）→ 熔断 → 调用 → 登记来源与事实
     → 结果清洗（号码换成 ext_*、标记疑似指令、裁剪）→ 包上数据边界 → 审计
 
+账单分析工具（`bill_*`）也走这里：账户 ID 必须是本会话见过的；流水由确定性代码分页拉全后在本地
+计算（`analysis/`），结果同样标记疑似指令、换号码、包数据边界、写审计。
+
 另有两个只给确定性代码用的入口（结果不进大模型上下文）：
 - `bootstrap`：会话首轮拉账户、收款人、卡片，建立 ID 登记与户名来源；
 - `refresh_daily_facts`：计划校验与每个扣款节点 prepare 前拉最新余额与当日商户支付（日累计基线）。
@@ -17,6 +20,8 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from aurix_agent.analysis.cache import AnalysisError, TxnCache
+from aurix_agent.analysis.tools import ANALYSIS_TOOLS, BillAnalyst
 from aurix_agent.audit import AuditEvent, AuditLog
 from aurix_agent.bank import BankClient, BankError, ErrorCode
 from aurix_agent.graph.state import SessionState
@@ -129,6 +134,11 @@ class ToolGateway:
         self.state = state
         self.bank = bank
         self.audit = audit
+        self.analyst = BillAnalyst(TxnCache())
+
+    def begin_turn(self) -> None:
+        """每轮开始：流水缓存只在一轮内有效（本轮之前办理的转账、支付要能看到）。"""
+        self.analyst.cache.clear()
 
     # ---------------- 大模型的只读调用 ----------------
 
@@ -143,6 +153,8 @@ class ToolGateway:
             return self._refuse(name, "BREAKER_BLOCKED", decision.message)
         if name == "reserve_list":
             return self._reserve_list(args)
+        if name in ANALYSIS_TOOLS:
+            return await self._analysis(name, args)
         try:
             resolved = resolve_tool_args(name, args, self.state.vault)
         except RefResolutionError as e:
@@ -194,6 +206,44 @@ class ToolGateway:
         self.state.provenance.observe_tool_result("reserve_list", data)
         self.audit.append(AuditEvent.TOOL_CALL, {"tool": "reserve_list", "count": len(data)})
         return ToolOutcome("reserve_list", True, wrap("reserve_list", data, []), data)
+
+    async def _analysis(self, name: str, args: Mapping[str, Any]) -> ToolOutcome:
+        account = args.get("account_id")
+        if not isinstance(account, str) or account not in self.state.accounts:
+            return self._refuse(
+                name, "ID_UNKNOWN", "account_id 必须是本会话查询结果里的账户（如 list_accounts）"
+            )
+
+        async def fetch(page_args: dict[str, Any]) -> Any:
+            return (await self.bank.call("list_transactions", page_args)).data
+
+        try:
+            run = await self.analyst.run(
+                name, args, today=self.state.clock.now().date(), fetch=fetch
+            )
+        except AnalysisError as e:
+            self.audit.append(
+                AuditEvent.TOOL_CALL, {"tool": name, "args": dict(args), "error": e.code}
+            )
+            return ToolOutcome(name, False, error_content(name, e.code, str(e)))
+        except BankError as e:
+            self._on_bank_error(name, args, e)
+            self.audit.append(
+                AuditEvent.TOOL_CALL, {"tool": name, "args": dict(args), "error": e.code}
+            )
+            return ToolOutcome(name, False, error_content(name, e.code, e.message, e.details))
+        flagged = scan_data(run.data)
+        if flagged:
+            self.state.cb.record(BreakerEvent.INJECTION)
+            self.audit.append(
+                AuditEvent.BREAKER, {"event": "INJECTION", "source": name, "fields": flagged}
+            )
+        clean = ingest_data(run.data, self.state.vault, turn=self.state.turn)
+        self.audit.append(
+            AuditEvent.TOOL_CALL,
+            {"tool": name, "args": dict(args), **run.audit, "flagged": flagged},
+        )
+        return ToolOutcome(name, True, wrap(name, clean, flagged), clean, flagged)
 
     def _on_bank_error(self, tool: str, args: Mapping[str, Any], e: BankError) -> None:
         if e.code == ErrorCode.PAYEE_NOT_FOUND and tool == "precheck_transfer_risk":

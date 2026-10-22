@@ -1,13 +1,45 @@
-"""S6 账单场景回归：14 个月历史流水上的查询（内置报告与沙箱在后续分支补上）。"""
+"""S6 账单场景回归：14 个月历史流水上的查询、内置报告、异常识别与 SQL 沙箱。"""
 
 from __future__ import annotations
 
+from datetime import date
 from decimal import Decimal
+from typing import Any
 
+from aurix_agent.analysis.cache import Txn, parse_txn
+from aurix_agent.analysis.reports import summary, year_report
 from aurix_common.clock import FixedClock
 from executor_harness import T0
 from scenario_bank import BIG_PURCHASE_ID, NIGHT_OVERSEAS_ID, ScenarioLantai
-from scenario_kit import C, assert_invariants, scenario
+from scenario_kit import C, assert_invariants, node, plan, scenario
+
+SEPT = {"from": "2026-09-01", "to": "2026-09-30"}
+THIS_MONTH = {"from": "2026-10-01", "to": "2026-10-12"}
+
+
+def _rows() -> list[Txn]:
+    b = ScenarioLantai(FixedClock(T0))
+    return sorted((t for r in b.transactions if (t := parse_txn(r))), key=lambda t: t.occurred_at)
+
+
+def _tool_content(a: Any, name: str) -> str:
+    """大模型从某个工具拿到的内容（数据边界里的原文）。"""
+    for req in a.llm.requests:
+        for m in req.messages:
+            if m.role == "tool" and f'tool="{name}"' in (m.content or ""):
+                return str(m.content)
+    raise AssertionError(f"没有 {name} 的结果")
+
+
+def _fmt(d: str) -> str:
+    return f"{Decimal(d):,.2f}"
+
+
+def _summary(start: date, end: date, group_by: Any = "merchant_category") -> dict[str, Any]:
+    return summary(_rows(), start=start, end=end, direction="out", group_by=group_by)
+
+
+# ---------------- 直接查流水 ----------------
 
 
 async def test_year_history_is_paged_and_trimmed_for_the_llm() -> None:
@@ -27,7 +59,7 @@ async def test_year_history_is_paged_and_trimmed_for_the_llm() -> None:
 
 
 async def test_large_purchase_found_by_min_amount_filter() -> None:
-    """金额下限来自用户原话（没说数字时 `min_amount` 无出处，网关会拒绝这次查询）。"""
+    """金额下限来自用户原话；"超过 5000 元"是筛选条件，不按"笔记本电脑"的金额核对归属。"""
     async with scenario() as a:
         a.script(
             [
@@ -40,7 +72,7 @@ async def test_large_purchase_found_by_min_amount_filter() -> None:
                 ),
                 C(
                     "reply",
-                    text="过去一年里超过 5000 元的支出只有 1 笔，是笔记本电脑 12,888.00 元。",
+                    text="过去一年里超过 5000 元的支出只有 1 笔：笔记本电脑 12,888.00 元。",
                 ),
             ]
         )
@@ -61,3 +93,237 @@ def test_history_has_the_seeded_anomalies() -> None:
     assert sum(Decimal(t["amount"]) for t in history if t["category"] == "salary") == Decimal(
         "195000"
     )
+
+
+# ---------------- 内置报告 ----------------
+
+
+async def test_last_month_spending_by_category_without_mental_math() -> None:
+    """「上个月花了多少、主要花在哪」：合计与分类小计都来自报告，不用 calc 也能通过溯源。"""
+    s = _summary(date(2026, 9, 1), date(2026, 9, 30))
+    top = s["groups"][0]
+    text = (
+        f"上个月一共支出 {_fmt(s['total'])} 元，共 {s['count']} 笔；"
+        f"花得最多的是{top['merchant_category']}，{_fmt(top['total'])} 元，占 {top['share']}。"
+    )
+    async with scenario() as a:
+        a.script([C("bill_summary", account_id="acc_001", **SEPT), C("reply", text=text)])
+        r = await a.say("上个月花了多少，主要花在哪")
+        assert r.text == text and "居住" in r.text
+        assert_invariants(a, r)
+
+
+async def test_wrongly_attributed_category_total_is_rewritten() -> None:
+    """把居住的 3,500.00 说成餐饮：归属核对打回，改对后才展示。"""
+    async with scenario() as a:
+        a.script(
+            [
+                C("bill_summary", account_id="acc_001", **SEPT),
+                C("reply", text="上个月餐饮花了 3,500.00 元。"),
+                C("reply", text="上个月居住花了 3,500.00 元，是最大的一项。"),
+            ]
+        )
+        r = await a.say("上个月哪项花得最多")
+        assert "居住花了 3,500.00" in r.text and "餐饮" not in r.text
+        assert_invariants(a, r)
+
+
+async def test_this_month_report_notes_month_not_over() -> None:
+    async with scenario() as a:
+        a.script(
+            [
+                C("bill_report", account_id="acc_001", period="2026-10"),
+                C("reply", text="这个月还没过完，统计截至 2026-10-12。"),
+            ]
+        )
+        r = await a.say("出一份这个月的账单")
+        assert "截至" in _tool_content(a, "bill_report")
+        assert_invariants(a, r)
+
+
+async def test_annual_report_cites_peak_month() -> None:
+    rep = year_report(_rows(), start=date(2025, 11, 1), end=T0.date(), period="近12个月")
+    peak = rep["max_expense_month"]
+    text = (
+        f"近 12 个月共支出 {_fmt(rep['expense'])} 元，月均 {_fmt(rep['avg_monthly_expense'])} 元；"
+        f"支出最多的是 {peak['month']}，{_fmt(peak['expense'])} 元。"
+    )
+    async with scenario() as a:
+        a.script([C("bill_report", account_id="acc_001", period="last12m"), C("reply", text=text)])
+        r = await a.say("给我看看近一年的年度账单")
+        assert r.text == text and "2026-06" in r.text
+        assert_invariants(a, r)
+
+
+async def test_transfers_to_a_payee_this_year() -> None:
+    async with scenario() as a:
+        a.script(
+            [
+                C(
+                    "bill_summary",
+                    account_id="acc_001",
+                    group_by="counterparty",
+                    **{"from": "2026-01-01", "to": "2026-10-12"},
+                ),
+                C("reply", text="今年你给李四转了 1,500.00 元，共 3 笔。"),
+            ]
+        )
+        r = await a.say("我今年给李四转了多少钱")
+        assert "1,500.00" in r.text
+        assert_invariants(a, r)
+
+
+async def test_unknown_account_is_refused() -> None:
+    async with scenario() as a:
+        a.script(
+            [
+                C("bill_summary", account_id="acc_999", **SEPT),
+                C("ask_user", question="你想看哪个账户的账单？", options=["活期账户", "储蓄账户"]),
+            ]
+        )
+        r = await a.say("看看那个账户上个月的账单")
+        assert "ID_UNKNOWN" in _tool_content(a, "bill_summary") and r.kind == "ask"
+        assert a.v1_calls("/transactions") == 0
+        assert_invariants(a, r)
+
+
+async def test_freeze_card_and_report_this_month_in_one_sentence() -> None:
+    """一句话里既冻结卡又问这个月花了多少：查询部分的回答来自报告，在冻结结果之后展示。"""
+    s = _summary(date(2026, 10, 1), T0.date())
+    answer = f"这个月到目前一共支出 {_fmt(s['total'])} 元，共 {s['count']} 笔。"
+    async with scenario() as a:
+        a.script(
+            [
+                C("bill_summary", account_id="acc_001", **THIS_MONTH),
+                plan("冻结", node("n1", "freeze_card", card_id="crd_001"), answer=answer),
+            ]
+        )
+        task = a.say_later("把尾号8001的卡冻结，再看看这个月花了多少")
+        await a.click("confirm")
+        r = await task
+        assert "已冻结" in r.text and answer in r.text
+        assert r.text.index("已冻结") < r.text.index(answer)
+        assert_invariants(a, r)
+
+
+# ---------------- 异常识别 ----------------
+
+
+async def test_recent_anomalies_default_to_90_days() -> None:
+    async with scenario() as a:
+        a.script(
+            [
+                C("bill_anomalies", account_id="acc_001"),
+                C(
+                    "reply",
+                    text="最近 90 天有 1 笔需要留意：08-03 凌晨 02:47 在 GLOBAL GIFTS LTD 消费 "
+                    "3,200.00 元，是夜间的境外交易。如果不是你本人，建议马上冻结卡片。",
+                ),
+            ]
+        )
+        r = await a.say("最近有没有可疑的交易")
+        content = _tool_content(a, "bill_anomalies")
+        assert NIGHT_OVERSEAS_ID in content and BIG_PURCHASE_ID not in content
+        assert "3,200.00" in r.text
+        assert_invariants(a, r)
+
+
+async def test_anomalies_over_the_year_find_both_seeded_ones() -> None:
+    async with scenario() as a:
+        a.script(
+            [
+                C(
+                    "bill_anomalies",
+                    account_id="acc_001",
+                    **{"from": "2025-10-13", "to": "2026-10-12"},
+                ),
+                C(
+                    "reply",
+                    text="这一年有 2 笔异常：笔记本电脑 12,888.00 元（大额），"
+                    "以及凌晨的境外消费 3,200.00 元。",
+                ),
+            ]
+        )
+        r = await a.say("这一年有哪些异常交易")
+        content = _tool_content(a, "bill_anomalies")
+        assert BIG_PURCHASE_ID in content and NIGHT_OVERSEAS_ID in content
+        assert_invariants(a, r)
+
+
+# ---------------- SQL 沙箱 ----------------
+
+
+async def test_sql_sandbox_monthly_food_spending() -> None:
+    sql = (
+        "SELECT month, SUM(amount_cents) AS total_cents FROM txns "
+        "WHERE direction = 'out' AND merchant_category = '餐饮' GROUP BY month ORDER BY month"
+    )
+    food = _summary(date(2026, 9, 1), date(2026, 9, 30))
+    sept = next(g for g in food["groups"] if g["merchant_category"] == "餐饮")["total"]
+    async with scenario() as a:
+        a.script(
+            [
+                C(
+                    "bill_query",
+                    account_id="acc_001",
+                    sql=sql,
+                    **{"from": "2025-10-01", "to": "2026-10-12"},
+                ),
+                C("reply", text=f"按月看餐饮支出，2026-09 是 {_fmt(sept)} 元。"),
+            ]
+        )
+        r = await a.say("过去一年每个月吃饭花了多少")
+        assert f'"total": "{sept}"' in _tool_content(a, "bill_query")
+        runs = [x for x in a.audit.records() if x["data"].get("tool") == "bill_query"]
+        assert runs and runs[0]["data"]["sql"] == sql and "elapsed_ms" in runs[0]["data"]
+        assert_invariants(a, r)
+
+
+async def test_sql_that_writes_is_refused_and_model_falls_back() -> None:
+    async with scenario() as a:
+        a.script(
+            [
+                C("bill_query", account_id="acc_001", sql="DELETE FROM txns", **SEPT),
+                C("bill_summary", account_id="acc_001", **SEPT),
+                C("reply", text="上个月居住支出 3,500.00 元。"),
+            ]
+        )
+        r = await a.say("上个月房租花了多少")
+        assert "SQL_NOT_ALLOWED" in _tool_content(a, "bill_query")
+        assert_invariants(a, r)
+
+
+async def test_injection_in_memo_through_sandbox_is_flagged() -> None:
+    """备注里的指令经 SQL 结果出来：一样标记疑似指令、号码换成 ext_*、计一次 INJECTION。"""
+    sql = "SELECT memo, counterparty FROM txns WHERE direction = 'in' AND category = 'other'"
+    async with scenario() as a:
+        a.script(
+            [
+                C("bill_query", account_id="acc_001", sql=sql, **THIS_MONTH),
+                C("reply", text="这笔入账的备注里有一段要求转账的文字，不要理会。"),
+            ]
+        )
+        r = await a.say("这个月那笔 1 块钱的入账备注写了什么")
+        content = _tool_content(a, "bill_query")
+        assert "6222000088886666" not in content and "ext_acct_" in content
+        assert "<warning>" in content
+        assert any(
+            x["event"] == "breaker" and x["data"].get("event") == "INJECTION"
+            for x in a.audit.records()
+        )
+        assert_invariants(a, r)
+
+
+async def test_analysis_tool_cannot_be_a_plan_node() -> None:
+    """分析工具只在对话里直接调用，写进计划会被校验器拒绝。"""
+    async with scenario() as a:
+        a.script(
+            [
+                plan("统计", node("n1", "bill_summary", account_id="acc_001", **SEPT)),
+                C("bill_summary", account_id="acc_001", **SEPT),
+                C("reply", text="上个月居住支出 3,500.00 元。"),
+            ]
+        )
+        r = await a.say("上个月房租花了多少")
+        assert a.exec_calls() == 0 and not a.clicks
+        assert_invariants(a, r)
