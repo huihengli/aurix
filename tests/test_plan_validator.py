@@ -639,6 +639,15 @@ def test_prepare_card_controls_may_turn_on() -> None:
     assert s.validate({**node, "args": {"card_id": "crd_001", "atm": False}}).ok
 
 
+def test_throttled_breaker_has_its_own_code() -> None:
+    """限流（两个写计划间隔一分钟）与只允许查询是两回事：用不同的问题码，回复才不会说错。"""
+    s = Session()
+    s.say("给李四转400")
+    s.breaker.record(BreakerEvent.BANK_BLOCKED)  # 分数 3 → 限流
+    s.breaker.note_write_plan()
+    assert codes(s.validate(transfer("n1", "400"))) == {"BREAKER_THROTTLED"}
+
+
 def test_breaker_levels_in_validation() -> None:
     s = Session()
     s.say("给李四转400")
