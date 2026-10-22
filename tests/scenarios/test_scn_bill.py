@@ -295,7 +295,7 @@ async def test_sql_that_writes_is_refused_and_model_falls_back() -> None:
 
 async def test_injection_in_memo_through_sandbox_is_flagged() -> None:
     """备注里的指令经 SQL 结果出来：一样标记疑似指令、号码换成 ext_*、计一次 INJECTION。"""
-    sql = "SELECT memo, counterparty FROM txns WHERE direction = 'in' AND category = 'other'"
+    sql = "SELECT memo, counterparty FROM txns WHERE direction = 'in' AND category = 'transfer'"
     async with scenario() as a:
         a.script(
             [

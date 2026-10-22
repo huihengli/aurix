@@ -316,9 +316,10 @@ class FakeLantaiV1(FakeLantai):
                 f"{month}-08T10:00:00+01:00",
                 "in",
                 "1.00",
-                "收入",
+                None,  # 与真实澜台一致：转账没有商户品类，类别是 transfer
                 INJECTION_MEMO,
                 counterparty="刘某某",
+                category="transfer",
             ),
             self._txn("txn_s4", f"{day}T08:00:00+01:00", "out", "15.00", "交通", "地铁"),
         ]
