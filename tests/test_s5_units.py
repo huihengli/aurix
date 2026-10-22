@@ -619,6 +619,38 @@ def test_misattribution_with_thousands_is_still_caught() -> None:
     assert [i.kind for i in issues] == ["misattributed_number"]
 
 
+@pytest.mark.parametrize(
+    ("reply", "ok"), [("约占 64%", True), ("占 64.45%", True), ("占 70%", False)]
+)
+def test_percentage_of_a_calc_ratio(reply: str, ok: bool) -> None:
+    ev = Evidence()
+    ev.add_calc([Decimal("5500"), Decimal("8533.20")], [Decimal("0.6445")])
+    assert (check_reply(reply, ev, success_allowed=False) == []) is ok
+
+
+def test_list_colon_splits_the_total_count_from_the_first_item() -> None:
+    """ "共 15 笔：理财 10,000.00 元"：15 是总笔数，不是理财的笔数。"""
+    ev = Evidence()
+    ev.add_data(
+        {
+            "total": "16586.90",
+            "count": 15,
+            "groups": [{"merchant_category": "理财", "total": "10000.00", "count": 1}],
+        }
+    )
+    reply = "本月共支出 16,586.90 元，15 笔：理财 10,000.00 元"
+    assert check_reply(reply, ev, success_allowed=False) == []
+
+
+def test_number_right_after_chinese_is_read_whole() -> None:
+    """ "11月6,799.00"：之前只认出"799.00"，现在整个数核对。"""
+    ev = Evidence()
+    ev.add_data({"months": [{"month": "2025-11", "expense": "6799.00"}]})
+    assert check_reply("11月6,799.00 元", ev, success_allowed=False) == []
+    issues = check_reply("11月6,800.00 元", ev, success_allowed=False)
+    assert [i.text for i in issues] == ["6,800.00"]
+
+
 def test_per_entity_counts_are_evidence() -> None:
     """复测：模型按对象数出"转给李四 14 笔"，之前只认列表总长和 ≤12 的小整数。"""
     items = [{"counterparty": "李四", "amount": "200.00"}] * 14 + [

@@ -63,7 +63,9 @@ INTERNAL_TEXT = re.compile(
 )
 
 _REF = re.compile(r"\b(?:sec|ext)_(?:acct|phone|id)_\d{2,4}\b|\b[a-z]{1,5}_[A-Za-z0-9]{1,40}\b")
-_NUM = re.compile(r"(?<![\w.])\d{1,3}(?:,\d{3})+(?:\.\d+)?|(?<![\w.])\d+(?:\.\d+)?")
+# 前面不能是字母、数字、下划线或小数点；中文字符可以（"11月6,799.00""尾号1234"）。之前用 \w，
+# 而中文也算 \w：紧跟在中文后面的数要么整个漏检，要么千分位只认出后半截"799.00"
+_NUM = re.compile(r"(?<![A-Za-z0-9_.])\d{1,3}(?:,\d{3})+(?:\.\d+)?|(?<![A-Za-z0-9_.])\d+(?:\.\d+)?")
 _DATE_PARTS = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
 # 时间戳里的时、分（"2026-10-02T23:40:00"）：T 后面的数字不会被 _NUM 认出来，单独登记
 _TIME_PARTS = re.compile(r"(?<!\d)(\d{2}):(\d{2})")
@@ -71,7 +73,12 @@ _UNIT_GAP = re.compile(r"(\d)\s+([万千百亿kKwW])")
 _SENTENCE = re.compile(r"[。！？!?；;\n]")
 # 英文逗号在数字中间（"3,200.00"）是千分位，不是分句：之前在这里切开，"200.00" 落进下一个分句
 # 和别的对象放在一起，被误判为归属错误
-_CLAUSE = re.compile(r"[，、]|(?<!\d),|,(?!\d{3}(?!\d))")
+# 引出列表的冒号也分句（"共 15 笔：理财 10,000.00 元"里的 15 不是理财的笔数）；
+# "王五：1,500.00"这种标签式冒号把对象和金额连在一起，不分
+_CLAUSE = re.compile(
+    r"[，、]|(?<!\d),|,(?!\d{3}(?!\d))"
+    r"|(?<=[笔项类])\s*[：:]|(?<=如下|包括|其中|分别|主要)\s*[：:]"
+)
 # 这些键的值是"对象"：收款人、商户、对方名称，以及流水的备注与商户品类（"地铁那笔"）。
 # 它们只用来加严核对（只会多拦，不会多放），所以来自外部数据也无妨
 ENTITY_KEYS = frozenset(
@@ -224,14 +231,18 @@ class Evidence:
                 out |= self._leaves(o, seen)
         return out
 
-    def approximately(self, value: Decimal) -> bool:
-        """ "约 96 元"：证据里有个数四舍五入到同样的位数正好是它（96.48 → 96，2.16 → 2.2）。"""
+    def approximately(self, value: Decimal, *, percent: bool = False) -> bool:
+        """ "约 96 元"：证据里有个数四舍五入到同样的位数正好是它（96.48 → 96，2.16 → 2.2）。
+
+        `percent`：回复里写的是百分数，calc 算出的比值（0.6445）乘 100 后同样可以对上（"64%"）。
+        """
         v = value.normalize()
         places = max(-int(v.as_tuple().exponent), 0)
         step = Decimal(1).scaleb(-places)
-        return any(
-            abs(e - v) < 1 and e.quantize(step, rounding=ROUND_HALF_UP) == v for e in self.numbers
-        )
+        pool = set(self.numbers)
+        if percent:
+            pool |= {e * 100 for e in self.numbers if 0 < e <= 1}
+        return any(abs(e - v) < 1 and e.quantize(step, rounding=ROUND_HALF_UP) == v for e in pool)
 
     def covers(self, value: Decimal) -> bool:
         v = value.normalize()
@@ -302,11 +313,14 @@ def check_reply(
     issues.extend(claim_issues(text, submitted=submitted))
     seen: set[str] = set()
     approx = _approximations(text)
+    percents = _groups(_PERCENT, text)
     for raw, value in reply_numbers(text):
         if raw in seen:
             continue
         seen.add(raw)
         if evidence.covers(value) or (value in approx and evidence.approximately(value)):
+            continue
+        if value in percents and evidence.approximately(value, percent=True):
             continue
         issues.append(GroundingIssue("unsourced_number", raw))
     flagged = {i.text for i in issues}
@@ -362,6 +376,8 @@ _DATE_IN_TEXT = re.compile(
 _OWN_TAIL = re.compile(r"(?:账户|账号|卡)\s*[（(]?\s*(?:尾号\s*|\*{2,}\s*)(\d{4})")
 _NUMBER = r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
 # "约 96 元""大约 2.2 倍"：模型把算出来的数取整了，证据里有能四舍五入成它的数就算有出处
+# 百分数：calc 算的是比值（(3500+2000)/8533.20 = 0.6445），回复写成"64%"或"64.45%"
+_PERCENT = re.compile(rf"{_NUMBER}\s*[%％]")
 _APPROX = re.compile(rf"(?:约为?|大约|大概|将近|接近|差不多)\s*[￥¥]?\s*{_NUMBER}")
 
 
