@@ -14,11 +14,14 @@ from typing import Any
 
 from aurix_agent.bank import IdRegistry, PendingOperations
 from aurix_agent.confirm_client import Expected
+from aurix_agent.memory import MemoryStore
 from aurix_agent.plan import PlanContext, ValidatedPlan
+from aurix_agent.plan.local_rules import LocalFacts
 from aurix_agent.policy import CircuitBreaker, DailyBaseline, RetryBanLedger
 from aurix_agent.provenance import ProvenanceContext
 from aurix_agent.refs import RefVault
 from aurix_agent.reserve import ReservationLedger
+from aurix_agent.triggers import TriggerStore
 from aurix_common.clock import Clock
 
 
@@ -188,6 +191,7 @@ class SessionState:
     baseline: DailyBaseline | None = None
     risk_profile_status: str | None = None
     reservation_ids_seen: set[str] = field(default_factory=set)
+    trigger_ids_seen: set[str] = field(default_factory=set)  # 上下文或 trigger_list 里给过的
     fraud_suspected: bool = False
     bootstrapped: bool = False
     # ---- 计划与事件 ----
@@ -196,6 +200,9 @@ class SessionState:
     event_cursor: int = 0
     handoff_ticket: str | None = None
     locked_notified: bool = False
+    # ---- 跨会话的本地存储（按用户；与预留账本一样由运行时共享） ----
+    memory: MemoryStore | None = None
+    triggers: TriggerStore | None = None
 
     def __post_init__(self) -> None:
         if self.breaker is None:
@@ -225,6 +232,19 @@ class SessionState:
             risk_profile_status=self.risk_profile_status,
             reservation_ids_seen=set(self.reservation_ids_seen),
             fraud_suspected=self.fraud_suspected,
+            local=self.local_facts(),
+        )
+
+    def local_facts(self) -> LocalFacts:
+        mem = self.memory.view(self.user_id) if self.memory is not None else {}
+        schedules = self.triggers.schedules(self.user_id) if self.triggers is not None else []
+        aa = self.triggers.aa_trackers(self.user_id) if self.triggers is not None else []
+        return LocalFacts(
+            relations=frozenset(r["relation"] for r in mem.get("relations", [])),
+            preferences=frozenset(mem.get("preferences", {})),
+            trigger_ids=frozenset(self.trigger_ids_seen),
+            active_schedules=len(schedules),
+            active_aa=len(aa),
         )
 
     def plan_busy(self) -> bool:

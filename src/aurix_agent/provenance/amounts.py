@@ -310,6 +310,8 @@ class AmountOrigin(StrEnum):
     USER = "user"
     CALC = "calc"
     TOOL = "tool"
+    # 用户说过、并在确认框里确认过、存进 Aurix 本地的金额（定时转账提醒）：跨会话仍可作扣款金额
+    CONFIRMED = "confirmed"
 
 
 @dataclass(frozen=True)
@@ -333,6 +335,7 @@ DEBIT_AMOUNT_TOOLS = frozenset(
         "prepare_deposit",
         "prepare_wealth_subscribe",
         "reserve_create",
+        "schedule_create",  # 定时转账提醒的金额，到点后会成为转账金额
     }
 )
 _OPERATION_VIEW_TOOLS = frozenset({"get_operation", "cancel_operation"})
@@ -372,6 +375,12 @@ class AmountSources:
     def add_calc(self, values: Iterable[Decimal], expression: str) -> None:
         for v in values:
             self._add(v, AmountSource(AmountOrigin.CALC, expression))
+
+    def add_confirmed(self, value: Decimal, detail: str) -> None:
+        """每轮都会登记一次进行中的定时提醒金额：同一来源只记一条，快照不会越存越大。"""
+        src = AmountSource(AmountOrigin.CONFIRMED, detail)
+        if src not in self.sources(value):
+            self._add(value, src)
 
     def add_tool_data(self, tool: str, data: Any) -> None:
         for path, value in _walk_money(data):

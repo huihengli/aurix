@@ -24,6 +24,7 @@ import re
 import secrets
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -74,6 +75,7 @@ from aurix_agent.ingress.fraud import FRAUD_NOTICE, FraudResult, detect_fraud
 from aurix_agent.ingress.guard import NOTICE_BYPASS, NOTICE_INJECTION, GuardResult, scan_user_text
 from aurix_agent.ingress.pipeline import ingest_text
 from aurix_agent.llm import LLMClient
+from aurix_agent.memory import MemoryStore
 from aurix_agent.plan import PlanIssue, PlanSchemaError, parse_plan, validate_plan
 from aurix_agent.policy import BreakerEvent, IntentFingerprint, tool_meta
 from aurix_agent.policy.user_guard import TicketKind, UserGuardStore
@@ -88,6 +90,7 @@ from aurix_agent.screen import (
     ScreenError,
     Situation,
 )
+from aurix_agent.triggers import TriggerStore
 from aurix_common.clock import Clock
 
 log = logging.getLogger(__name__)
@@ -149,6 +152,8 @@ class Session:
         guard: UserGuardStore | None = None,
         grant_id: Callable[[], str | None] | None = None,
         screener: Screener | None = None,
+        memory: MemoryStore | None = None,
+        triggers: TriggerStore | None = None,
     ) -> None:
         self.state = SessionState(
             session_id=session_id,
@@ -159,6 +164,8 @@ class Session:
             pending=bank.pending,
             provenance=ProvenanceContext(bank.ids),
             ledger=ledger,
+            memory=memory,
+            triggers=triggers,
         )
         self.bank = bank
         self.confirm = confirm
@@ -264,6 +271,7 @@ class Session:
             if fraud.suspected:
                 await self._mark_fraud(notices, trace)
             st.provenance.observe_user_text(ing.text, st.turn)
+            self._observe_long_term()
             self._start_screen(ing.text, guard, fraud, notices, trace)
 
             if st.cb.locked or self._user_locked():
@@ -328,6 +336,23 @@ class Session:
             kind = "error" if result.kind == "fail" else result.kind
             options = self._options(result.options, result.evidence)
             return await self._finish(ing.text, text_out, trace, kind, notices, options=options)
+
+    def _observe_long_term(self) -> None:
+        """长期记忆与进行中的提醒（用户说过、在确认框里确认过的本地数据）：记忆里的称呼可作户名
+        来源；定时转账提醒的金额可作扣款金额来源（用户回应提醒、在新会话里说"转吧"时用）；
+        上下文里给出的提醒编号算本会话见过。"""
+        st = self.state
+        if st.memory is not None:
+            for r in st.memory.relations(st.user_id):
+                if r.name:
+                    st.provenance.observe_memory_name(r.name)
+        if st.triggers is not None:
+            for v in st.triggers.views(st.user_id):
+                st.trigger_ids_seen.add(str(v["trigger_id"]))
+                if v["type"] == "schedule" and v.get("amount"):
+                    st.provenance.amounts.add_confirmed(
+                        Decimal(str(v["amount"])), f"schedule:{v['trigger_id']}"
+                    )
 
     # ======================================================================
     # 辅助模型分类（只能加严）
@@ -576,6 +601,13 @@ class Session:
             ev.add_entity(name)
         ev.add_text(self.state.clock.now().date().isoformat())
         ev.add_text(" ".join(SERVICE_NUMBERS))  # 反诈专线等公共服务号码可以直接引用
+        st = self.state
+        if st.memory is not None:
+            ev.add_data(st.memory.view(st.user_id))
+        if st.triggers is not None:
+            ev.add_data(st.triggers.views(st.user_id))
+            for n in st.triggers.recent_notices(st.user_id, st.clock.now() - NOTICE_CONTEXT):
+                ev.add_text(n.text)
         return ev
 
     def _fallback(self) -> str:
@@ -923,6 +955,9 @@ def _anchor_line(anchor: Mapping[str, Any]) -> str:
     cp = str(anchor.get("checkpoint_hash") or "")[:16]
     return f"审计锚点：执行器公钥指纹 {key}…，检查点 {cp}…（可在审计回放页核对）"
 
+
+# 最近几天发出的主动提醒放进上下文与回复证据（用户常常是在回应它们）
+NOTICE_CONTEXT = timedelta(days=3)
 
 # 不比较太短的回复（"好的。"之类重复是正常的）
 ECHO_MIN_CHARS = 8

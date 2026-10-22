@@ -1,7 +1,7 @@
 """每轮动态生成的工具 schema（`docs/Agent详细设计.md` §1.5 第一层、§3.1、§8）。
 
 大模型能用的只有：
-- 只读工具（绿色，自动执行）：查询类银行工具、`reserve_list` 与账单分析 `bill_*`；
+- 只读工具（绿色，自动执行）：查询类银行工具、`reserve_list`、`trigger_list` 与账单分析 `bill_*`；
 - 控制工具：`ask_user`、`reply`、`submit_plan`、`calc`。
 
 **没有任何写工具，也没有任何确认类工具。** 写操作只能经 `submit_plan` 整体提交。
@@ -36,6 +36,7 @@ READ_TOOLS: tuple[str, ...] = (
         if t.category is Category.QUERY and name not in HIDDEN_QUERY_TOOLS
     ),
     "reserve_list",
+    "trigger_list",
     *ANALYSIS_TOOLS,
 )
 # 计划里允许出现的只读节点（给 `when` 条件或 `$` 引用取数据）
@@ -45,7 +46,7 @@ PLAN_QUERY_TOOLS = frozenset(
 CONTROL_TOOLS = frozenset({"ask_user", "reply", "submit_plan", "calc"})
 
 _BOOL_ARGS = frozenset({"online", "overseas", "atm", "include_closed"})
-_INT_ARGS = frozenset({"limit", "cursor", "after_id"})
+_INT_ARGS = frozenset({"limit", "cursor", "after_id", "day_of_month"})
 _MONEY_PATTERN = r"^\d{1,12}(\.\d{1,2})?$"
 
 _ARG_DESC: dict[str, str] = {
@@ -71,9 +72,25 @@ _ARG_DESC: dict[str, str] = {
     "online": "线上交易开关：true = 开启，false = 关闭；null = 不改",
     "overseas": "境外交易开关：true = 开启，false = 关闭；null = 不改",
     "atm": "ATM 取现开关：true = 开启，false = 关闭；null = 不改",
+    "relation": "关系（如 爱人、妈妈）：必须逐字来自用户原话",
+    "birthday": "生日 MM-DD（用户原话里说过的月日）",
+    "note": "提醒事项（如 生活费、交房租）：必须逐字来自用户原话",
+    "title": "这次 AA 的名称（如 周五聚餐）：必须逐字来自用户原话",
+    "day_of_month": "每月几号提醒（1–28，用户原话里说过的）；与 date 二选一",
+    "date": "某一天提醒 YYYY-MM-DD（用户原话里说过的日子）；与 day_of_month 二选一",
+    "trigger_id": "提醒或 AA 跟踪的编号，必须来自 trigger_list 或上下文",
+    "preference": "要忘掉的偏好：default_account / nickname",
+    "value": "偏好的值：default_account 填账户 ID；nickname 填用户原话里的称呼",
 }
 # 按工具覆盖的参数说明
 _TOOL_ARG_DESC: dict[tuple[str, str], str] = {
+    ("remember_relation", "name"): "这个人的称呼或姓名：必须逐字来自用户原话",
+    ("remember_relation", "payee_id"): "对应的已保存收款人 ID（来自 list_payees）",
+    ("schedule_create", "payee_id"): "定时转账提醒的收款人：必须是已保存的收款人（list_payees）",
+    ("schedule_create", "amount"): "定时转账提醒的金额：必须来自用户原话或 calc",
+    ("schedule_create", "from_account_id"): "付款账户 ID（可选）",
+}
+_TOOL_ARG_DESC |= {
     ("close_card_controls", k): f"{label}：本工具只能关闭，只能填 false（关闭）或 null（不改）；"
     "要打开（true）请用 prepare_card_controls"
     for k, label in (
@@ -81,6 +98,36 @@ _TOOL_ARG_DESC: dict[tuple[str, str], str] = {
         ("overseas", "境外交易开关"),
         ("atm", "ATM 取现开关"),
     )
+}
+
+
+_LOCAL_SCHEMAS: dict[tuple[str, str], dict[str, Any]] = {
+    ("schedule_create", "kind"): {
+        "type": "string",
+        "enum": ["transfer", "reminder"],
+        "description": "transfer = 定时转账提醒（到点提醒用户，确认后才转）；reminder = 普通提醒",
+    },
+    ("remember_preference", "key"): {
+        "type": "string",
+        "enum": ["default_account", "nickname"],
+        "description": "default_account = 默认付款账户；nickname = 用户希望的称呼",
+    },
+    ("forget_memory", "preference"): {"type": "string", "enum": ["default_account", "nickname"]},
+    ("aa_track", "participants"): {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 10,
+        "description": "要收款的每个人：称呼逐字来自用户原话，应收金额来自用户原话或 calc 分摊结果",
+        "items": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "amount": {"type": "string", "pattern": r"^\d{1,12}(\.\d{1,2})?$"},
+            },
+            "required": ["amount", "name"],
+            "additionalProperties": False,
+        },
+    },
 }
 
 
@@ -107,6 +154,8 @@ def _value_schema(meta: ToolMeta, arg: str) -> dict[str, Any]:
         s = {"type": "string", "enum": ["online", "offline"]}
     elif arg == "bank_code":
         s = {"type": "string", "enum": ["LANTAI", "OTHER"]}
+    elif (meta.name, arg) in _LOCAL_SCHEMAS:
+        s = dict(_LOCAL_SCHEMAS[(meta.name, arg)])
     else:
         s = {"type": "string"}
     desc = _TOOL_ARG_DESC.get((meta.name, arg)) or _ARG_DESC.get(arg)
@@ -240,9 +289,16 @@ def read_tool_spec(tool: str, vault: RefVault) -> ToolSpec | None:
     args = args_schema(tool, vault)
     if args is None:
         return None
-    desc = meta.bank.description if meta.bank is not None else "查询 Aurix 资金预留（本地账本）"
+    desc = meta.bank.description if meta.bank is not None else _LOCAL_READ_DESC[tool]
     return ToolSpec(name=tool, description=f"[只读] {desc}", input_schema=args)
 
+
+_LOCAL_READ_DESC = {
+    "reserve_list": "查询 Aurix 资金预留（本地账本）",
+    "trigger_list": (
+        "查询进行中的定时提醒（含定时转账提醒的收款人、金额、下次提醒日）与 AA 收款进度（谁已转来）"
+    ),
+}
 
 ASK_USER = ToolSpec(
     name="ask_user",

@@ -66,6 +66,9 @@ class AuditEvent(StrEnum):
     CONFIRMATION = "confirmation"
     OPERATION = "operation"
     RESERVATION = "reservation"
+    MEMORY = "memory"  # 长期记忆变更（用户确认后）
+    TRIGGER = "trigger"  # 定时提醒 / AA 跟踪的创建与取消、到点与匹配
+    NOTICE = "notice"  # 主动消息（提醒、异常、缺口）
     BREAKER = "breaker"
     RETRY_BAN = "retry_ban"
     HANDOFF = "handoff"

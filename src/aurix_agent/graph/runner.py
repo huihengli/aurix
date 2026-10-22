@@ -57,11 +57,16 @@ from aurix_agent.graph.state import (
     SessionState,
     SuspendReason,
 )
+from aurix_agent.local_change import LocalApproval, LocalChangeError, confirm_payload
+from aurix_agent.local_change import change_hash as local_hash
+from aurix_agent.memory import PREFERENCE_KEYS, memory_change
 from aurix_agent.plan import ExprError, PlanNode, RefError, compile_expr, expand, output_lookup
 from aurix_agent.plan.dsl import OnFailure
 from aurix_agent.plan.validator import NodeDecision, recheck_node
 from aurix_agent.policy import (
     DEBIT_TOOLS,
+    MEMORY_TOOLS,
+    TRIGGER_WRITE_TOOLS,
     BreakerEvent,
     IntentFingerprint,
     PolicyError,
@@ -70,6 +75,8 @@ from aurix_agent.policy import (
     tool_meta,
 )
 from aurix_agent.reserve import LedgerApproval, LedgerError, change_hash, create_payload
+from aurix_agent.triggers import trigger_change
+from aurix_agent.triggers.store import money, schedule_text
 
 log = logging.getLogger(__name__)
 
@@ -241,7 +248,9 @@ class PlanExecutor:
                 run, v.plan.node(nid), v.decisions[nid], nid, dict(v.decisions[nid].bank_args)
             )
             for nid in v.order
-            if (meta := tool_meta(v.decisions[nid].tool)) is not None and meta.is_write
+            if (meta := tool_meta(v.decisions[nid].tool)) is not None
+            and meta.is_write
+            and v.decisions[nid].tool not in MEMORY_TOOLS  # 记忆每条单独确认
         ]
         out = await self.confirm.request_agent_confirmation(
             "plan_approval",
@@ -766,9 +775,16 @@ class PlanExecutor:
     # ---------------- 直接生效（Agent 侧确认 + 放行凭证） ----------------
 
     async def _direct(self, run: PlanRun, node: PlanNode, d: NodeDecision, nr: NodeRun) -> None:
+        if node.tool in MEMORY_TOOLS:
+            await self._memory(run, node, nr)
+            return
         args = nr.bank_args
         ledger_payload: dict[str, Any] | None = None
-        if node.tool == "reserve_create":
+        local_payload: dict[str, Any] | None = None
+        if node.tool in TRIGGER_WRITE_TOOLS:
+            local_payload = trigger_change(node.tool, dict(args))
+            payload: Any = confirm_payload(node.tool, local_payload)
+        elif node.tool == "reserve_create":
             until = args.get("until")
             ledger_payload = create_payload(
                 str(args["account_id"]),
@@ -776,7 +792,7 @@ class PlanExecutor:
                 str(args["purpose"]),
                 date.fromisoformat(str(until)) if until else None,
             )
-            payload: Any = ledger_confirm_payload("reserve_create", ledger_payload)
+            payload = ledger_confirm_payload("reserve_create", ledger_payload)
         elif node.tool == "reserve_release":
             ledger_payload = {"reservation_id": str(args["reservation_id"])}
             payload = ledger_confirm_payload("reserve_release", ledger_payload)
@@ -815,25 +831,11 @@ class PlanExecutor:
                 AuditEvent.CONFIRMATION,
                 {"kind": "agent_action", "node": nr.key, "status": out.status},
             )
-            if out.status is AgentOutcomeStatus.EXECUTOR_UNAVAILABLE:
-                nr.status = NodeStatus.SUSPENDED
-                nr.message = "确认服务暂时不可用"
-                if not run.cancel_requested:
-                    self._suspend(run, SuspendReason.EXECUTOR_UNAVAILABLE)
-                return
-            if out.status is not AgentOutcomeStatus.APPROVED or not out.approval_token:
-                if out.status is AgentOutcomeStatus.SESSION_LOCKED:
-                    self._fail(nr, "SESSION_LOCKED")
-                    return
-                nr.status = NodeStatus.CANCELLED if run.cancel_requested else NodeStatus.REJECTED
-                if not run.cancel_requested:
-                    await self._breaker(BreakerEvent.USER_DECLINED)
-                self.state.retry_ban.record_declined(
-                    IntentFingerprint.of(node.tool, args), run.turn
-                )
+            token = out.approval_token
+            if not await self._approved(run, node, nr, out.status, token) or token is None:
                 return
             ok = await self.confirm.verify_approval(
-                out.approval_token,
+                token,
                 "agent_action",
                 payload=payload,
                 session_id=self.state.session_id,
@@ -847,6 +849,9 @@ class PlanExecutor:
         if ledger_payload is not None:
             await self._ledger_write(run, node, nr, ledger_payload)
             return
+        if local_payload is not None:
+            await self._trigger_write(run, node, nr, local_payload)
+            return
         try:
             result = await self.bank.call(node.tool, args)
         except BankError as e:
@@ -857,6 +862,193 @@ class PlanExecutor:
         nr.result = {k: v for k, v in data.items() if k in ("changed", "id", "already_exists")}
         nr.status = NodeStatus.DONE
         self.gateway.observe(node.tool, result.data, args)
+
+    async def _approved(
+        self,
+        run: PlanRun,
+        node: PlanNode,
+        nr: NodeRun,
+        status: AgentOutcomeStatus,
+        token: str | None,
+    ) -> bool:
+        """Agent 侧确认的结果：没拿到放行凭证时按情况收尾（挂起 / 拒绝 / 锁定），返回 False。"""
+        if status is AgentOutcomeStatus.EXECUTOR_UNAVAILABLE:
+            nr.status = NodeStatus.SUSPENDED
+            nr.message = "确认服务暂时不可用"
+            if not run.cancel_requested:
+                self._suspend(run, SuspendReason.EXECUTOR_UNAVAILABLE)
+            return False
+        if status is AgentOutcomeStatus.APPROVED and token:
+            return True
+        if status is AgentOutcomeStatus.SESSION_LOCKED:
+            self._fail(nr, "SESSION_LOCKED")
+            return False
+        nr.status = NodeStatus.CANCELLED if run.cancel_requested else NodeStatus.REJECTED
+        if not run.cancel_requested:
+            await self._breaker(BreakerEvent.USER_DECLINED)
+        self.state.retry_ban.record_declined(
+            IntentFingerprint.of(node.tool, nr.bank_args), run.turn
+        )
+        return False
+
+    # ---------------- 长期记忆、定时提醒、AA 跟踪（本地数据） ----------------
+
+    async def _memory(self, run: PlanRun, node: PlanNode, nr: NodeRun) -> None:
+        """写长期记忆：每条单独弹 `memory_write` 确认框（计划确认不覆盖），凭证核销通过后才写。"""
+        st = self.state
+        if st.memory is None:
+            self._fail(nr, "MEMORY_UNAVAILABLE", "长期记忆暂不可用")
+            return
+        if run.cancel_requested:
+            nr.status = NodeStatus.CANCELLED
+            return
+        change = memory_change(node.tool, dict(nr.bank_args))
+        payload = confirm_payload(node.tool, change)
+        out = await self.confirm.request_agent_confirmation(
+            "memory_write",
+            payload=payload,
+            session_id=st.session_id,
+            trace_id=run.trace_id,
+            bank_now=st.clock.now(),
+            plan_id=run.plan_id,
+            node_id=nr.exec_node_id,
+            memory=self._memory_rows(node.tool, change),
+            on_submitted=lambda cid: self._opened(run, "agent", cid),
+        )
+        run.open_confirmation = None
+        nr.outcome = out.status.value
+        self.audit.append(
+            AuditEvent.CONFIRMATION, {"kind": "memory_write", "node": nr.key, "status": out.status}
+        )
+        token = out.approval_token
+        if not await self._approved(run, node, nr, out.status, token) or token is None:
+            return
+        if not await self.confirm.verify_approval(
+            token,
+            "memory_write",
+            payload=payload,
+            session_id=st.session_id,
+            plan_id=run.plan_id,
+            node_id=nr.exec_node_id,
+        ):
+            self._fail(nr, "APPROVAL_INVALID")
+            return
+        approval = LocalApproval(
+            node.tool, run.plan_id, nr.exec_node_id, local_hash(node.tool, change)
+        )
+        try:
+            entry = st.memory.apply(
+                st.user_id,
+                node.tool,
+                change,
+                approval=approval,
+                source=f"{run.plan_id}/turn={run.turn}",
+            )
+        except LocalChangeError as e:
+            self._fail(nr, e.code, str(e))
+            return
+        if isinstance(entry.get("name"), str):
+            st.provenance.observe_memory_name(entry["name"])
+        nr.result = entry
+        nr.changed = True
+        nr.status = NodeStatus.DONE
+        self.audit.append(AuditEvent.MEMORY, {"node": nr.key, "op": node.tool, "entry": entry})
+
+    def _memory_rows(self, tool: str, change: Mapping[str, Any]) -> dict[str, str]:
+        """memory_write 确认框里的值（标签由执行器模板决定；收款人只显示户名与尾号）。"""
+        rows: dict[str, str] = {}
+        if tool == "remember_relation":
+            rows["relation"] = str(change["relation"])
+            pid = change.get("payee_id")
+            if isinstance(pid, str):
+                p = self.state.payees.get(pid, {})
+                tail = _tail(p.get("account_no_masked"))
+                who = str(p.get("name") or "")[:20]
+                rows["payee"] = f"{who} ****{tail}".strip() if tail else who or pid
+            if change.get("name"):
+                rows["name"] = str(change["name"])
+            if change.get("birthday"):
+                rows["birthday"] = str(change["birthday"])
+        elif tool == "remember_preference":
+            key, value = str(change["key"]), str(change["value"])
+            if key == "default_account":
+                tail = _tail(self.state.accounts.get(value, {}).get("account_no_masked"))
+                value = f"****{tail}" if tail else value
+            rows["preference"] = f"{PREFERENCE_KEYS.get(key, key)}：{value}"
+        else:
+            pref = PREFERENCE_KEYS.get(str(change.get("preference")), "")
+            rows["forget"] = str(change.get("relation") or pref)
+        return rows
+
+    async def _trigger_write(
+        self, run: PlanRun, node: PlanNode, nr: NodeRun, change: dict[str, Any]
+    ) -> None:
+        """凭证已核销：定时提醒、AA 跟踪的创建与取消（绑定同一份变更）。"""
+        st = self.state
+        if st.triggers is None:
+            self._fail(nr, "TRIGGERS_UNAVAILABLE", "提醒服务暂不可用")
+            return
+        approval = LocalApproval(
+            node.tool, run.plan_id, nr.exec_node_id, local_hash(node.tool, change)
+        )
+        try:
+            view = st.triggers.apply(
+                st.user_id,
+                node.tool,
+                change,
+                approval=approval,
+                source=f"{run.plan_id}/turn={run.turn}",
+            )
+        except LocalChangeError as e:
+            self._fail(nr, e.code, str(e))
+            return
+        st.trigger_ids_seen.add(str(view["trigger_id"]))
+        nr.result = view
+        nr.changed = True
+        nr.status = NodeStatus.DONE
+        self.audit.append(AuditEvent.TRIGGER, {"node": nr.key, "op": node.tool, "trigger": view})
+
+    def _local_display(self, tool: str, args: Mapping[str, Any]) -> dict[str, str]:
+        """记忆、提醒、AA 节点在结果模板里的说法（只用校验过的参数与本地存储里用户说过的话）。"""
+        out: dict[str, str] = {}
+        if tool == "remember_relation":
+            payee = self.state.payees.get(str(args.get("payee_id")), {})
+            who = args.get("name") or payee.get("name")
+            parts = [f"{args['relation']} = {who}" if who else str(args["relation"])]
+            if args.get("birthday"):
+                parts.append(f"生日 {args['birthday']}")
+            out["memory"] = "，".join(parts)
+        elif tool == "remember_preference":
+            out["memory"] = PREFERENCE_KEYS.get(str(args.get("key")), str(args.get("key")))
+        elif tool == "forget_memory":
+            pref = PREFERENCE_KEYS.get(str(args.get("preference")), "")
+            out["memory"] = str(args.get("relation") or pref)
+        elif tool == "schedule_create":
+            out["schedule"] = schedule_text(args.get("day_of_month"), args.get("date"))
+            out["note"] = str(args.get("note") or "")
+        elif tool == "aa_track":
+            out["note"] = str(args.get("title") or "")
+            out["amount"] = money(_aa_total(args))
+        elif tool == "trigger_cancel" and self.state.triggers is not None:
+            what = self.state.triggers.describe(self.state.user_id, str(args.get("trigger_id")))
+            out["note"] = what or ""
+        return {k: v for k, v in out.items() if v}
+
+    def _local_params(self, tool: str, args: Mapping[str, Any]) -> dict[str, str]:
+        """提醒、AA 节点在确认框里的参数（标签由执行器模板决定）。"""
+        params: dict[str, str] = {}
+        if tool == "schedule_create":
+            params["schedule"] = schedule_text(args.get("day_of_month"), args.get("date"))
+            params["note"] = _clip(str(args.get("note") or ""))
+        elif tool == "aa_track":
+            people = [str(p.get("name")) for p in args.get("participants") or []]
+            params["participants"] = _clip("、".join(people))
+            params["amount"] = money(_aa_total(args))
+            params["note"] = _clip(str(args.get("title") or ""))
+        elif tool == "trigger_cancel" and self.state.triggers is not None:
+            what = self.state.triggers.describe(self.state.user_id, str(args.get("trigger_id")))
+            params["note"] = _clip(what or str(args.get("trigger_id")))
+        return {k: v for k, v in params.items() if v}
 
     async def _ledger_write(
         self, run: PlanRun, node: PlanNode, nr: NodeRun, payload: dict[str, Any]
@@ -955,7 +1147,7 @@ class PlanExecutor:
         if args.get("amount") is not None:
             out["amount"] = format_money(args["amount"], "amount")
         name, tail = self._payee_label(args, d)
-        if tool in ("prepare_transfer", "add_payee") and (name or tail):
+        if tool in _PAYEE_TOOLS and (name or tail):
             out["payee"] = f"{name or ''}（尾号{tail}）" if tail else str(name)
         card = args.get("card_id")
         if isinstance(card, str):
@@ -966,6 +1158,7 @@ class PlanExecutor:
             out["merchant"] = self.state.merchants.get(merchant, merchant)
         if isinstance(args.get("purpose"), str):
             out["purpose"] = str(args["purpose"])
+        out.update(self._local_display(tool, args))
         return out
 
     def _expected(self, tool: str, args: Mapping[str, Any], d: NodeDecision) -> Any:
@@ -1006,9 +1199,9 @@ class PlanExecutor:
             if isinstance(masked, str) and _tail(masked):
                 params["account"] = f"****{_tail(masked)}"
         name, tail = self._payee_label(args, d)
-        if tail and (node.tool in ("prepare_transfer", "add_payee")):
+        if tail and (node.tool in _PAYEE_TOOLS):
             params["payee"] = f"{(name or '')[:20]} ****{tail}".strip()
-        elif name and node.tool in ("prepare_transfer", "add_payee"):
+        elif name and node.tool in _PAYEE_TOOLS:
             params["payee_name"] = name[:40]
         if args.get("amount") is not None:
             params["amount"] = format_money(args["amount"], "amount")
@@ -1040,6 +1233,7 @@ class PlanExecutor:
             if rsv is not None:
                 params["purpose"] = rsv.purpose[:40]
                 params["amount"] = f"{rsv.remaining:.2f}"
+        params.update(self._local_params(node.tool, args))
         controls = [k for k in ("online", "overseas", "atm") if isinstance(args.get(k), bool)]
         if controls:
             names = {"online": "线上", "overseas": "境外", "atm": "ATM"}
@@ -1063,6 +1257,25 @@ class PlanExecutor:
             irreversible=d.irreversible,
             fund_from=fund,
         )
+
+
+# 确认框与结果模板里要显示收款方的工具
+_PAYEE_TOOLS = frozenset({"prepare_transfer", "add_payee", "schedule_create"})
+
+
+def _clip(text: str, n: int = 40) -> str:
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def _aa_total(args: Mapping[str, Any]) -> Decimal:
+    total = Decimal("0")
+    for p in args.get("participants") or []:
+        if isinstance(p, Mapping):
+            try:
+                total += Decimal(str(p.get("amount")))
+            except ArithmeticError:
+                continue
+    return total
 
 
 def plan_id() -> str:

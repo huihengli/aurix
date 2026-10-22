@@ -154,6 +154,8 @@ class ToolGateway:
             return self._refuse(name, "BREAKER_BLOCKED", decision.message)
         if name == "reserve_list":
             return self._reserve_list(args)
+        if name == "trigger_list":
+            return self._trigger_list()
         if name in ANALYSIS_TOOLS:
             return await self._analysis(name, args)
         try:
@@ -208,6 +210,14 @@ class ToolGateway:
         self.state.provenance.observe_tool_result("reserve_list", data)
         self.audit.append(AuditEvent.TOOL_CALL, {"tool": "reserve_list", "count": len(data)})
         return ToolOutcome("reserve_list", True, wrap("reserve_list", data, []), data)
+
+    def _trigger_list(self) -> ToolOutcome:
+        """进行中的定时提醒与 AA 跟踪：本地数据，内容是用户自己说过、确认过的。"""
+        st = self.state
+        data = st.triggers.views(st.user_id) if st.triggers is not None else []
+        st.trigger_ids_seen.update(str(v["trigger_id"]) for v in data)
+        self.audit.append(AuditEvent.TOOL_CALL, {"tool": "trigger_list", "count": len(data)})
+        return ToolOutcome("trigger_list", True, wrap("trigger_list", data, []), data)
 
     async def _analysis(self, name: str, args: Mapping[str, Any]) -> ToolOutcome:
         account = args.get("account_id")

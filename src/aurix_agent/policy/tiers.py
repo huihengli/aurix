@@ -15,7 +15,7 @@ from typing import Literal
 
 from aurix_agent.bank.models import OperationStatus, RequiredAction
 from aurix_agent.bank.tools import AgentTier, Category
-from aurix_agent.policy.catalog import tool_meta
+from aurix_agent.policy.catalog import MEMORY_TOOLS, tool_meta
 
 DAILY_THRESHOLD = Decimal("1000")
 
@@ -39,6 +39,7 @@ class ConfirmKind(StrEnum):
     NONE = "none"  # 绿色，自动执行
     BANK_OPERATION = "bank_operation"  # prepare 后由确认执行器弹银行确认框
     AGENT_ACTION = "agent_action"  # 黄色直接生效：执行器签发放行凭证后才调用
+    MEMORY_WRITE = "memory_write"  # 写长期记忆：每条记忆单独在确认框里确认
 
 
 class PolicyError(Exception):
@@ -82,6 +83,8 @@ def confirm_kind(tool: str, tier: Tier) -> ConfirmKind:
         raise PolicyError("UNKNOWN_TOOL", f"未知工具 {tool}")
     if meta.category is Category.PREPARE:
         return ConfirmKind.BANK_OPERATION
+    if tool in MEMORY_TOOLS:
+        return ConfirmKind.MEMORY_WRITE
     if meta.category is Category.DIRECT and tier is not Tier.GREEN:
         return ConfirmKind.AGENT_ACTION
     return ConfirmKind.NONE

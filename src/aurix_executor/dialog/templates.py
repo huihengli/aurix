@@ -249,6 +249,10 @@ AGENT_ACTION_TOOLS: Mapping[str, str] = {
     "remove_payee": "删除收款人",
     "reserve_create": "在 Aurix 中预留资金",
     "reserve_release": "释放 Aurix 资金预留",
+    # Aurix 本地的提醒与跟踪：到点只提醒，不会自动办理
+    "schedule_create": "设置定时提醒",
+    "aa_track": "跟踪 AA 收款",
+    "trigger_cancel": "取消提醒或 AA 跟踪",
 }
 
 PLAN_STEP_TOOLS: Mapping[str, str] = {
@@ -290,6 +294,9 @@ PARAM_LABELS: Mapping[str, str] = {
     "purpose": "用途",
     "until": "到期日",
     "available_after": "释放后 Aurix 可用余额",
+    "schedule": "提醒时间",
+    "note": "事项",
+    "participants": "收款对象",
 }
 
 PARAM_MONEY = frozenset({"amount", "single_limit", "daily_limit", "available_after"})
@@ -300,6 +307,7 @@ MEMORY_LABELS: Mapping[str, str] = {
     "payee": "收款人",
     "birthday": "生日",
     "preference": "偏好",
+    "forget": "要忘掉的记忆",
 }
 
 # §17.1 预留创建的固定说明（模板，不由大模型生成）
@@ -310,6 +318,8 @@ RESERVE_CREATE_NOTICE = (
 NOTE_BANK_CONFIRM = "之后还需要在银行确认框中单独确认"
 NOTE_BANK_OTP = "之后还需要在银行确认框中输入短信验证码"
 NOTE_IRREVERSIBLE = "执行后不可撤销"
+# 定时提醒的固定说明：银行不允许 Agent 到点自动执行写操作（`Agent详细设计.md` §10.3）
+SCHEDULE_NOTICE = "到点我只会提醒你，不会自动转账；需要办理时仍由你在确认框里确认。"
 
 _LONG_DIGITS = re.compile(r"\d{9,}")
 MAX_VALUE_LEN = 100
@@ -328,6 +338,7 @@ STRUCTURED_FORMATS: Mapping[str, re.Pattern[str]] = {
     "available_after": re.compile(_MONEY_TEXT),
     "shares": re.compile(r"^\d{1,12}(\.\d{1,2})?$"),
     "until": re.compile(r"^\d{4}-\d{2}-\d{2}$"),
+    "schedule": re.compile(r"^(每月 \d{1,2} 日|\d{4}-\d{2}-\d{2})$"),
     "birthday": re.compile(r"^(\d{4}-)?\d{2}-\d{2}$"),
     "holding": re.compile(r"^[a-z]{1,5}_[A-Za-z0-9]{1,40}$"),
     "mandate": re.compile(r"^[a-z]{1,5}_[A-Za-z0-9]{1,40}$"),

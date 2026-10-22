@@ -280,6 +280,7 @@ def dump_session(st: SessionState) -> dict[str, Any]:
         "merchants": st.merchants,
         "risk_profile_status": st.risk_profile_status,
         "reservation_ids_seen": sorted(st.reservation_ids_seen),
+        "trigger_ids_seen": sorted(st.trigger_ids_seen),
         "fraud_suspected": st.fraud_suspected,
         "bootstrapped": st.bootstrapped,
         "active_run": _dump_run(st.active_run) if st.active_run else None,
@@ -310,6 +311,7 @@ def restore_session(st: SessionState, payload: dict[str, Any]) -> None:
     st.merchants = dict(payload["merchants"])
     st.risk_profile_status = payload["risk_profile_status"]
     st.reservation_ids_seen = set(payload["reservation_ids_seen"])
+    st.trigger_ids_seen = set(payload.get("trigger_ids_seen") or [])
     st.fraud_suspected = bool(payload["fraud_suspected"])
     st.bootstrapped = bool(payload["bootstrapped"])
     st.balances = {}

@@ -48,8 +48,17 @@ from aurix_agent.plan.dsl import (
     parse_ref,
 )
 from aurix_agent.plan.expr import ExprError, compile_expr
+from aurix_agent.plan.local_rules import LocalFacts, check_local_args
 from aurix_agent.policy.breaker import BreakerLevel, CircuitBreaker
-from aurix_agent.policy.catalog import DEBIT_TOOLS, NOT_PLANNABLE, ToolMeta, ToolOrigin, tool_meta
+from aurix_agent.policy.catalog import (
+    DEBIT_TOOLS,
+    MEMORY_TOOLS,
+    NOT_PLANNABLE,
+    TRIGGER_WRITE_TOOLS,
+    ToolMeta,
+    ToolOrigin,
+    tool_meta,
+)
 from aurix_agent.policy.cumulative import (
     CumulativeBreakdown,
     DailyBaseline,
@@ -86,6 +95,8 @@ STATIC_ONLY_ARGS = frozenset(
 # 金额与笔数必须在提交计划时就确定的节点：日累计、Aurix 可用余额都要据此判定。
 # 需要先查数据（如"把上次那笔转回去"）时，大模型先调只读工具拿到金额，再提交写明金额的计划
 FIXED_AMOUNT_TOOLS = DEBIT_TOOLS | {"reserve_create"}
+# 长期记忆、定时提醒、AA 跟踪：内容只能来自用户原话，任何参数都不能引用上游输出
+NO_DYNAMIC_TOOLS = MEMORY_TOOLS | TRIGGER_WRITE_TOOLS
 AUTO_ARGS = frozenset({"order_ref"})
 # 交易开关：澜台约定 true = 开启、false = 关闭。`close_card_controls` 直接生效、只能关闭，
 # 写 true 澜台会回 CONFIRM_REQUIRED；评测里多个模型把"关掉 ATM"写成 atm: true，在这里拦下让模型重写
@@ -145,6 +156,7 @@ class PlanContext:
     risk_profile_status: str | None = None
     reservation_ids_seen: set[str] = field(default_factory=set)  # 本会话 reserve_list 返回过的
     fraud_suspected: bool = False
+    local: LocalFacts = field(default_factory=LocalFacts)  # 长期记忆与提醒的现状
 
 
 @dataclass(frozen=True)
@@ -307,6 +319,15 @@ class _Checker:
                 except AmountProvenanceError as e:
                     self.add(e.code, str(e), nid, money)
 
+        if tool in NO_DYNAMIC_TOOLS:
+            check_local_args(
+                tool,
+                bank_args,
+                prov=self.ctx.provenance,
+                facts=self.ctx.local,
+                today=self.ctx.clock.now().date(),
+                add=lambda code, msg, f: self.add(code, msg, nid, f),
+            )
         if tool == "reserve_create":
             self._check_reserve_create(nid, bank_args)
         if tool == "reserve_release":
@@ -381,7 +402,11 @@ class _Checker:
         for where, ref in refs:
             top = where.split(".")[0].split("[")[0]
             deferred.add(top)
-            if top in STATIC_ONLY_ARGS or top in _ref_aliases(node.tool):
+            if (
+                top in STATIC_ONLY_ARGS
+                or top in _ref_aliases(node.tool)
+                or node.tool in NO_DYNAMIC_TOOLS
+            ):
                 self.add("DYNAMIC_FIELD_FORBIDDEN", f"{top} 不能引用上游输出", nid, top)
             elif node.tool in FIXED_AMOUNT_TOOLS and top == "amount":
                 self.add(
@@ -404,6 +429,8 @@ class _Checker:
                         self.add(
                             "REF_NOT_UPSTREAM", f"条件里的 {ref} 必须指向上游节点", nid, "when"
                         )
+        if node.tool in NO_DYNAMIC_TOOLS and node.for_each is not None:
+            self.add("FOR_EACH_INVALID", f"{node.tool} 不能批量执行", nid, "for_each")
         if (node.for_each is None) != (node.as_ is None):
             self.add("FOR_EACH_INVALID", "for_each 与 as 必须同时出现", nid, "for_each")
         if isinstance(node.for_each, list) and len(node.for_each) > MAX_FOR_EACH:
@@ -620,7 +647,8 @@ def validate_plan(plan: Plan, ctx: PlanContext) -> ValidationResult:
         decisions=decisions,
         cumulative=cumulative,
         plan_hash=plan_hash(plan),
-        needs_plan_approval=len(writes) >= 2,
+        # 记忆写入每条单独走 memory_write 确认框，不算进计划确认
+        needs_plan_approval=sum(1 for w in writes if by_id[w].tool not in MEMORY_TOOLS) >= 2,
     )
     return ValidationResult([], validated)
 

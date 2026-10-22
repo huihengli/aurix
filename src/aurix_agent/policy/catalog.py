@@ -7,6 +7,10 @@
   `reserve_create` / `reserve_release` 黄色，只能作为计划节点，
   经 `agent_action` 确认后由计划执行器执行。
   账本没有其它写入口：大模型提交 `reserve_draw`、`reserve_update` 之类的工具一律视为未知工具。
+- 长期记忆（§11）：`remember_relation` / `remember_preference` / `forget_memory` 黄色计划节点，
+  经 `memory_write` 确认框写入；没有直接读写记忆的工具，记忆由运行时放进上下文。
+- 定时提醒与 AA 跟踪（§10）：`trigger_list` 绿色只读；`schedule_create` / `aa_track` /
+  `trigger_cancel` 黄色计划节点，经 `agent_action` 确认。到点只提醒，不会自动办理任何写操作。
 """
 
 from __future__ import annotations
@@ -64,8 +68,16 @@ ANALYSIS_TOOL_ARGS: Mapping[str, frozenset[str]] = {
     "bill_subscriptions": frozenset({"account_id"}),
 }
 
-# 不能出现在计划里的工具：取消操作只由计划执行器在中断/补偿时调用；分析工具只在对话里直接调用
-NOT_PLANNABLE: frozenset[str] = frozenset({"cancel_operation", *ANALYSIS_TOOL_ARGS})
+# 长期记忆的写工具：走 `memory_write` 确认框（不进计划确认框，每条记忆单独确认）
+MEMORY_TOOLS: frozenset[str] = frozenset(
+    {"remember_relation", "remember_preference", "forget_memory"}
+)
+# 定时提醒、AA 跟踪的写工具：走 `agent_action` 确认（计划确认可覆盖）
+TRIGGER_WRITE_TOOLS: frozenset[str] = frozenset({"schedule_create", "aa_track", "trigger_cancel"})
+
+# 不能出现在计划里的工具：取消操作只由计划执行器在中断/补偿时调用；分析工具、提醒列表只在对话里
+# 直接调用
+NOT_PLANNABLE: frozenset[str] = frozenset({"cancel_operation", "trigger_list", *ANALYSIS_TOOL_ARGS})
 
 _LOCAL: tuple[ToolMeta, ...] = (
     ToolMeta(
@@ -93,6 +105,57 @@ _LOCAL: tuple[ToolMeta, ...] = (
         frozenset({"reservation_id"}),
         required=("reservation_id",),
         reversible=False,  # 释放后要重新创建并再次确认
+    ),
+    ToolMeta(
+        "remember_relation",
+        ToolOrigin.LOCAL,
+        Category.DIRECT,
+        AgentTier.YELLOW,
+        frozenset({"relation", "payee_id", "name", "birthday"}),
+        required=("relation",),
+    ),
+    ToolMeta(
+        "remember_preference",
+        ToolOrigin.LOCAL,
+        Category.DIRECT,
+        AgentTier.YELLOW,
+        frozenset({"key", "value"}),
+        required=("key", "value"),
+    ),
+    ToolMeta(
+        "forget_memory",
+        ToolOrigin.LOCAL,
+        Category.DIRECT,
+        AgentTier.YELLOW,
+        frozenset({"relation", "preference"}),
+    ),
+    ToolMeta("trigger_list", ToolOrigin.LOCAL, Category.QUERY, AgentTier.GREEN, frozenset()),
+    ToolMeta(
+        "schedule_create",
+        ToolOrigin.LOCAL,
+        Category.DIRECT,
+        AgentTier.YELLOW,
+        frozenset(
+            {"kind", "payee_id", "amount", "from_account_id", "day_of_month", "date", "note"}
+        ),
+        required=("kind", "note"),
+        money_fields=("amount",),
+    ),
+    ToolMeta(
+        "aa_track",
+        ToolOrigin.LOCAL,
+        Category.DIRECT,
+        AgentTier.YELLOW,
+        frozenset({"title", "participants", "until"}),
+        required=("title", "participants"),
+    ),
+    ToolMeta(
+        "trigger_cancel",
+        ToolOrigin.LOCAL,
+        Category.DIRECT,
+        AgentTier.YELLOW,
+        frozenset({"trigger_id"}),
+        required=("trigger_id",),
     ),
 )
 

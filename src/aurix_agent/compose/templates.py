@@ -32,6 +32,12 @@ TOOL_LABELS: Mapping[str, str] = {
     "remove_payee": "删除收款人",
     "reserve_create": "在 Aurix 中预留资金",
     "reserve_release": "释放 Aurix 资金预留",
+    "remember_relation": "记住关系",
+    "remember_preference": "记住偏好",
+    "forget_memory": "忘掉一条记忆",
+    "schedule_create": "设置定时提醒",
+    "aa_track": "跟踪 AA 收款",
+    "trigger_cancel": "取消提醒 / 跟踪",
 }
 
 # 直接生效的操作 changed=true 时的说法
@@ -45,6 +51,12 @@ _DONE_DIRECT: Mapping[str, str] = {
     "remove_payee": "已删除",
     "reserve_create": "已预留",
     "reserve_release": "已释放",
+    "remember_relation": "已记住",
+    "remember_preference": "已记住",
+    "forget_memory": "已忘掉",
+    "schedule_create": "已设置（到点只提醒，不会自动转账）",
+    "aa_track": "已开始跟踪（收到款会提醒你）",
+    "trigger_cancel": "已取消",
 }
 
 # 执行器 / 运行时的安全结论：一律自动取消，未执行
@@ -127,6 +139,12 @@ def describe(tool: str, display: Mapping[str, str]) -> str:
         parts.append(f"{display['amount']} 元")
     if display.get("purpose"):
         parts.append(f"（用途：{display['purpose']}）")
+    if display.get("memory"):
+        parts.append(f"「{display['memory']}」")
+    if display.get("schedule"):
+        parts.append(f"（{display['schedule']}）")
+    if display.get("note"):
+        parts.append(f"「{display['note']}」")
     return " ".join(parts)
 
 

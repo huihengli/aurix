@@ -58,6 +58,10 @@ class NameSources:
         for name in _walk_names(data):
             self._trusted.setdefault(name, NameOrigin.PAYEE_LIST)
 
+    def user_texts(self) -> tuple[str, ...]:
+        """用户本会话说过的话（已替换引用、半角化）：生日、日子这类只能来自用户原话的值要用。"""
+        return tuple(self._user_texts)
+
     def quoted_by_user(self, text: str) -> bool:
         """text 是否逐字出现在用户本会话的某条消息里（预留用途等只能来自用户原话的文本）。"""
         t = to_halfwidth(text).strip()

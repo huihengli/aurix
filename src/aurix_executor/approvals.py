@@ -57,6 +57,7 @@ from aurix_executor.dialog.templates import (
     PARAM_LABELS,
     PLAN_STEP_TOOLS,
     RESERVE_CREATE_NOTICE,
+    SCHEDULE_NOTICE,
     TemplateError,
     check_value,
     format_money,
@@ -331,6 +332,8 @@ def _step_rows(step: AgentStep) -> DialogStep:
         notes.append(NOTE_IRREVERSIBLE)
     if step.tool == "reserve_create":
         notes.append(RESERVE_CREATE_NOTICE)
+    if step.tool == "schedule_create":
+        notes.append(SCHEDULE_NOTICE)
     return DialogStep(title=title, rows=rows, notes=notes)
 
 
@@ -370,7 +373,14 @@ def render_agent_dialog(cid: str, req: AgentConfirmationRequest, expires_at: dat
             notes=[PLAN_NOTICE, *_free_text_notes([r for s in steps for r in s.rows])],
         )
     rows = param_rows(req.memory or {}, MEMORY_LABELS)
-    return Dialog(**common, title="要我记住以下信息吗？", rows=rows, notes=_free_text_notes(rows))
+    # 忘掉一条记忆只能单独确认：同一个框里不能既记又忘
+    if "forget" in (req.memory or {}):
+        if len(req.memory or {}) != 1:
+            raise TemplateError("忘掉记忆的确认只能有一项")
+        title = "要我忘掉以下信息吗？"
+    else:
+        title = "要我记住以下信息吗？"
+    return Dialog(**common, title=title, rows=rows, notes=_free_text_notes(rows))
 
 
 class AgentConfirmationManager:
