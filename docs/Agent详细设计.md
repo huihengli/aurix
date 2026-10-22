@@ -379,6 +379,7 @@ Watcher { id, type: aa_collect | txn_alert | op_status | reservation_shortfall .
 
 ### 10.5 实时异常提醒
 `txn_out` 事件进入规则引擎：凌晨（0–6 点）、境外、单笔超过近 90 天均值的 3 倍、首次商户。命中后推送提醒，并附"立即冻结卡片"的快捷确认（`agent_action`）。
+凌晨只作辅助信号（S6 联调：真实演示数据里夜间小额消费有上百笔，单独提醒全是噪音），与 `analysis/reports.py` 的 `find_anomalies` 同一口径。
 
 ---
 

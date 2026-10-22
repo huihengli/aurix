@@ -147,7 +147,8 @@ async def test_year_report_months_add_up_and_match_month_report(bank: BankClient
 
 
 async def test_anomalies_find_the_seeded_large_and_night_spending(bank: BankClient) -> None:
-    """接口文档 §10：种子数据里有一笔大额消费、一笔凌晨境外消费。"""
+    """接口文档 §10：种子数据里有一笔大额消费、一笔凌晨境外消费。首次联调（S6）时夜间规则单独
+    命中了上百笔普通的夜间小额消费，改为只作辅助信号后再核对一次。"""
     today = await _today(bank)
     args = {"account_id": "acc_001", "from": (today - timedelta(days=330)).isoformat()}
     run = await BillAnalyst(TxnCache()).run("bill_anomalies", args, today=today, fetch=_fetch(bank))
@@ -156,12 +157,14 @@ async def test_anomalies_find_the_seeded_large_and_night_spending(bank: BankClie
         print(
             i["occurred_at"], i["counterparty"], i["merchant_category"], i["amount"], i["reasons"]
         )
+    print(f"单独的夜间消费（只计数）：{run.data['night_only_count']} 笔")
+    # 夜间只作辅助信号后，真实演示数据里列出的应当只有种子数据的两笔：
+    # 数码商城 8,800.00（凌晨、大额、首次）与 GLOBAL GIFTS LTD 3,200.00（凌晨、境外、大额、首次）
     reasons = [r for i in items for r in i["reasons"]]
     assert any(r.startswith("大额") for r in reasons), items
-    assert any(r.startswith("夜间") for r in reasons), items
-    # 境外是启发式（澜台流水没有境外字段）：没认出来只打印，不判失败
-    if not any(r == "境外商户" for r in reasons):
-        print("注意：凌晨那笔没有被认成境外，启发式规则对真实数据不灵")
+    assert "境外商户" in reasons, items
+    assert len(items) <= 3, f"异常列表仍然太长：{len(items)} 笔"
+    assert run.data["night_only_count"] > 0
 
 
 async def test_sql_sandbox_matches_bill_summary_on_real_data(bank: BankClient) -> None:
@@ -172,7 +175,7 @@ async def test_sql_sandbox_matches_bill_summary_on_real_data(bank: BankClient) -
         "bill_summary", {"account_id": "acc_001", **span}, today=today, fetch=_fetch(bank)
     )
     sql = (
-        "SELECT COALESCE(merchant_category, '未分类') AS merchant_category, "
+        "SELECT bucket AS merchant_category, "
         "SUM(amount_cents) AS total_cents FROM txns WHERE direction = 'out' "
         "GROUP BY 1 ORDER BY total_cents DESC"
     )

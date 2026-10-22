@@ -152,3 +152,37 @@ def test_transfers_and_wealth_tagged_as_other_are_not_consumption() -> None:
         )
     a = find_anomalies(_rows(b), start=date(2026, 10, 1), end=TODAY)
     assert a["items"] == []
+
+
+def test_night_spending_alone_is_only_counted() -> None:
+    """真实演示数据里 0~6 点的小额消费有上百笔：单独的夜间只计数，和其它信号一起才列出。"""
+    b = _bank()
+    b.transactions.append(
+        b._txn(
+            "txn_n1",
+            "2026-10-05T02:30:00+01:00",
+            "out",
+            "38.00",
+            "餐饮",
+            "宵夜",
+            counterparty="澜小馆",
+        )
+    )
+    a = find_anomalies(_rows(b), start=date(2026, 10, 1), end=TODAY)
+    assert a["items"] == [] and a["night_only_count"] == 1
+    year = find_anomalies(_rows(b), start=date(2025, 9, 1), end=TODAY)
+    night = next(i for i in year["items"] if i["id"] == NIGHT_OVERSEAS_ID)
+    assert night["reasons"][0].startswith("夜间交易") and "境外商户" in night["reasons"]
+
+
+def test_transfers_without_merchant_category_group_under_their_category() -> None:
+    """真实澜台：转账是 category=transfer、没有商户品类。按品类统计时归到"转账"，不是"未分类"。"""
+    s = summary(
+        _rows(_bank()),
+        start=date(2026, 9, 1),
+        end=date(2026, 9, 30),
+        direction="out",
+        group_by="merchant_category",
+    )
+    names = {g["merchant_category"] for g in s["groups"]}
+    assert "转账" in names and "未分类" not in names

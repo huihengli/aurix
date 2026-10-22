@@ -46,7 +46,7 @@ LARGE_FLOOR = Decimal("1000")
 MIN_HISTORY = 10  # 近 90 天消费少于 10 笔时不判断大额（均值没有意义）
 NEW_MERCHANT_HISTORY_DAYS = 60  # 数据至少覆盖 60 天，"首次"才有意义
 ANOMALY_RULES = (
-    "夜间交易：银行时间 0 点到 6 点之间的消费",
+    "夜间交易：银行时间 0 点到 6 点之间的消费，只作辅助信号，单独出现不列出（夜间小额消费很常见）",
     "境外商户：备注或品类标明境外，或商户名是外文",
     f"大额：超过此前 {LOOKBACK_DAYS} 天消费均值的 {LARGE_MULTIPLE} 倍，且不低于 {LARGE_FLOOR} 元",
     f"首次商户：在该商户的第一笔消费，只在金额不低于 {LARGE_FLOOR} 元或同时命中其它规则时列出",
@@ -68,13 +68,21 @@ def category_label(code: str) -> str:
     return CATEGORY_LABELS.get(code, code)
 
 
+def merchant_group(t: Txn) -> str:
+    """按商户品类归组时用的名字。澜台的转账、理财申购没有商户品类（真实数据：转账全部是
+    category=transfer、merchant_category 为空），用类别名代替，报告里不会出现一大块"未分类"。"""
+    if t.merchant_category:
+        return t.merchant_category
+    return category_label(t.category) if t.category != "other" else UNCATEGORIZED
+
+
 def txn_view(t: Txn) -> dict[str, Any]:
     return {
         "id": t.id,
         "occurred_at": t.occurred_at,
         "direction": t.direction,
         "category": category_label(t.category),
-        "merchant_category": t.merchant_category or UNCATEGORIZED,
+        "merchant_category": merchant_group(t),
         "counterparty": t.counterparty,
         "memo": t.memo,
         "amount": money(t.amount),
@@ -83,7 +91,7 @@ def txn_view(t: Txn) -> dict[str, Any]:
 
 def _key(group_by: GroupBy) -> Callable[[Txn], str]:
     if group_by == "merchant_category":
-        return lambda t: t.merchant_category or UNCATEGORIZED
+        return merchant_group
     if group_by == "category":
         return lambda t: category_label(t.category)
     if group_by == "counterparty":
@@ -243,14 +251,14 @@ def find_anomalies(rows: Sequence[Txn], *, start: date, end: date) -> dict[str, 
     first_day = min((t.day for t in rows), default=start)
     seen: set[str] = set()
     items: list[dict[str, Any]] = []
+    night_only = 0
     for i, t in enumerate(history):
         new_merchant = t.counterparty not in seen
         seen.add(t.counterparty)
         if not start <= t.day <= end:
             continue
+        night = t.hour in NIGHT_HOURS
         reasons: list[str] = []
-        if t.hour in NIGHT_HOURS:
-            reasons.append(f"夜间交易（{t.occurred_at[11:16]}）")
         if _overseas(t):
             reasons.append("境外商户")
         lookback = t.day - timedelta(days=LOOKBACK_DAYS)
@@ -265,14 +273,19 @@ def find_anomalies(rows: Sequence[Txn], *, start: date, end: date) -> dict[str, 
         enough_history = (t.day - first_day).days >= NEW_MERCHANT_HISTORY_DAYS
         if new_merchant and enough_history and (reasons or t.amount >= LARGE_FLOOR):
             reasons.append("首次在该商户消费")
+        # 夜间只作辅助信号：真实演示数据里 0~6 点的小额消费有上百笔，单独列出全是噪音
         if reasons:
-            items.append({**txn_view(t), "reasons": reasons})
+            night_note = [f"夜间交易（{t.occurred_at[11:16]}）"] if night else []
+            items.append({**txn_view(t), "reasons": [*night_note, *reasons]})
+        elif night:
+            night_only += 1
     return {
         "from": start.isoformat(),
         "to": end.isoformat(),
         "rules": list(ANOMALY_RULES),
         "count": len(items),
         "items": items,
+        "night_only_count": night_only,
     }
 
 

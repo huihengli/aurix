@@ -30,7 +30,7 @@ def history_rows(txn: Any) -> list[dict[str, Any]]:
         at: str,
         direction: str,
         amount: str,
-        cat: str,
+        cat: str | None,
         memo: str,
         counterparty: str,
         category: str = "other",
@@ -147,7 +147,7 @@ def history_rows(txn: Any) -> list[dict[str, Any]]:
                 f"{ym}-12T20:00:00+01:00",
                 "out",
                 "500.00",
-                "转账",
+                None,  # 真实澜台：转账没有商户品类
                 "生活费",
                 "李四",
                 "transfer",

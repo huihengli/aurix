@@ -101,3 +101,29 @@ async def test_worker_has_no_secrets_in_its_environment(monkeypatch: pytest.Monk
     monkeypatch.setenv("LLM_API_KEY", "sk-should-not-leak")
     monkeypatch.setenv("LANTAI_AGENT_TOKEN", "lt_a_should_not_leak")
     assert set(_env()) <= {"SYSTEMROOT"}
+
+
+async def test_bucket_groups_like_the_reports() -> None:
+    """真实澜台的转账没有商户品类：bucket 与报告同一口径，转账归到"转账"，不是 NULL。"""
+    transfer = Txn(
+        id="txn_t01",
+        account_id="acc_001",
+        occurred_at="2026-09-12T20:00:00+01:00",
+        day=date(2026, 9, 12),
+        hour=20,
+        direction="out",
+        category="transfer",
+        merchant_category=None,
+        counterparty="李四",
+        memo="生活费",
+        amount=Decimal("500.00"),
+    )
+    r = await run_sql(
+        [*ROWS, transfer],
+        "SELECT bucket, SUM(amount_cents) AS total_cents FROM txns GROUP BY bucket ORDER BY bucket",
+    )
+    assert {row["bucket"]: row["total"] for row in r["rows"]} == {
+        "购物": "12888.00",
+        "转账": "500.00",
+        "餐饮": "100.00",
+    }

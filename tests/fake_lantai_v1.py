@@ -1141,7 +1141,8 @@ class FakeLantaiV1(FakeLantai):
         category = {"transfer": "transfer", "deposit": "deposit_out", "wealth": "wealth_out"}.get(
             eff.kind, "other"
         )
-        merchant_category = {"transfer": "转账", "wealth": "理财"}.get(eff.kind, "购物")
+        # 与真实澜台一致：转账没有商户品类（category=transfer、merchant_category 为空）
+        merchant_category = {"transfer": None, "wealth": "理财"}.get(eff.kind, "购物")
         self.transactions.append(
             self._txn(
                 f"txn_{op.id[3:]}",

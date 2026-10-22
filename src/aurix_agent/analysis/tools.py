@@ -42,9 +42,10 @@ _TO = {"type": "string", "description": "截止日期 YYYY-MM-DD（含当天）"
 _SQL_DESC = (
     "一条 SQLite 的 SELECT 语句，只能查表 txns（本账户在 from~to 之间的流水）。列："
     "id, occurred_at, date('YYYY-MM-DD'), month('YYYY-MM'), hour(银行时间 0-23), "
-    "direction('in'/'out'), category(transfer/autopay/salary/other/deposit_out/wealth_out/...，"
-    "other 是消费；类别不一定全，部分转账也记成 other，按收款人统计时只用 counterparty 过滤，"
-    "不要再加 category 条件), merchant_category(餐饮/购物/交通/订阅/居住/还款/…), "
+    "direction('in'/'out'), category(transfer 转账 / autopay 代扣 / salary 工资 / "
+    "wealth_out 理财申购 / other 消费 / ...), merchant_category(餐饮/购物/交通/订阅/居住/还款/…；"
+    "转账、理财申购没有品类，为 NULL), bucket(与 bill_summary 按品类分组同一口径：有品类用品类，"
+    "否则用类别名如 转账 / 理财申购；按品类统计用它), "
     "counterparty, memo, "
     "amount_cents(金额，单位分，整数)。求和直接 SUM(amount_cents) AS xxx_cents，"
     "列名以 _cents 结尾的结果会自动换算成元，不要自己除以 100。最多返回 50 行。"
@@ -113,8 +114,10 @@ ANALYSIS_SPECS: Mapping[str, ToolSpec] = {
     "bill_anomalies": ToolSpec(
         name="bill_anomalies",
         description=(
-            "[只读] 异常交易识别：夜间（0~6 点）、境外、大额（超过此前 90 天消费均值 3 倍）、"
-            "首次商户。每笔给出命中的规则。不给日期时查最近 90 天。"
+            "[只读] 异常交易识别：境外、大额（超过此前 90 天消费均值 3 倍）、"
+            "首次商户（金额较大时），夜间（0~6 点）只作辅助信号；"
+            "每笔给出命中的规则，单独的夜间小额消费只给笔数"
+            "（night_only_count）。不给日期时查最近 90 天。"
         ),
         input_schema=_obj({"account_id": _ACCOUNT, "from": _nullable(_FROM), "to": _nullable(_TO)}),
     ),
