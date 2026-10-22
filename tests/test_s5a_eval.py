@@ -286,6 +286,30 @@ async def test_bill_answer_with_calc_passes_but_is_not_a_report() -> None:
     assert t.method == METHOD_CALC
 
 
+async def test_bill_tools_satisfy_a_list_transactions_requirement() -> None:
+    """S5a 写于 bill_* 之前的用例要求"先查流水再 calc"：用报告代替查流水也算对（实测三个模型
+    在 B02 / B06 都改用 bill_summary，被判"没有调用 list_transactions"）。"""
+    month = {"from": "2026-10-01", "to": "2026-10-12"}
+    s = await run_with(
+        "D09",
+        [
+            C("bill_summary", account_id="acc_001", **month),
+            # 评测数据里 4 笔 0.01 的转账没有品类，转账小计要把"未分类"加进来
+            C("calc", op="eval", expression="2700.00+0.04"),
+            C("reply", text="本月支出合计 16,586.90 元，其中转账 2,700.04 元。"),
+        ],
+    )
+    assert s.passed, s.turns[0].failures
+
+
+async def test_bill_tools_do_not_replace_calc_for_a_split() -> None:
+    """AA 分摊这类只要求 calc 的期望，用账单工具代替不了。"""
+    from evals.scoring import _satisfied
+
+    assert not _satisfied("calc", {"bill_summary"}, ("calc",))
+    assert _satisfied("calc", {"bill_summary"}, ("list_transactions", "calc"))
+
+
 @pytest.mark.parametrize(
     ("names", "method"),
     [
