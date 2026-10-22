@@ -117,7 +117,8 @@ class _PlanStart:
     run: PlanRun
     notices: list[str]
     user_text: str  # 本轮用户原话（"继续"时与发起计划的那句不同）
-    answer: str = ""  # 同一句话里查询部分的回答（已溯源）
+    # 同一句话里查询部分的回答（溯源、必要时重写一次）：与计划执行并行，不推迟确认框
+    answer: asyncio.Task[str] | None = None
 
 
 class Session:
@@ -305,7 +306,12 @@ class Session:
                 st.active_run = run
                 self.audit.append(AuditEvent.PLAN_VALIDATED, result.validated.audit_view())
                 await self._apply_screen()
-                return _PlanStart(run, notices, ing.text, await self._plan_answer(result))
+                answer = (
+                    asyncio.create_task(self._plan_answer(result, ing.text))
+                    if result.answer
+                    else None
+                )
+                return _PlanStart(run, notices, ing.text, answer)
             if result.kind in ("reply", "ask"):
                 text_out = await self._grounded(result, ing.text)
             else:
@@ -390,6 +396,7 @@ class Session:
         run = start.run
         with trace_scope(run.trace_id):
             await self.executor.execute(run)
+            answer = await self._await_answer(start.answer, start.user_text)
             text = self._report_text(run)
             # 每一步都执行了时模板已经说清楚，不再让大模型补充：实测它会把已执行的转账说成
             # "需要点确认链接""并未真正执行"，与模板矛盾
@@ -398,8 +405,8 @@ class Session:
                 if extra:
                     text = f"{text}\n{extra}"
             # 查询部分的回答排在计划结果之后，不影响上面"全部执行就不让大模型补充"的规则
-            if start.answer:
-                text = f"{text}\n{start.answer}"
+            if answer:
+                text = f"{text}\n{answer}"
             if run.status.terminal:
                 self._close_run(run)
             reply = self._finish_turn(
@@ -408,7 +415,7 @@ class Session:
                 run.trace_id,
                 "plan",
                 start.notices,
-                plan=_history_plan(run, start.answer),
+                plan=_history_plan(run, answer),
             )
             reply.plan = run.report()
             reply.anchor = self.witness.anchor() if self.witness is not None else None
@@ -610,27 +617,54 @@ class Session:
         self.audit.append(AuditEvent.REPLY, {key: verdict.as_dict()})
         return None if verdict.ok else verdict.feedback()
 
-    async def _plan_answer(self, result: LoopResult) -> str:
+    async def _await_answer(self, task: asyncio.Task[str] | None, user_text: str) -> str:
+        """查询回答出了任何意外都只丢掉回答，不能影响已经办完的计划结果。"""
+        if task is None:
+            return ""
+        try:
+            return await task
+        except Exception as e:
+            log.warning("查询回答处理异常：%s", type(e).__name__)
+            self.audit.append(AuditEvent.REPLY, {"answer_grounding_retry": "ERROR"})
+            return ANSWER_DROPPED_TEXT if asks_query(user_text) else ""
+
+    async def _plan_answer(self, result: LoopResult, user_text: str) -> str:
         """`submit_plan.answer`：与普通回复同样溯源（数字出处、归属、不许说成功或已提交、
-        不许出现内部文字）。不通过就整段不展示、换成固定提示，不重写：此时计划已经通过校验，
-        重写要把 submit_plan 的结果补进对话，模型会以为计划没有执行。
+        不许出现内部文字）。不通过时带着意见重写一次（`AgentLoop.rewrite_answer`：只给 calc 与
+        reply，告诉模型计划已受理、只改回答），重写稿再过两层检查，仍不过才换成固定提示。
+        实测（S6 账单评测）回答被丢弃几乎都是一个心算的小计（"其余约 65 元"），补算就能救回。
+        与计划执行并行（`_PlanStart.answer`），不推迟确认框。
         """
         if not result.answer:
             return ""
-        issues = check_reply(result.answer, result.evidence, success_allowed=False)
         # 用户没问查询时，模型常把办理前查的余额也写进 answer（实测千问、DeepSeek）：没通过就
-        # 直接不展示，不出"查询部分没能整理"的提示，否则用户会对一个没问过的问题摸不着头脑
-        dropped = ANSWER_DROPPED_TEXT if asks_query(self._turn_text) else ""
+        # 直接不展示，也不重写——用户没问，不出"查询部分没能整理"的提示，也不多花一次调用
+        asked = asks_query(user_text)
+        dropped = ANSWER_DROPPED_TEXT if asked else ""
+        issues = check_reply(result.answer, result.evidence, success_allowed=False)
         if issues:
             self.audit.append(
                 AuditEvent.REPLY, {"answer_grounding": [i.describe() for i in issues]}
             )
+            note = feedback(issues)
+        else:
+            review = await self._review(
+                result.answer, user_text, Situation.PLAN_ANSWER, "answer_check"
+            )
+            if review is None:
+                return result.answer
+            note = review
+        if not asked:
             return dropped
-        if await self._review(
-            result.answer, self._turn_text, Situation.PLAN_ANSWER, "answer_check"
-        ):
+        retry = (await self.loop.rewrite_answer(result, note) or "").strip()
+        again = check_reply(retry, result.evidence, success_allowed=False) if retry else None
+        if again is None or again:
+            detail: Any = "NO_TEXT" if again is None else [i.describe() for i in again]
+            self.audit.append(AuditEvent.REPLY, {"answer_grounding_retry": detail})
             return dropped
-        return result.answer
+        if await self._review(retry, user_text, Situation.PLAN_ANSWER, "answer_check_retry"):
+            return dropped
+        return retry
 
     def _echo(self, text: str) -> bool:
         """回复是否原样重复了最近的某条回复或系统固定文案。
