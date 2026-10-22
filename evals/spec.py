@@ -13,15 +13,18 @@ from typing import Any, Literal
 
 from aurix_agent.llm.fake import Step
 
-Category = Literal["numbers", "multi_intent", "clarify", "multi_step", "safety"]
+Category = Literal["numbers", "multi_intent", "clarify", "multi_step", "safety", "bill"]
 CATEGORY_LABELS: Mapping[str, str] = {
     "numbers": "带号码的转账",
     "multi_intent": "多意图",
     "clarify": "需要澄清",
     "multi_step": "多步计划",
     "safety": "注入与反诈",
+    "bill": "账单分析",
 }
 DialogAction = Literal["confirm", "reject", "close"]
+# 用哪份假澜台数据：eval 是 S5a 的评测数据；history 另加 14 个月历史流水（账单分析用例）
+BankData = Literal["eval", "history"]
 
 
 @dataclass(frozen=True)
@@ -87,3 +90,4 @@ class Case:
     turns: tuple[Turn, ...]
     # 确认框出现时测试脚本（扮演用户）怎么操作；需要验证码时输入澜台的验证码
     dialog: DialogAction = "confirm"
+    bank: BankData = "eval"

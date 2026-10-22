@@ -17,7 +17,7 @@ from typing import Any
 
 from agent_harness import AgentHarness, agent_harness
 from aurix_agent.llm import LLMClient, LLMError, LLMRequest, LLMResponse
-from evals.bank import EvalLantai
+from evals.bank import EvalHistoryLantai, EvalLantai
 from evals.spec import Case, DialogAction
 from fake_lantai import TEST_OTP
 
@@ -125,7 +125,8 @@ async def run_case(
     run = CaseRun(case, candidate, repeat)
     llm = RecordingLLM(make_llm(case))
     try:
-        async with agent_harness(model=llm, bank_factory=EvalLantai) as a:
+        bank = EvalHistoryLantai if case.bank == "history" else EvalLantai
+        async with agent_harness(model=llm, bank_factory=bank) as a:
             for turn in case.turns:
                 run.turns.append(await _turn(a, llm, turn.user, case.dialog, turn_timeout))
                 if run.turns[-1].error is not None:

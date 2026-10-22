@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from fake_lantai_v1 import FakeLantaiV1
+from scenario_bank import history_rows
 
 
 def _real_month(txn: Any) -> list[dict[str, Any]]:
@@ -63,3 +64,12 @@ class EvalLantai(FakeLantaiV1):
             ),
         )
         self.transactions += _real_month(self._txn)
+
+
+@dataclass
+class EvalHistoryLantai(EvalLantai):
+    """账单分析用例：在评测数据前面加上 `acc_001` 近 14 个月的历史流水（与 S6 场景回归同一份）。"""
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.transactions = history_rows(self._txn) + self.transactions
