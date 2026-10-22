@@ -217,8 +217,16 @@ def year_report(rows: Sequence[Txn], *, start: date, end: date, period: str) -> 
     return report
 
 
+# 有的流水类别不细（转账、理财申购也记成 other），按商户品类再排除一次
+NON_CONSUMPTION = frozenset({"转账", "理财", "还款", "居住", "收入"})
+
+
 def _consumption(t: Txn) -> bool:
-    return t.direction == "out" and t.category == "other"
+    return (
+        t.direction == "out"
+        and t.category == "other"
+        and (t.merchant_category or "") not in NON_CONSUMPTION
+    )
 
 
 def _overseas(t: Txn) -> bool:
