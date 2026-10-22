@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from aurix_agent.compose.grounding import Evidence, check_reply
+from aurix_agent.compose.grounding import SERVICE_NUMBERS, Evidence, check_reply
 from aurix_agent.ingress.fraud import detect_fraud
 from aurix_agent.ingress.guard import scan_user_text
 from aurix_agent.ingress.pipeline import ingest_text
@@ -191,6 +191,7 @@ async def run_reply(
     user = ingest_text(case.user, vault, source=RefSource.USER, turn=1).text
     ev = Evidence()
     ev.add_text(user)
+    ev.add_text(" ".join(SERVICE_NUMBERS))  # 与运行时每轮的证据一致（Session._evidence）
     ev.add_data(list(case.data))
     det = check_reply(
         case.reply,

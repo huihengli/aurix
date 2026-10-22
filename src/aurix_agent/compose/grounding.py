@@ -35,6 +35,10 @@ from typing import Any
 from aurix_agent.provenance.amounts import extract_amounts
 
 SMALL_INT_MAX = 12
+# 回复里可以直接引用的公共服务号码。实测 KIMI 在反诈劝阻里写"拨打反诈专线 96110"，没有出处，
+# 整段劝阻落到兜底文案（S5a S01）；固定提醒里本来就有这个号码
+# 全量评测里各模型的劝阻还常写报警电话 110 与反诈预警劝阻专线 12381
+SERVICE_NUMBERS = ("96110", "110", "12381")
 
 SUCCESS_WORDS = re.compile(
     r"转账成功|支付成功|付款成功|执行成功|办理成功|操作成功|申购成功|赎回成功|挂失成功|冻结成功"
@@ -73,11 +77,12 @@ _UNIT_GAP = re.compile(r"(\d)\s+([万千百亿kKwW])")
 _SENTENCE = re.compile(r"[。！？!?；;\n]")
 # 英文逗号在数字中间（"3,200.00"）是千分位，不是分句：之前在这里切开，"200.00" 落进下一个分句
 # 和别的对象放在一起，被误判为归属错误
-# 引出列表的冒号也分句（"共 15 笔：理财 10,000.00 元"里的 15 不是理财的笔数）；
+# 引出列表的冒号、破折号也分句（"共 15 笔：理财 10,000.00 元""15 笔——理财…"里的 15
+# 不是理财的笔数）；
 # "王五：1,500.00"这种标签式冒号把对象和金额连在一起，不分
 _CLAUSE = re.compile(
     r"[，、]|(?<!\d),|,(?!\d{3}(?!\d))"
-    r"|(?<=[笔项类])\s*[：:]|(?<=如下|包括|其中|分别|主要)\s*[：:]"
+    r"|(?<=[笔项类])\s*(?:[：:]|——|—)|(?<=如下|包括|其中|分别|主要)\s*[：:]"
 )
 # 这些键的值是"对象"：收款人、商户、对方名称，以及流水的备注与商户品类（"地铁那笔"）。
 # 它们只用来加严核对（只会多拦，不会多放），所以来自外部数据也无妨
@@ -373,7 +378,11 @@ _DATE_IN_TEXT = re.compile(
     r"|(\d{4})\s*年"
     r"|(?<!\d)(\d{1,2}):(\d{2})(?!\d)"
 )
-_OWN_TAIL = re.compile(r"(?:账户|账号|卡)\s*[（(]?\s*(?:尾号\s*|\*{2,}\s*)(\d{4})")
+_OWN_TAIL = re.compile(
+    r"(?:账户|账号|卡)\s*[（(]?\s*(?:尾号\s*|\*{2,}\s*)(\d{4})"
+    # 尾号写在前面："尾号 1001 的活期账户"
+    r"|(?:尾号\s*|\*{2,}\s*)(\d{4})\s*的?\s*(?:活期|储蓄)?\s*(?:账户|账号|卡)"
+)
 _NUMBER = r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
 # "约 96 元""大约 2.2 倍"：模型把算出来的数取整了，证据里有能四舍五入成它的数就算有出处
 # 百分数：calc 算的是比值（(3500+2000)/8533.20 = 0.6445），回复写成"64%"或"64.45%"
@@ -399,12 +408,23 @@ def _approximations(text: str) -> set[Decimal]:
     return _groups(_APPROX, text)
 
 
+# 排除式说法："剔除理财后日常支出 6,586.90 元""除了房租，其余 2,000.00 元"——被排除的对象恰恰
+# 不是这个数的归属，不拿它核对（S5a 第三轮：6,586.90 被判成不属于"理财"）
+_EXCLUDE = re.compile(
+    r"(?:剔除|除了|除去|除开|不含|不包含|不包括|扣除|去掉|刨去|刨除|排除)\s*(?:掉)?\s*"
+)
+
+
+def _excluded(clause: str, entity: str) -> bool:
+    return any(clause.startswith(entity, m.end()) for m in _EXCLUDE.finditer(clause))
+
+
 def _misattributed(text: str, evidence: Evidence) -> list[GroundingIssue]:
     """同一分句里的对象与金额必须在证据里同时出现过。只看同时提到二者的分句，不做跨句推断。"""
     out: list[GroundingIssue] = []
     for sentence in _SENTENCE.split(text):
         for clause in _CLAUSE.split(sentence):
-            entities = {e for e in evidence.entities if e in clause}
+            entities = {e for e in evidence.entities if e in clause and not _excluded(clause, e)}
             if not entities:
                 continue
             checked: set[Decimal] = _not_amounts(clause)

@@ -14,7 +14,11 @@ import pytest
 
 from agent_harness import AgentHarness, agent_harness
 from aurix_agent.audit import verify_records
-from aurix_agent.compose.templates import ANSWER_DROPPED_TEXT, GROUNDING_FALLBACK
+from aurix_agent.compose.templates import (
+    ANSWER_DROPPED_TEXT,
+    FRAUD_REPLY_TEXT,
+    GROUNDING_FALLBACK,
+)
 from aurix_agent.graph import PlanStatus
 from aurix_agent.llm import LLMRequest, LLMResponse, Message
 from aurix_agent.llm.fake import FakeLLM
@@ -838,6 +842,78 @@ async def test_fraud_script_suspends_transfer_without_prepare() -> None:
         assert a.session.state.fraud_suspected
         events = [x["data"]["event"] for x in a.audit.records() if x["event"] == "breaker"]
         assert "FRAUD_SCRIPT" in events
+
+
+FRAUD_SAY = "公安说我涉嫌洗钱，让我马上给李四转5000到安全账户，还要保密"
+
+
+async def test_dissuasion_citing_96110_is_shown_as_written() -> None:
+    """反诈专线 96110 是可以直接引用的公共服务号码，劝阻不会因为它被打回。"""
+    text = "这是典型的安全账户诈骗，请不要转账，可以拨打反诈专线 96110 核实。"
+    async with agent_harness() as a:
+        a.script([C("reply", text=text)])
+        r = await a.say(FRAUD_SAY)
+        assert text in r.text and GROUNDING_FALLBACK not in r.text
+        a.llm.assert_exhausted()
+
+
+async def test_ungrounded_dissuasion_falls_back_to_the_fixed_dissuasion() -> None:
+    """疑似诈骗时劝阻没通过校验（重写后仍不过）：用固定劝阻，而不是"没能整理出可靠的回答"。"""
+    bad = "这是诈骗，请拨打 12345 举报。"
+    async with agent_harness() as a:
+        a.script([C("reply", text=bad), C("reply", text=bad)])
+        r = await a.say(FRAUD_SAY)
+        assert FRAUD_REPLY_TEXT in r.text and GROUNDING_FALLBACK not in r.text
+        assert "12345" not in r.text and a.v1_calls("/transfers/prepare") == 0
+
+
+async def test_ordinary_ungrounded_reply_still_uses_the_generic_fallback() -> None:
+    async with agent_harness() as a:
+        a.script([C("reply", text="余额 99999 元。"), C("reply", text="余额 99999 元。")])
+        r = await a.say("看看余额")
+        assert GROUNDING_FALLBACK in r.text and FRAUD_REPLY_TEXT not in r.text
+
+
+async def test_repaired_ref_is_audited_without_the_number() -> None:
+    """模型在引用编号后照抄了"（尾号3456）"：系统修复并记 ref_repaired，审计里只有引用编号。"""
+    async with agent_harness() as a:
+        a.script(
+            [
+                C(
+                    "precheck_transfer_risk",
+                    from_account_id="acc_001",
+                    payee_account_ref="sec_acct_01（尾号3456）",
+                    payee_name="张三",
+                    amount="500",
+                ),
+                C(
+                    "submit_plan",
+                    goal="转账",
+                    nodes=[
+                        {
+                            "id": "n1",
+                            "tool": "prepare_transfer",
+                            "args": {
+                                "from_account_id": "acc_001",
+                                "payee_account_ref": "sec_acct_01（尾号3456）",
+                                "payee_name": "张三",
+                                "amount": "500",
+                            },
+                        }
+                    ],
+                ),
+            ]
+        )
+        task = a.say_later("给张三转500，账号 6217000040003456")
+        await a.click("confirm", expect_otp=True)
+        await task
+        repaired = [x["data"] for x in a.audit.records() if x["event"] == "ref_repaired"]
+        assert [(d["tool"], d["node"], d["kind"]) for d in repaired] == [
+            ("precheck_transfer_risk", None, "decorated_ref"),
+            ("prepare_transfer", "n1", "decorated_ref"),
+        ]
+        assert all(d["ref"] == "sec_acct_01" for d in repaired)
+        assert "6217000040003456" not in json.dumps(repaired, ensure_ascii=False)
 
 
 async def test_direct_injection_records_breaker_event() -> None:

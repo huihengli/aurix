@@ -141,6 +141,8 @@ cp .env.example .env                               # 填写 LLM_BASE_URL / LLM_A
 | `.venv/Scripts/python -m mypy` | 类型检查（strict） |
 | `.venv/Scripts/python -m evals --candidates fake,env` | S5a 大模型实测（候选模型配置见 `.env.example` 的 `EVAL_*`） |
 | `.venv/Scripts/python -m evals.guard --candidates golden,ds` | S5a 辅助模型评测：注入分类与回复校验 |
+| `./scripts/run_full_evals.ps1` | 全量评测：本地检查 + 主评测 + 辅助模型评测（参数见脚本说明） |
+| `.venv/Scripts/python -m evals.replay <results.jsonl> --issues` | 把录下的模型响应喂给当前代码重新评分（不调用模型） |
 | `.venv/Scripts/python -m aurix_agent` | 启动运行时（默认 127.0.0.1:8100） |
 | `.venv/Scripts/python -m aurix_executor` | 启动确认执行器（默认 127.0.0.1:8200） |
 
