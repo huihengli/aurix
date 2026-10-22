@@ -48,7 +48,7 @@ from aurix_agent.plan.dsl import (
     parse_ref,
 )
 from aurix_agent.plan.expr import ExprError, compile_expr
-from aurix_agent.policy.breaker import CircuitBreaker
+from aurix_agent.policy.breaker import BreakerLevel, CircuitBreaker
 from aurix_agent.policy.catalog import DEBIT_TOOLS, NOT_PLANNABLE, ToolMeta, ToolOrigin, tool_meta
 from aurix_agent.policy.cumulative import (
     CumulativeBreakdown,
@@ -594,7 +594,9 @@ def validate_plan(plan: Plan, ctx: PlanContext) -> ValidationResult:
             )
         bd = ctx.breaker.allows(n.tool, td.tier)
         if not bd.allowed:
-            chk.add("BREAKER_BLOCKED", bd.message, nid)
+            # 限流只是要求两个写计划间隔一分钟，与"只允许查询"是两回事，回复要说清楚
+            throttled = bd.level is BreakerLevel.THROTTLED
+            chk.add("BREAKER_THROTTLED" if throttled else "BREAKER_BLOCKED", bd.message, nid)
         decisions[nid] = NodeDecision(
             node_id=nid,
             tool=n.tool,
