@@ -1157,7 +1157,81 @@ class FakeLantaiV1(FakeLantai):
                 account_id=eff.account_id,
             )
         )
-        self._event("txn_out", {"account_id": eff.account_id, "amount": _money(eff.amount)})
+        self._txn_event("txn_out", self.transactions[-1], operation_id=op.id)
+
+    def _txn_event(self, type_: str, txn: dict[str, Any], operation_id: str | None = None) -> None:
+        """入账 / 扣款事件（接口文档 §6：不含余额）。"""
+        data = {
+            k: txn[k]
+            for k in (
+                "account_id",
+                "category",
+                "amount",
+                "counterparty",
+                "memo",
+                "merchant_category",
+            )
+        }
+        self._event(type_, {**data, "transaction_id": txn["id"], "operation_id": operation_id})
+
+    # ---------------- 测试脚本用：不经过 Aurix 的资金变动（S7 事件驱动的提醒） ----------------
+
+    def external_debit(
+        self,
+        acc: str,
+        amount: str,
+        counterparty: str,
+        *,
+        category: str = "other",
+        merchant_category: str | None = "购物",
+        memo: str = "",
+        at: str | None = None,
+    ) -> None:
+        """刷卡、自动代扣等不经过 Aurix 的扣款：扣余额、记流水、发 txn_out 事件。"""
+        self.balances[acc] -= Decimal(amount)
+        n = len(self.transactions) + 1
+        txn = self._txn(
+            f"txn_x{n:04d}",
+            at or self.clock.now().isoformat(),
+            "out",
+            amount,
+            merchant_category,
+            memo,
+            counterparty=counterparty,
+            category=category,
+            account_id=acc,
+        )
+        self.transactions.append(txn)
+        self._txn_event("txn_out", txn)
+
+    def incoming(self, acc: str, amount: str, counterparty: str, memo: str = "") -> None:
+        """别人转进来的钱（AA 收款等）：加余额、记流水、发 txn_in 事件。"""
+        self.balances[acc] += Decimal(amount)
+        n = len(self.transactions) + 1
+        txn = self._txn(
+            f"txn_i{n:04d}",
+            self.clock.now().isoformat(),
+            "in",
+            amount,
+            None,
+            memo,
+            counterparty=counterparty,
+            category="transfer",
+            account_id=acc,
+        )
+        self.transactions.append(txn)
+        self._txn_event("txn_in", txn)
+
+    def mature_deposit(self, holding_id: str, principal: str, interest: str) -> None:
+        self._event(
+            "deposit",
+            {
+                "holding_id": holding_id,
+                "status": "matured",
+                "principal": principal,
+                "interest": interest,
+            },
+        )
 
 
 def _payee_ok(no: str, name: str, bank_code: str) -> bool:

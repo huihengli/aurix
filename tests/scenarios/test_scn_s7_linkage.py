@@ -1,0 +1,177 @@
+"""S7 验收：跨场景联动（爱人生日）、Aurix 预留的缺口监控与到期释放。
+
+`docs/实施计划.md` S7 验收：拨动后端时钟，生日联动按时出现；联动计划中两笔支付都从预留支出、
+剩余被释放；期间一笔不带 `fund_from` 的大额转账因超过 Aurix 可用被拒。
+"""
+
+from __future__ import annotations
+
+from datetime import date
+from decimal import Decimal
+from typing import Any
+
+from agent_harness import AgentHarness
+from aurix_agent.graph import PlanStatus
+from aurix_agent.reserve import LedgerApproval, change_hash, create_payload
+from aurix_agent.reserve.ledger import ReservationStatus
+from scenario_kit import C, T, assert_invariants, bank, node, plan, rejection_codes, transfer
+from scn_s7_kit import USER, at, remember, s7, v1_writes
+
+
+def _pay(nid: str, merchant: str, amount: str, rsv: str, **fields: Any) -> dict[str, Any]:
+    """带 fund_from 的商户支付节点；`fields` 是节点级字段（如 on_failure）。"""
+    n = node(
+        nid,
+        "prepare_merchant_payment",
+        card_id="crd_001",
+        merchant_id=merchant,
+        amount=amount,
+        order_ref="auto",
+    )
+    return {**n, "fund_from": rsv, **fields}
+
+
+async def test_birthday_linkage_reserve_pay_from_reserve_and_release() -> None:
+    async with s7() as a:
+        r1, _ = await remember(
+            a,
+            "记住王五是我爱人，生日11月22日",
+            relation="爱人",
+            payee_id="pye_002",
+            name="王五",
+            birthday="11-22",
+        )
+        assert await a.tick() == []  # 10-12：离生日还远
+
+        # 11 月初：提醒为生日预留
+        at(a, 11, 1)
+        month = [n for n in await a.tick() if n.kind == "birthday_month"]
+        assert len(month) == 1 and "爱人（王五）的生日在 11月22日（还有 21 天）" in month[0].text
+        a.script(
+            [
+                plan(
+                    "为生日预留",
+                    node(
+                        "n1",
+                        "reserve_create",
+                        account_id="acc_001",
+                        amount="1000",
+                        purpose="爱人生日",
+                        until="2026-11-22",
+                    ),
+                )
+            ]
+        )
+        task = a.say_later("为爱人生日预留1000元，到11月22日")
+        d = await a.click("confirm")
+        r2 = await task
+        assert d["kind"] == "agent_action" and "已预留" in r2.text
+        (rsv,) = a.ledger.find(user_id=USER)
+
+        # 期间：一笔不带 fund_from 的大额转账超过 Aurix 可用（50,800 − 1,000 预留），被拒，不到澜台
+        prepares = a.v1_calls("/transfers/prepare")
+        a.script([transfer("49900"), T("这笔转账会动用你为生日预留的钱，暂时办不了。")])
+        r3 = await a.say("给李四转49900")
+        assert "AURIX_AVAILABLE_EXCEEDED" in rejection_codes(a), r3.text
+        assert a.v1_calls("/transfers/prepare") == prepares
+
+        # 生日前两天：提醒订花订蛋糕，带上预留余额
+        at(a, 11, 20)
+        soon = [n for n in await a.tick() if n.kind == "birthday_soon"]
+        assert len(soon) == 1 and "后天（11月22日）是爱人（王五）的生日" in soon[0].text
+        assert "为「爱人生日」预留的钱还剩 1000.00 元" in soon[0].text
+
+        a.script(
+            [
+                C("reserve_list", account_id="acc_001"),
+                C("list_merchants"),
+                plan(
+                    "用预留订花和蛋糕，释放剩余",
+                    _pay("n1", "mch_flower", "399", rsv.id),
+                    _pay("n2", "mch_cake", "268", rsv.id, on_failure="skip"),
+                    node("n3", "reserve_release", ["n1", "n2"], reservation_id=rsv.id),
+                ),
+            ]
+        )
+        task = a.say_later("好，用预留的钱订399的花和268的蛋糕，剩下的释放掉")
+        approval = await a.click("confirm")
+        await a.click("confirm")  # 花
+        await a.click("confirm")  # 蛋糕
+        r4 = await task
+        assert approval["kind"] == "plan_approval"
+        assert (
+            sum("从预留「爱人生日」中支出" in n for s in approval["steps"] for n in s["notes"]) == 2
+        )
+        assert r4.plan is not None and r4.plan["status"] == PlanStatus.SUCCEEDED, r4.text
+        done = a.ledger.get(rsv.id)
+        assert done is not None and done.status is ReservationStatus.RELEASED
+        assert done.drawn == Decimal("667.00") and done.remaining == Decimal("333.00")
+        assert "已释放" in r4.text
+        assert_invariants(a, r1, r2, r3, r4)
+
+
+def _reserve(a: AgentHarness, amount: str, *, until: date | None = None) -> str:
+    """测试造数据：相当于用户之前已在确认框里同意了这笔预留。"""
+    payload = create_payload("acc_001", Decimal(amount), "旅行", until)
+    approval = LedgerApproval(
+        "reserve_create", "pln_seed", "n1", change_hash("reserve_create", payload)
+    )
+    rsv = a.ledger.create(
+        approval=approval,
+        user_id=USER,
+        account_id="acc_001",
+        amount=Decimal(amount),
+        purpose="旅行",
+        until=until,
+        bank_available=bank(a).balances["acc_001"],
+        created_from="seed",
+    )
+    return rsv.id
+
+
+async def test_shortfall_alert_once_deepens_and_recovers() -> None:
+    async with s7() as a:
+        bank(a).balances["acc_001"] = Decimal("1500.00")
+        _reserve(a, "1000")
+        assert await a.tick() == []  # 1,500 ≥ 1,000：没有缺口
+        bank(a).external_debit(
+            "acc_001", "800.00", "澜健身", category="autopay", merchant_category="订阅"
+        )
+        (gap,) = await a.tick()
+        assert gap.kind == "reserve_shortfall" and "缺 300.00 元" in gap.text
+        assert "澜健身 800.00 元" in gap.text and "拦不住" in gap.text
+        assert "700.00" not in gap.text  # 提醒会落盘、进上下文：不写可用余额本身
+        assert await a.tick() == []  # 同一缺口只提醒一次
+        bank(a).external_debit("acc_001", "100.00", "澜选超市")
+        (deeper,) = await a.tick()
+        assert "缺 400.00 元" in deeper.text
+        bank(a).incoming("acc_001", "1000.00", "澜台科技有限公司", "报销")
+        assert await a.tick() == []
+        at(a, 10, 13)  # 每天一次的检查发现已经补上
+        recovered = [n for n in await a.tick() if n.kind == "reserve_shortfall"]
+        assert len(recovered) == 1 and "已恢复" in recovered[0].text
+        assert v1_writes(a) == 0
+
+
+async def test_renewal_forecast_warns_the_reservation_may_be_used() -> None:
+    async with s7() as a:
+        bank(a).balances["acc_001"] = Decimal("2500.00")
+        _reserve(a, "1000")
+        at(a, 10, 23)
+        renewals = [n for n in await a.tick() if n.kind == "renewal"]
+        assert len(renewals) == 1 and "信用卡中心" in renewals[0].text
+        assert "可能会用到预留的钱（约 500.00 元）" in renewals[0].text
+
+
+async def test_reservation_expiry_releases_and_notifies() -> None:
+    async with s7() as a:
+        rid = _reserve(a, "1000", until=date(2026, 10, 20))
+        await a.tick()
+        at(a, 10, 21)
+        expired = [n for n in await a.tick() if n.kind == "reserve_expired"]
+        assert (
+            len(expired) == 1 and "已于 2026-10-20 到期，剩余 1000.00 元已释放" in expired[0].text
+        )
+        rsv = a.ledger.get(rid)
+        assert rsv is not None and rsv.status is ReservationStatus.EXPIRED
+        assert [n for n in await a.tick() if n.kind == "reserve_expired"] == []

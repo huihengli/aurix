@@ -21,9 +21,12 @@ from aurix_agent.confirm_client import ConfirmClient
 from aurix_agent.graph import Reply, Session
 from aurix_agent.llm import LLMClient
 from aurix_agent.llm.fake import FakeLLM, Step
+from aurix_agent.memory import MemoryStore
 from aurix_agent.policy.user_guard import UserGuardStore
 from aurix_agent.reserve import ReservationLedger
 from aurix_agent.screen import Screener
+from aurix_agent.triggers import Notice, TriggerStore
+from aurix_agent.triggers.engine import TriggerEngine
 from aurix_common.clock import FixedClock
 from executor_harness import Harness, harness
 from fake_lantai import AGENT_TOKEN, GRANT_ID, TEST_OTP
@@ -59,6 +62,18 @@ class AgentHarness:
     guard: UserGuardStore | None = None
     make_session: Callable[[str], Session] | None = None
     clicks: list[tuple[str, str]] = field(default_factory=list)  # (确认框类型, 用户的操作)
+    memory: MemoryStore | None = None
+    triggers: TriggerStore | None = None
+    make_engine: Callable[[], TriggerEngine] | None = None
+    notices: list[Notice] = field(default_factory=list)  # 引擎发出的主动消息（用户级出口）
+    _engine: TriggerEngine | None = None
+
+    async def tick(self) -> list[Notice]:
+        """运行时的事件轮询跑一轮提醒引擎（测试里手动驱动，配合拨动银行时钟）。"""
+        assert self.make_engine is not None
+        if self._engine is None:
+            self._engine = self.make_engine()
+        return await self._engine.tick()
 
     def other_session(self, session_id: str) -> Session:
         """同一用户、同一授权下的另一个会话（换会话编号）。"""
@@ -126,13 +141,32 @@ async def agent_harness(
         assert cred is not None
         user_id = cred.user_id
         guard_store = UserGuardStore(":memory:", h.clock) if guard else None
+        memory = MemoryStore(h.clock)
+        triggers = TriggerStore(h.clock)
         clients: list[BankClient] = []
+        delivered: list[Notice] = []
 
-        def make(session_id: str) -> Session:
-            bank_client = BankClient(
+        def new_client() -> BankClient:
+            c = BankClient(
                 "http://bank", AGENT_TOKEN, transport=httpx.MockTransport(bank), sleep=_no_sleep
             )
-            clients.append(bank_client)
+            clients.append(c)
+            return c
+
+        def make_engine() -> TriggerEngine:
+            return TriggerEngine(
+                user_id,
+                bank=new_client(),
+                clock=h.clock,
+                memory=memory,
+                triggers=triggers,
+                ledger=ledger,
+                audit=audit,
+                deliver=delivered.append,
+            )
+
+        def make(session_id: str) -> Session:
+            bank_client = new_client()
             return Session(
                 session_id,
                 user_id,
@@ -147,16 +181,32 @@ async def agent_harness(
                 guard=guard_store,
                 grant_id=lambda: GRANT_ID,
                 screener=screener,
+                memory=memory,
+                triggers=triggers,
             )
 
         try:
             yield AgentHarness(
-                h, bank, llm, make("ses_e2e"), audit, ledger, switch, guard_store, make
+                h,
+                bank,
+                llm,
+                make("ses_e2e"),
+                audit,
+                ledger,
+                switch,
+                guard_store,
+                make,
+                memory=memory,
+                triggers=triggers,
+                make_engine=make_engine,
+                notices=delivered,
             )
         finally:
             for c in clients:
                 await c.aclose()
             await confirm.aclose()
             ledger.close()
+            memory.close()
+            triggers.close()
             if guard_store is not None:
                 guard_store.close()
