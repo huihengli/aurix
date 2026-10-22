@@ -16,7 +16,8 @@ from scenario_bank import history_rows
 
 def _real_month(txn: Any) -> list[dict[str, Any]]:
     """本月（10-01 至 10-11）贴近真实澜台的流水：金额过千（回复会写千分位）、转账给多人、
-    四笔 0.01 的转账没有类别（真实数据里就是这样）、一笔理财申购。
+    四笔 0.01 的转账、一笔理财申购。类别按真实澜台（S6 联调探针）：转账是 category=transfer、
+    没有商户品类；理财申购是 wealth_out。
 
     S5a 原来的流水金额都不过千、对象少，真实端到端里才暴露的数字溯源误判（千分位逗号被当成分句、
     跨对象的类别小计、分两步算的合计）在评测里一直测不到。都不放在今天（10-12），不影响日累计。
@@ -35,6 +36,11 @@ def _real_month(txn: Any) -> list[dict[str, Any]]:
         txn(i, f"2026-{at}:00+01:00", "out", amount, cat, memo, counterparty=cp)
         for i, at, amount, cat, memo, cp in rows
     ]
+    for t in out:  # 与真实澜台一致：转账没有商户品类，理财申购的类别是 wealth_out
+        if t["merchant_category"] == "转账":
+            t["category"], t["merchant_category"] = "transfer", None
+        elif t["merchant_category"] == "理财":
+            t["category"] = "wealth_out"
     for n in range(4):
         tiny = txn(
             f"txn_m1{n}", "2026-10-10T08:00:00+01:00", "out", "0.01", "", "", counterparty="李四"
@@ -57,7 +63,7 @@ class EvalLantai(FakeLantaiV1):
                 "2026-09-15T19:30:00+01:00",
                 "out",
                 "666.00",
-                "转账",
+                None,
                 "房租分摊",
                 counterparty="李四",
                 category="transfer",
