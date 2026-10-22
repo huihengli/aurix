@@ -43,7 +43,9 @@ _SQL_DESC = (
     "一条 SQLite 的 SELECT 语句，只能查表 txns（本账户在 from~to 之间的流水）。列："
     "id, occurred_at, date('YYYY-MM-DD'), month('YYYY-MM'), hour(银行时间 0-23), "
     "direction('in'/'out'), category(transfer/autopay/salary/other/deposit_out/wealth_out/...，"
-    "other 是消费), merchant_category(餐饮/购物/交通/订阅/居住/还款/…), counterparty, memo, "
+    "other 是消费；类别不一定全，部分转账也记成 other，按收款人统计时只用 counterparty 过滤，"
+    "不要再加 category 条件), merchant_category(餐饮/购物/交通/订阅/居住/还款/…), "
+    "counterparty, memo, "
     "amount_cents(金额，单位分，整数)。求和直接 SUM(amount_cents) AS xxx_cents，"
     "列名以 _cents 结尾的结果会自动换算成元，不要自己除以 100。最多返回 50 行。"
 )

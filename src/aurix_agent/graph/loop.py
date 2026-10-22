@@ -239,6 +239,24 @@ class AgentLoop:
         """
         messages = _close_pending_calls(result.messages, draft)
         messages.append(Message(role="user", content=f"（系统校验）{feedback}"))
+        return await self._rewrite_loop(messages, result)
+
+    async def rewrite_answer(self, result: LoopResult, feedback: str) -> str | None:
+        """计划里的查询回答（`submit_plan.answer`）没通过溯源：只重写回答，计划不受影响。
+
+        计划此时已通过校验、正在办理。给 submit_plan 补的工具结果只说"已受理、结果由系统另行
+        告诉用户"，不说执行与否（不能让模型以为计划没执行而重新提交，也不能让它说办成了）；
+        工具同样只有 `calc` 与 `reply`，交回的文字照常过溯源。
+        """
+        messages = _close_pending_calls(result.messages, result.answer, accepted="submit_plan")
+        note = (
+            "（系统校验）你写在 submit_plan.answer 里的查询回答没有通过校验。"
+            "计划不受影响，不要再提交，也不要提办理的事；只重写查询部分的回答，用 reply 交回。"
+        )
+        messages.append(Message(role="user", content=f"{note}\n{feedback}"))
+        return await self._rewrite_loop(messages, result)
+
+    async def _rewrite_loop(self, messages: list[Message], result: LoopResult) -> str | None:
         for _ in range(MAX_REWRITE_CALCS + 1):
             resp = await self.complete(
                 LLMRequest(system=result.system, messages=messages, tools=[CALC_TOOL, REPLY])
@@ -288,13 +306,23 @@ def _tool(call: ToolCall, content: str) -> Message:
     return Message(role="tool", content=content, tool_call_id=call.id)
 
 
-def _close_pending_calls(messages: list[Message], draft: str) -> list[Message]:
+PLAN_ACCEPTED = {
+    "ok": True,
+    "status": "ACCEPTED",
+    "message": "计划已通过校验，由系统按确认流程办理，办理结果系统会直接告诉用户",
+}
+
+
+def _close_pending_calls(
+    messages: list[Message], draft: str, *, accepted: str | None = None
+) -> list[Message]:
     """重写前把对话补成合法序列。
 
     回复是经 `reply` / `ask_user` 工具发出的：最后一条助手消息带着工具调用，后面没有对应的
     工具结果（同一条消息里排在后面的调用也没有执行）。OpenAI 兼容接口要求每个工具调用后面都有
     结果，否则整个请求被拒（DeepSeek 返回 HTTP 400），重写就变成"模型服务不可用"。
     这里给没有结果的调用补上"未发送 / 未执行"；回复是纯文本时把草稿作为助手消息补上。
+    `accepted`：这个工具（重写计划里的查询回答时是 submit_plan）补"已受理"，不说未执行。
     """
     out = list(messages)
     last = next((i for i in range(len(out) - 1, -1, -1) if out[i].role == "assistant"), None)
@@ -306,7 +334,9 @@ def _close_pending_calls(messages: list[Message], draft: str) -> list[Message]:
         out.append(Message(role="assistant", content=draft))
         return out
     for call in pending:
-        if call.name in ("reply", "ask_user"):
+        if call.name == accepted:
+            content = json.dumps(PLAN_ACCEPTED, ensure_ascii=False)
+        elif call.name in ("reply", "ask_user"):
             content = error_content(call.name, "NOT_SENT", "这条回复没有发给用户：未通过系统校验")
         else:
             content = error_content(call.name, "NOT_RUN", "没有执行")

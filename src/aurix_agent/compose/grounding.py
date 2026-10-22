@@ -9,7 +9,8 @@
   到原始流水，"5,800.04 + 1,000"里的 5,800.04 本身也是 calc 结果）里至少有一个出现在该对象的
   记录里才放行。按类别的小计（"转账 6,800.04"是李四与张山的合计、"超市 + 订阅 109.23"）因此
   能通过；输入与该对象毫无关系的照样拦。代价是"转给李四共 X"而 X 混了别人的流水时不再拦。
-  门槛与时间范围（"超过 5000 元的支出""最近 90 天"）里的数是筛选条件，只要求有出处，不做归属核对。
+  门槛与时间范围（"超过 5000 元的支出""最近 90 天"）、日期分量、本人账户 / 卡的尾号也不是对象的
+  金额，只要求有出处，不做归属核对；"约 96 元"这类约数，证据里有能四舍五入成它的数即可。
 - 状态词白名单："成功 / 已转账 / 已冻结 …"只有调用方允许时才能出现：只读回答一律不允许
   （"今日已转出 0.00 元"这类带时间范围、后面紧跟金额的统计说法不算）；
   计划结果的补充说明只在所有写节点都已执行时允许（否则大模型可能把失败的那一步也说成成功）。
@@ -28,7 +29,7 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 from aurix_agent.provenance.amounts import extract_amounts
@@ -62,13 +63,22 @@ INTERNAL_TEXT = re.compile(
 )
 
 _REF = re.compile(r"\b(?:sec|ext)_(?:acct|phone|id)_\d{2,4}\b|\b[a-z]{1,5}_[A-Za-z0-9]{1,40}\b")
-_NUM = re.compile(r"(?<![\w.])\d{1,3}(?:,\d{3})+(?:\.\d+)?|(?<![\w.])\d+(?:\.\d+)?")
+# 前面不能是字母、数字、下划线或小数点；中文字符可以（"11月6,799.00""尾号1234"）。之前用 \w，
+# 而中文也算 \w：紧跟在中文后面的数要么整个漏检，要么千分位只认出后半截"799.00"
+_NUM = re.compile(r"(?<![A-Za-z0-9_.])\d{1,3}(?:,\d{3})+(?:\.\d+)?|(?<![A-Za-z0-9_.])\d+(?:\.\d+)?")
 _DATE_PARTS = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
+# 时间戳里的时、分（"2026-10-02T23:40:00"）：T 后面的数字不会被 _NUM 认出来，单独登记
+_TIME_PARTS = re.compile(r"(?<!\d)(\d{2}):(\d{2})")
 _UNIT_GAP = re.compile(r"(\d)\s+([万千百亿kKwW])")
 _SENTENCE = re.compile(r"[。！？!?；;\n]")
 # 英文逗号在数字中间（"3,200.00"）是千分位，不是分句：之前在这里切开，"200.00" 落进下一个分句
 # 和别的对象放在一起，被误判为归属错误
-_CLAUSE = re.compile(r"[，、]|(?<!\d),|,(?!\d{3}(?!\d))")
+# 引出列表的冒号也分句（"共 15 笔：理财 10,000.00 元"里的 15 不是理财的笔数）；
+# "王五：1,500.00"这种标签式冒号把对象和金额连在一起，不分
+_CLAUSE = re.compile(
+    r"[，、]|(?<!\d),|,(?!\d{3}(?!\d))"
+    r"|(?<=[笔项类])\s*[：:]|(?<=如下|包括|其中|分别|主要)\s*[：:]"
+)
 # 这些键的值是"对象"：收款人、商户、对方名称，以及流水的备注与商户品类（"地铁那笔"）。
 # 它们只用来加严核对（只会多拦，不会多放），所以来自外部数据也无妨
 ENTITY_KEYS = frozenset(
@@ -139,6 +149,9 @@ class Evidence:
                 self._record([clause], _numbers_in(clause))
         stripped = _REF.sub(" ", text)
         for m in _DATE_PARTS.finditer(stripped):
+            for part in m.groups():
+                self.numbers.add(Decimal(int(part)))
+        for m in _TIME_PARTS.finditer(stripped):
             for part in m.groups():
                 self.numbers.add(Decimal(int(part)))
         for m in _NUM.finditer(stripped):
@@ -218,6 +231,19 @@ class Evidence:
                 out |= self._leaves(o, seen)
         return out
 
+    def approximately(self, value: Decimal, *, percent: bool = False) -> bool:
+        """ "约 96 元"：证据里有个数四舍五入到同样的位数正好是它（96.48 → 96，2.16 → 2.2）。
+
+        `percent`：回复里写的是百分数，calc 算出的比值（0.6445）乘 100 后同样可以对上（"64%"）。
+        """
+        v = value.normalize()
+        places = max(-int(v.as_tuple().exponent), 0)
+        step = Decimal(1).scaleb(-places)
+        pool = set(self.numbers)
+        if percent:
+            pool |= {e * 100 for e in self.numbers if 0 < e <= 1}
+        return any(abs(e - v) < 1 and e.quantize(step, rounding=ROUND_HALF_UP) == v for e in pool)
+
     def covers(self, value: Decimal) -> bool:
         v = value.normalize()
         if v == v.to_integral_value() and 0 <= v <= SMALL_INT_MAX:
@@ -286,12 +312,17 @@ def check_reply(
         )
     issues.extend(claim_issues(text, submitted=submitted))
     seen: set[str] = set()
+    approx = _approximations(text)
+    percents = _groups(_PERCENT, text)
     for raw, value in reply_numbers(text):
         if raw in seen:
             continue
         seen.add(raw)
-        if not evidence.covers(value):
-            issues.append(GroundingIssue("unsourced_number", raw))
+        if evidence.covers(value) or (value in approx and evidence.approximately(value)):
+            continue
+        if value in percents and evidence.approximately(value, percent=True):
+            continue
+        issues.append(GroundingIssue("unsourced_number", raw))
     flagged = {i.text for i in issues}
     issues.extend(i for i in _misattributed(text, evidence) if i.text not in flagged)
     return issues
@@ -332,13 +363,40 @@ _THRESHOLD = re.compile(
 )
 
 
-def _thresholds(clause: str) -> set[Decimal]:
+# 日期与时间分量（"2026-01-01""9 月 1 日""2026 年""23:40"）与本人账户 / 卡的尾号
+# （"活期账户（尾号1001）"）也不是对象的金额。实测"今年（2026-01-01 至 2026-10-12）你一共给
+# 李四转出 3,866.04 元"里的 2026 被判成不属于李四，三个模型都因此落到兜底文案。
+# 收款人的尾号（"李四（尾号1234）"）照常核对
+_DATE_IN_TEXT = re.compile(
+    r"(\d{4})\s*[-/.年]\s*(\d{1,2})(?:\s*[-/.月]\s*(\d{1,2}))?"
+    r"|(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]"
+    r"|(\d{4})\s*年"
+    r"|(?<!\d)(\d{1,2}):(\d{2})(?!\d)"
+)
+_OWN_TAIL = re.compile(r"(?:账户|账号|卡)\s*[（(]?\s*(?:尾号\s*|\*{2,}\s*)(\d{4})")
+_NUMBER = r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+# "约 96 元""大约 2.2 倍"：模型把算出来的数取整了，证据里有能四舍五入成它的数就算有出处
+# 百分数：calc 算的是比值（(3500+2000)/8533.20 = 0.6445），回复写成"64%"或"64.45%"
+_PERCENT = re.compile(rf"{_NUMBER}\s*[%％]")
+_APPROX = re.compile(rf"(?:约为?|大约|大概|将近|接近|差不多)\s*[￥¥]?\s*{_NUMBER}")
+
+
+def _groups(pattern: re.Pattern[str], text: str) -> set[Decimal]:
     out: set[Decimal] = set()
-    for m in _THRESHOLD.finditer(clause):
-        raw = next((g for g in m.groups() if g is not None), None)
-        if raw is not None and (d := _dec(raw)) is not None:
-            out.add(d)
+    for m in pattern.finditer(text):
+        for raw in m.groups():
+            if raw is not None and (d := _dec(raw)) is not None:
+                out.add(d)
     return out
+
+
+def _not_amounts(clause: str) -> set[Decimal]:
+    """分句里不是"某个对象的金额"的数：门槛、时间范围、日期分量、本人账户尾号。"""
+    return _groups(_THRESHOLD, clause) | _groups(_DATE_IN_TEXT, clause) | _groups(_OWN_TAIL, clause)
+
+
+def _approximations(text: str) -> set[Decimal]:
+    return _groups(_APPROX, text)
 
 
 def _misattributed(text: str, evidence: Evidence) -> list[GroundingIssue]:
@@ -349,7 +407,7 @@ def _misattributed(text: str, evidence: Evidence) -> list[GroundingIssue]:
             entities = {e for e in evidence.entities if e in clause}
             if not entities:
                 continue
-            checked: set[Decimal] = _thresholds(clause)
+            checked: set[Decimal] = _not_amounts(clause)
             for raw, value in reply_numbers(clause):
                 v = value.normalize()
                 if v in checked or (v == v.to_integral_value() and 0 <= v <= SMALL_INT_MAX):

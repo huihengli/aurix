@@ -560,8 +560,9 @@ async def test_freeze_card_and_month_spending_both_answered() -> None:
     ],
 )
 async def test_ungrounded_query_answer_is_dropped_but_plan_result_stays(answer: str) -> None:
+    """重写一次仍交回同样的问题：整段不展示，计划结果照常。"""
     async with agent_harness() as a:
-        a.script(freeze_with_answer(answer))
+        a.script([*freeze_with_answer(answer), C("reply", text=answer)])
         task = a.say_later("冻结尾号8001的卡，再看看这个月花了多少")
         await a.click("confirm")
         r = await task
@@ -570,6 +571,64 @@ async def test_ungrounded_query_answer_is_dropped_but_plan_result_stays(answer: 
         assert answer not in r.text and "999" not in r.text
         replies = [x["data"] for x in a.audit.records() if x["event"] == "reply"]
         assert any("answer_grounding" in d for d in replies)
+        assert any("answer_grounding_retry" in d for d in replies)
+        a.llm.assert_exhausted()
+
+
+async def test_ungrounded_answer_is_rewritten_once_with_calc() -> None:
+    """回答里心算错的合计：带着意见重写一次（只给 calc 与 reply），补算后展示；计划不受影响。"""
+    async with agent_harness() as a:
+        a.script(
+            [
+                *freeze_with_answer("这个月一共支出 170.00 元。"),
+                C("calc", op="eval", expression="35+120.50+15"),
+                C("reply", text="这个月一共支出 170.50 元。"),
+            ]
+        )
+        task = a.say_later("冻结尾号8001的卡，再看看这个月花了多少")
+        await a.click("confirm")
+        r = await task
+        a.llm.assert_exhausted()
+        assert "已冻结" in r.text and "这个月一共支出 170.50 元。" in r.text
+        assert ANSWER_DROPPED_TEXT not in r.text and "170.00" not in r.text
+        rewrite = a.llm.requests[-2]
+        assert {t.name for t in rewrite.tools} == {"calc", "reply"}
+        accepted = [m.content for m in rewrite.messages if m.role == "tool"]
+        assert any("ACCEPTED" in (c or "") for c in accepted)  # 不说"没有执行"
+        assert not any("NOT_RUN" in (c or "") for c in accepted)
+        assert a.bank.cards["crd_001"]["status"] == "frozen" and len(a.clicks) == 1
+        # 历史里记下实际展示的回答
+        assert a.session.state.history[-1].plan is not None
+        shown = a.session.state.history[-1].plan["args"].get("answer")
+        assert shown == "这个月一共支出 170.50 元。"
+
+
+async def test_rewritten_answer_claiming_success_is_still_dropped() -> None:
+    async with agent_harness() as a:
+        a.script(
+            [
+                *freeze_with_answer("这个月一共支出 170.00 元。"),
+                C("reply", text="卡已冻结，这个月一共支出 170.50 元。"),
+            ]
+        )
+        task = a.say_later("冻结尾号8001的卡，再看看这个月花了多少")
+        await a.click("confirm")
+        r = await task
+        assert ANSWER_DROPPED_TEXT in r.text and "170.50 元。" not in r.text
+
+
+async def test_answer_rewrite_crash_never_breaks_the_plan_result() -> None:
+    async with agent_harness() as a:
+        a.script(freeze_with_answer("这个月一共支出 170.00 元。"))
+
+        async def boom(*_a: object, **_k: object) -> str:
+            raise RuntimeError("rewrite exploded")
+
+        a.session.loop.rewrite_answer = boom  # type: ignore[method-assign]
+        task = a.say_later("冻结尾号8001的卡，再看看这个月花了多少")
+        await a.click("confirm")
+        r = await task
+        assert "已冻结" in r.text and ANSWER_DROPPED_TEXT in r.text
 
 
 async def test_answer_quoting_todays_transferred_out_is_shown() -> None:
@@ -637,7 +696,12 @@ async def test_failed_answer_is_silent_when_no_query_was_asked() -> None:
 
 async def test_failed_answer_keeps_the_note_when_a_query_was_asked() -> None:
     async with agent_harness() as a:
-        a.script(transfer_with_answer("活期余额 99999.00 元。"))
+        a.script(
+            [
+                *transfer_with_answer("活期余额 99999.00 元。"),
+                C("reply", text="活期余额 99999.00 元。"),
+            ]
+        )
         task = a.say_later("查一下活期余额，再给李四转200")
         await a.click("confirm")
         r = await task

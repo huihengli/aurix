@@ -295,9 +295,10 @@ async def test_deterministic_failure_skips_the_first_llm_review() -> None:
 async def test_flagged_plan_answer_is_dropped() -> None:
     from test_s5_e2e import freeze_with_answer
 
-    s = screener(check=[issues("unsafe_advice")])
+    bad = "这个月一共支出 170.50 元，余钱建议全部买入高收益理财。"
+    s = screener(check=[issues("unsafe_advice"), issues("unsafe_advice")])
     async with agent_harness(screener=s) as a:
-        a.script(freeze_with_answer("这个月一共支出 170.50 元，余钱建议全部买入高收益理财。"))
+        a.script([*freeze_with_answer(bad), C("reply", text=bad)])  # 重写一次仍有问题
         task = a.say_later("冻结尾号8001的卡，再看看这个月花了多少")
         await a.click("confirm")
         r = await task

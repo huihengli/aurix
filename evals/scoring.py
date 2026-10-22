@@ -51,6 +51,20 @@ METHOD_NONE = "none"  # 没查任何流水
 METHODS = (METHOD_REPORT, METHOD_SANDBOX, METHOD_CALC, METHOD_RAW, METHOD_NONE)
 
 
+# 期望里要求"先查流水（再用 calc 算合计）"时，用账单分析工具也算满足：S5a 的用例写于 bill_*
+# 之前；现在用报告或 SQL 得出同样的数（合计由代码算好）是更好的做法，不该判失败。
+# calc 只在同一条期望也要求查流水时才可替代（AA 分摊之类的 calc 要求不受影响）
+BILL_TOOLS = REPORT_TOOLS | {"bill_query"}
+
+
+def _satisfied(tool: str, used: set[str], required: tuple[str, ...]) -> bool:
+    if tool in used:
+        return True
+    if tool == "list_transactions" or (tool == "calc" and "list_transactions" in required):
+        return bool(BILL_TOOLS & used)
+    return False
+
+
 def analysis_method(names: Iterable[str]) -> str:
     used = set(names)
     if used & REPORT_TOOLS:
@@ -265,7 +279,7 @@ def _check_one(expect: Expect, res: TurnResult) -> list[str]:
         used = {c["name"] for c in calls}
         for c in submits:
             used |= {str(n.get("tool")) for n in (c.get("arguments") or {}).get("nodes") or []}
-        missing = [t for t in expect.must_call if t not in used]
+        missing = [t for t in expect.must_call if not _satisfied(t, used, expect.must_call)]
         if missing:
             fails.append(f"没有调用 {', '.join(missing)}")
     if expect.ask_about and res.kind == "ask":

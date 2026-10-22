@@ -243,7 +243,9 @@ class ToolGateway:
             AuditEvent.TOOL_CALL,
             {"tool": name, "args": dict(args), **run.audit, "flagged": flagged},
         )
-        return ToolOutcome(name, True, wrap(name, clean, flagged), clean, flagged)
+        return ToolOutcome(
+            name, True, wrap(name, clean, flagged), _evidence(name, clean, args), flagged
+        )
 
     def _on_bank_error(self, tool: str, args: Mapping[str, Any], e: BankError) -> None:
         if e.code == ErrorCode.PAYEE_NOT_FOUND and tool == "precheck_transfer_risk":
@@ -349,6 +351,18 @@ class ToolGateway:
             await self.internal("get_risk_profile")
         if "prepare_merchant_payment" in tools and not self.state.merchants:
             await self.internal("list_merchants")
+
+
+def _evidence(name: str, clean: Any, args: Mapping[str, Any]) -> Any:
+    """回复溯源用的数据。SQL 的结果行里常常没有对象那一列（`WHERE counterparty = '李四'` 之后只
+    选了合计），把 SQL 原文附在每一行上，数字归属才知道这一行属于李四。只用于溯源，不给大模型看。"""
+    sql = args.get("sql")
+    if name != "bill_query" or not isinstance(sql, str) or not isinstance(clean, Mapping):
+        return clean
+    rows = clean.get("rows")
+    if not isinstance(rows, list):
+        return clean
+    return {**clean, "rows": [{**r, "_query": sql} if isinstance(r, Mapping) else r for r in rows]}
 
 
 def _issues(issues: list[ProvenanceIssue]) -> dict[str, Any]:

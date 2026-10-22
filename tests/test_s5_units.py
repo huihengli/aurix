@@ -333,6 +333,67 @@ def test_non_threshold_number_next_to_entity_is_still_checked() -> None:
     assert [i.kind for i in issues] == ["misattributed_number"]
 
 
+def _lisi_year() -> Evidence:
+    ev = Evidence()
+    ev.add_text("今年我一共给李四转了多少钱？")
+    ev.add_data(
+        {
+            "from": "2026-01-01",
+            "to": "2026-10-12",
+            "groups": [{"counterparty": "李四", "total": "3866.04", "count": 10}],
+        }
+    )
+    ev.add_data([{"name": "王五", "account_no_masked": "****5678"}])
+    return ev
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "今年（2026-01-01 至 2026-10-12）你一共给李四转出 3,866.04 元",
+        "2026 年你给李四转了 3,866.04 元，都是从活期账户（尾号1001）支出的",
+        "10 月 12 日前，给李四共转出 3,866.04 元，活期账户 ****1001",
+    ],
+)
+def test_dates_and_own_account_tails_are_not_bound_to_the_payee(reply: str) -> None:
+    """日期分量、本人账户尾号不是收款人的金额（实测三个模型都因"2026"落到兜底文案）。"""
+    ev = _lisi_year()
+    ev.add_text("活期账户 ****1001")
+    assert check_reply(reply, ev, success_allowed=False) == []
+
+
+def test_payee_tail_is_still_bound() -> None:
+    ev = _lisi_year()
+    ev.add_text("李四 ****1234")
+    issues = check_reply("转给王五 ****1234", ev, success_allowed=False)
+    assert [i.kind for i in issues] == ["misattributed_number"]
+
+
+def test_time_of_day_in_timestamps_is_evidence() -> None:
+    ev = Evidence()
+    ev.add_data([{"counterparty": "GLOBAL GIFTS LTD", "occurred_at": "2026-10-02T23:40:00+01:00"}])
+    assert (
+        check_reply("10-02 23:40 在 GLOBAL GIFTS LTD 有一笔消费", ev, success_allowed=False) == []
+    )
+
+
+@pytest.mark.parametrize(
+    ("reply", "ok"),
+    [
+        ("单笔平均约 96 元", True),
+        ("约 2.2 倍", True),
+        ("单笔平均 96 元", False),
+        ("约 97 元", False),
+    ],
+)
+def test_rounded_approximation_of_a_computed_number(reply: str, ok: bool) -> None:
+    """ "约 N"：证据里有能四舍五入成 N 的数才算有出处；不带"约"的取整、四舍五入不到的都不行。"""
+    ev = Evidence()
+    ev.add_calc([Decimal("3859.20"), Decimal("40")], [Decimal("96.48")])
+    ev.add_calc([Decimal("20507"), Decimal("9486.18")], [Decimal("2.1618")])
+    assert (check_reply(reply, ev, success_allowed=False) == []) is ok
+
+
 # ---------------- 路由 ----------------
 
 
@@ -556,6 +617,38 @@ def test_thousands_comma_does_not_split_a_clause(reply: str) -> None:
 def test_misattribution_with_thousands_is_still_caught() -> None:
     issues = check_reply("转给王五：1,500.00 元", _real_month(), success_allowed=False)
     assert [i.kind for i in issues] == ["misattributed_number"]
+
+
+@pytest.mark.parametrize(
+    ("reply", "ok"), [("约占 64%", True), ("占 64.45%", True), ("占 70%", False)]
+)
+def test_percentage_of_a_calc_ratio(reply: str, ok: bool) -> None:
+    ev = Evidence()
+    ev.add_calc([Decimal("5500"), Decimal("8533.20")], [Decimal("0.6445")])
+    assert (check_reply(reply, ev, success_allowed=False) == []) is ok
+
+
+def test_list_colon_splits_the_total_count_from_the_first_item() -> None:
+    """ "共 15 笔：理财 10,000.00 元"：15 是总笔数，不是理财的笔数。"""
+    ev = Evidence()
+    ev.add_data(
+        {
+            "total": "16586.90",
+            "count": 15,
+            "groups": [{"merchant_category": "理财", "total": "10000.00", "count": 1}],
+        }
+    )
+    reply = "本月共支出 16,586.90 元，15 笔：理财 10,000.00 元"
+    assert check_reply(reply, ev, success_allowed=False) == []
+
+
+def test_number_right_after_chinese_is_read_whole() -> None:
+    """ "11月6,799.00"：之前只认出"799.00"，现在整个数核对。"""
+    ev = Evidence()
+    ev.add_data({"months": [{"month": "2025-11", "expense": "6799.00"}]})
+    assert check_reply("11月6,799.00 元", ev, success_allowed=False) == []
+    issues = check_reply("11月6,800.00 元", ev, success_allowed=False)
+    assert [i.text for i in issues] == ["6,800.00"]
 
 
 def test_per_entity_counts_are_evidence() -> None:
