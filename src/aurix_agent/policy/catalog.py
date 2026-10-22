@@ -2,7 +2,8 @@
 
 分级、计划校验、熔断都按这张表判断，不看大模型怎么描述工具。
 - 银行工具的元数据来自 `bank.tools.BANK_TOOLS`；
-- 本地工具目前只有 Aurix 资金预留（`docs/Agent详细设计.md` §17.6）：`reserve_list` 绿色只读；
+- 本地工具：账单分析（`bill_*`，绿色只读，不进计划）；
+  Aurix 资金预留（`docs/Agent详细设计.md` §17.6）：`reserve_list` 绿色只读；
   `reserve_create` / `reserve_release` 黄色，只能作为计划节点，
   经 `agent_action` 确认后由计划执行器执行。
   账本没有其它写入口：大模型提交 `reserve_draw`、`reserve_update` 之类的工具一律视为未知工具。
@@ -54,8 +55,16 @@ PROTECTIVE_TOOLS: frozenset[str] = frozenset(
     {"freeze_card", "close_card_controls", "lower_card_limits", "lower_account_limits"}
 )
 
-# 不能出现在计划里的工具：取消操作只由计划执行器在中断/补偿时调用
-NOT_PLANNABLE: frozenset[str] = frozenset({"cancel_operation"})
+# 账单分析（`analysis/`）：本地只读工具，大模型直接调用，不进计划
+ANALYSIS_TOOL_ARGS: Mapping[str, frozenset[str]] = {
+    "bill_summary": frozenset({"account_id", "from", "to", "direction", "group_by"}),
+    "bill_report": frozenset({"account_id", "period"}),
+    "bill_anomalies": frozenset({"account_id", "from", "to"}),
+    "bill_query": frozenset({"account_id", "from", "to", "sql"}),
+}
+
+# 不能出现在计划里的工具：取消操作只由计划执行器在中断/补偿时调用；分析工具只在对话里直接调用
+NOT_PLANNABLE: frozenset[str] = frozenset({"cancel_operation", *ANALYSIS_TOOL_ARGS})
 
 _LOCAL: tuple[ToolMeta, ...] = (
     ToolMeta(
@@ -87,6 +96,14 @@ _LOCAL: tuple[ToolMeta, ...] = (
 )
 
 
+_ANALYSIS: tuple[ToolMeta, ...] = tuple(
+    ToolMeta(
+        name, ToolOrigin.LOCAL, Category.QUERY, AgentTier.GREEN, args, required=("account_id",)
+    )
+    for name, args in sorted(ANALYSIS_TOOL_ARGS.items())
+)
+
+
 def _from_bank(t: BankTool) -> ToolMeta:
     return ToolMeta(
         t.name,
@@ -104,10 +121,10 @@ def _from_bank(t: BankTool) -> ToolMeta:
 
 TOOL_CATALOG: Mapping[str, ToolMeta] = {
     **{name: _from_bank(t) for name, t in BANK_TOOLS.items()},
-    **{t.name: t for t in _LOCAL},
+    **{t.name: t for t in (*_LOCAL, *_ANALYSIS)},
 }
 
-LOCAL_TOOLS: frozenset[str] = frozenset(t.name for t in _LOCAL)
+LOCAL_TOOLS: frozenset[str] = frozenset(t.name for t in (*_LOCAL, *_ANALYSIS))
 
 
 def tool_meta(name: str) -> ToolMeta | None:

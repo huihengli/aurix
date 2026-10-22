@@ -1,0 +1,141 @@
+"""账单分析的确定性部分：流水缓存分页、分类统计、月报 / 年报、异常识别（14 个月演示流水上核对）。"""
+
+from __future__ import annotations
+
+from datetime import date
+from decimal import Decimal
+from typing import Any
+
+import pytest
+
+from aurix_agent.analysis import cache as cache_mod
+from aurix_agent.analysis.cache import AnalysisError, Txn, TxnCache, parse_txn
+from aurix_agent.analysis.reports import find_anomalies, month_report, summary, year_report
+from aurix_agent.analysis.tools import BillAnalyst
+from aurix_common.clock import FixedClock
+from executor_harness import T0
+from scenario_bank import BIG_PURCHASE_ID, NIGHT_OVERSEAS_ID, ScenarioLantai
+
+TODAY = T0.date()
+
+
+def _bank() -> ScenarioLantai:
+    return ScenarioLantai(FixedClock(T0))
+
+
+def _rows(b: ScenarioLantai) -> list[Txn]:
+    return sorted((t for r in b.transactions if (t := parse_txn(r))), key=lambda t: t.occurred_at)
+
+
+def _fetcher(b: ScenarioLantai) -> Any:
+    """按澜台的分页规则（倒序、next_cursor）从假澜台取一页。"""
+
+    async def fetch(args: dict[str, Any]) -> Any:
+        q = {k: str(v) for k, v in args.items() if k != "account_id"}
+        return b._transactions(args["account_id"], q).json()["data"]
+
+    return fetch
+
+
+def _sum(b: ScenarioLantai, pred: Any) -> Decimal:
+    return sum((Decimal(t["amount"]) for t in b.transactions if pred(t)), Decimal("0"))
+
+
+async def test_cache_pages_through_the_whole_window_once_per_turn() -> None:
+    b = _bank()
+    c = TxnCache()
+    w = await c.window("acc_001", date(2025, 9, 1), TODAY, _fetcher(b))
+    assert len(w.rows) == len(b.transactions) and not w.truncated
+    pages = -(-len(b.transactions) // cache_mod.PAGE_SIZE)
+    assert c.fetches == pages
+    sub = await c.window("acc_001", date(2026, 9, 1), date(2026, 9, 30), _fetcher(b))
+    assert all(t.month == "2026-09" for t in sub.rows) and c.fetches == pages  # 命中缓存，不再拉
+    c.clear()
+    await c.window("acc_001", date(2026, 9, 1), date(2026, 9, 30), _fetcher(b))
+    assert c.fetches == pages + 1
+
+
+async def test_cache_marks_truncation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cache_mod, "MAX_PAGES", 2)
+    w = await TxnCache().window("acc_001", date(2025, 9, 1), TODAY, _fetcher(_bank()))
+    assert w.truncated and len(w.rows) == 2 * cache_mod.PAGE_SIZE
+
+
+async def test_cache_rejects_overlong_or_reversed_ranges() -> None:
+    c = TxnCache()
+    with pytest.raises(AnalysisError) as e:
+        await c.window("acc_001", date(2024, 1, 1), TODAY, _fetcher(_bank()))
+    assert e.value.code == "DATE_RANGE_TOO_LONG"
+    with pytest.raises(AnalysisError):
+        await c.window("acc_001", TODAY, date(2026, 1, 1), _fetcher(_bank()))
+
+
+def test_summary_by_merchant_category_matches_raw_sum() -> None:
+    b = _bank()
+    s = summary(
+        _rows(b),
+        start=date(2026, 9, 1),
+        end=date(2026, 9, 30),
+        direction="out",
+        group_by="merchant_category",
+    )
+    in_sept = lambda t: t["occurred_at"].startswith("2026-09") and t["direction"] == "out"  # noqa: E731
+    assert Decimal(s["total"]) == _sum(b, in_sept)
+    food = next(g for g in s["groups"] if g["merchant_category"] == "餐饮")
+    assert Decimal(food["total"]) == _sum(
+        b, lambda t: in_sept(t) and t["merchant_category"] == "餐饮"
+    )
+    assert food["count"] == 6
+    assert sum(Decimal(g["total"]) for g in s["groups"]) == Decimal(s["total"])
+
+
+def test_month_report_and_comparison() -> None:
+    r = month_report(_rows(_bank()), "2026-09", TODAY)
+    assert r["income"] == "15000.00"
+    assert Decimal(r["net"]) == Decimal(r["income"]) - Decimal(r["expense"])
+    prev = month_report(_rows(_bank()), "2026-08", TODAY)
+    assert r["previous_month"]["expense"] == prev["expense"]
+    assert Decimal(r["previous_month"]["change"]) == Decimal(r["expense"]) - Decimal(
+        prev["expense"]
+    )
+    assert "note" not in r
+    assert "note" in month_report(_rows(_bank()), "2026-10", TODAY)  # 本月未结束
+
+
+def test_year_report_months_add_up() -> None:
+    r = year_report(_rows(_bank()), start=date(2025, 11, 1), end=TODAY, period="近12个月")
+    assert len(r["months"]) == 12
+    assert sum(Decimal(m["expense"]) for m in r["months"]) == Decimal(r["expense"])
+    assert r["max_expense_month"]["month"] == "2026-06"  # 大额消费那个月
+    assert r["top_expenses"][0]["id"] == BIG_PURCHASE_ID
+
+
+def test_anomalies_find_exactly_the_seeded_ones() -> None:
+    a = find_anomalies(_rows(_bank()), start=date(2025, 9, 1), end=TODAY)
+    ids = [i["id"] for i in a["items"]]
+    assert ids == [BIG_PURCHASE_ID, NIGHT_OVERSEAS_ID]
+    night = a["items"][1]["reasons"]
+    assert any(x.startswith("夜间交易") for x in night) and "境外商户" in night
+    assert any(x.startswith("大额") for x in a["items"][0]["reasons"])
+
+
+def test_rent_and_transfers_are_not_consumption_anomalies() -> None:
+    a = find_anomalies(_rows(_bank()), start=date(2025, 9, 1), end=TODAY)
+    assert all(i["category"] == "消费" for i in a["items"])
+
+
+async def test_analyst_validates_arguments() -> None:
+    an = BillAnalyst(TxnCache())
+    fetch = _fetcher(_bank())
+    for args, code in (
+        ({"account_id": "acc_001", "period": "去年"}, "ARG_INVALID"),
+        ({"account_id": "acc_001", "period": "2026-13"}, "ARG_INVALID"),
+        ({"account_id": "acc_001", "period": "2027-01"}, "DATE_RANGE_INVALID"),
+    ):
+        with pytest.raises(AnalysisError) as e:
+            await an.run("bill_report", args, today=TODAY, fetch=fetch)
+        assert e.value.code == code
+    bad = {"account_id": "acc_001", "from": "上个月", "to": "2026-10-12"}
+    with pytest.raises(AnalysisError) as e:
+        await an.run("bill_summary", bad, today=TODAY, fetch=fetch)
+    assert e.value.code == "DATE_INVALID"

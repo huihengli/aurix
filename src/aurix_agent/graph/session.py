@@ -260,6 +260,7 @@ class Session:
 
             if st.cb.locked or self._user_locked():
                 return await self._finish(ing.text, self._locked_text(), trace, "locked", notices)
+            self.gateway.begin_turn()
             try:
                 await self.gateway.bootstrap()
             except BankError:

@@ -9,6 +9,7 @@
   到原始流水，"5,800.04 + 1,000"里的 5,800.04 本身也是 calc 结果）里至少有一个出现在该对象的
   记录里才放行。按类别的小计（"转账 6,800.04"是李四与张山的合计、"超市 + 订阅 109.23"）因此
   能通过；输入与该对象毫无关系的照样拦。代价是"转给李四共 X"而 X 混了别人的流水时不再拦。
+  门槛与时间范围（"超过 5000 元的支出""最近 90 天"）里的数是筛选条件，只要求有出处，不做归属核对。
 - 状态词白名单："成功 / 已转账 / 已冻结 …"只有调用方允许时才能出现：只读回答一律不允许
   （"今日已转出 0.00 元"这类带时间范围、后面紧跟金额的统计说法不算）；
   计划结果的补充说明只在所有写节点都已执行时允许（否则大模型可能把失败的那一步也说成成功）。
@@ -317,6 +318,29 @@ def claim_issues(text: str, *, submitted: bool = False) -> list[GroundingIssue]:
     return issues
 
 
+# 门槛说法（"超过 5000 元的支出""1000 元以上"）与时间范围（"最近 90 天"）里的数是筛选条件，
+# 不是哪个对象的金额：
+# 只要求有出处，不做归属核对。实测"超过 5000 元的支出只有 1 笔：笔记本电脑 12,888.00 元"
+# 里的 5000 被判成不属于"笔记本电脑"
+_THRESHOLD_NUM = r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+_THRESHOLD = re.compile(
+    r"(?:超过|超出|高于|大于|多于|不少于|不低于|至少|低于|少于|小于|不到|不足|不超过|[≥>＞<＜≤])"
+    rf"\s*[￥¥]?\s*{_THRESHOLD_NUM}"
+    rf"|{_THRESHOLD_NUM}\s*元?\s*(?:以上|以下|及以上|及以下)"
+    # 时间范围（"最近 90 天""过去 12 个月"）同理：说的是统计区间，不是对象的金额
+    rf"|(?:最近|近|过去|前|后)\s*{_THRESHOLD_NUM}\s*(?:天|日|周|个月|月|年)"
+)
+
+
+def _thresholds(clause: str) -> set[Decimal]:
+    out: set[Decimal] = set()
+    for m in _THRESHOLD.finditer(clause):
+        raw = next((g for g in m.groups() if g is not None), None)
+        if raw is not None and (d := _dec(raw)) is not None:
+            out.add(d)
+    return out
+
+
 def _misattributed(text: str, evidence: Evidence) -> list[GroundingIssue]:
     """同一分句里的对象与金额必须在证据里同时出现过。只看同时提到二者的分句，不做跨句推断。"""
     out: list[GroundingIssue] = []
@@ -325,7 +349,7 @@ def _misattributed(text: str, evidence: Evidence) -> list[GroundingIssue]:
             entities = {e for e in evidence.entities if e in clause}
             if not entities:
                 continue
-            checked: set[Decimal] = set()
+            checked: set[Decimal] = _thresholds(clause)
             for raw, value in reply_numbers(clause):
                 v = value.normalize()
                 if v in checked or (v == v.to_integral_value() and 0 <= v <= SMALL_INT_MAX):

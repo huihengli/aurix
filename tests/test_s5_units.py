@@ -302,6 +302,37 @@ def test_user_words_bind_entity_and_amount() -> None:
     ]
 
 
+def _laptop() -> Evidence:
+    ev = Evidence()
+    ev.add_text("这一年有没有超过5000的消费")
+    ev.add_text("规则：此前 90 天消费均值")
+    ev.add_data([{"counterparty": "澜选数码旗舰店", "memo": "笔记本电脑", "amount": "12888.00"}])
+    return ev
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "过去一年里超过 5000 元的支出只有 1 笔：笔记本电脑 12,888.00 元",
+        "5000 元以上的支出只有笔记本电脑 12,888.00 元",
+        "最近 90 天超过 5000 元的只有笔记本电脑 12,888.00 元",
+    ],
+)
+def test_threshold_number_is_not_bound_to_the_entity(reply: str) -> None:
+    """门槛数是筛选条件，不是对象的金额：只要求有出处。"""
+    assert check_reply(reply, _laptop(), success_allowed=False) == []
+
+
+def test_threshold_number_still_needs_a_source() -> None:
+    issues = check_reply("超过 8000 元的支出只有笔记本电脑", _laptop(), success_allowed=False)
+    assert [i.kind for i in issues] == ["unsourced_number"]
+
+
+def test_non_threshold_number_next_to_entity_is_still_checked() -> None:
+    issues = check_reply("笔记本电脑花了 5000 元", _laptop(), success_allowed=False)
+    assert [i.kind for i in issues] == ["misattributed_number"]
+
+
 # ---------------- 路由 ----------------
 
 

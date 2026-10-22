@@ -59,6 +59,19 @@ ROWS: list[Row] = [
     Row("交易记录查询", "看看最近的流水", _query("list_transactions", account_id="acc_001"), None),
     Row("理财收益查询", "我的理财赚了多少", _query("list_wealth_holdings"), None),
     Row("订阅查询", "我有哪些自动扣费", _query("list_mandates", status="active"), None),
+    Row(
+        "账单分析",
+        "上个月花了多少",
+        _query("bill_summary", account_id="acc_001", **{"from": "2026-09-01", "to": "2026-09-30"}),
+        None,
+    ),
+    Row(
+        "月度 / 年度账单报告",
+        "出一份近一年的账单",
+        _query("bill_report", account_id="acc_001", period="last12m"),
+        None,
+    ),
+    Row("异常交易识别", "最近有没有可疑交易", _query("bill_anomalies", account_id="acc_001"), None),
     # ---------------- 黄：用户确认 ----------------
     Row(
         "小额转账（日累计 ≤ 1000）",
