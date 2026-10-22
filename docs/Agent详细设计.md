@@ -203,6 +203,7 @@ SessionState {
 | `router` | `graph/router.py`：只认用户原话里的"算了 / 继续 / 转人工"；`reasserts` 判定用户亲自再次提出（解除可解除的重试禁令时还要求说出同样的金额或户名） |
 | `agent_loop` | `graph/loop.py`：工具 schema 每轮由 `graph/tools.py` 生成（只读工具 + 4 个控制工具，`submit_plan` 为 `anyOf` 分支，号码字段为引用枚举，严格模式兼容）；计划进行中不提供 `submit_plan` |
 | `tool_gateway` | `graph/gateway.py`：只读白名单 → 熔断 → 引用解析 → 来源校验 → 调用 → 登记来源与事实 → 号码换成 `ext_*`、标记疑似指令 → 裁剪 → `<bank_data>` 数据边界 → 审计 |
+| 账单分析 | `analysis/`：`cache.py`（本轮流水缓存）、`reports.py`（分类统计、月报 / 年报、异常识别）、`sandbox.py` + `_sql_worker.py`（SQL 沙箱）、`tools.py`（`bill_summary` / `bill_report` / `bill_anomalies` / `bill_query` 四个绿色只读工具，经网关执行，不能进计划）；见 `Agent架构设计.md` §7 |
 | `plan_check` | `Session._check_plan`：按需拉取卡片 / 测评 / 商户事实与当日余额、商户支付（`refresh_daily_facts`），再 `validate_plan` |
 | `plan_preview` | `graph/runner.py` `_plan_approval`：≥2 个写节点时弹计划确认框；单个黄色直接生效节点弹 `agent_action` |
 | `plan_executor` | `graph/runner.py` `PlanExecutor`：复核 → prepare（红色带 `step_up`）→ `ensure_enforced` → 预留账本 `track_debit` → 确认执行器 → 结果计入熔断、禁令、账本 |
@@ -330,6 +331,7 @@ SessionState {
 3. **数字溯源**：抽取回复中的所有金额、日期、尾号、百分比，逐个与 report 和工具结果比对（规范化后比较，允许"1,500.00 / 1500 元 / 1.5 千"等写法）。对不上的 → 带着差异重写一次（重写时只提供 `calc` 与 `reply`，心算的合计可以补算；数字出问题时意见里明确要求先用 `calc`）→ 还不行就只输出模板版本。两次校验的结果都写审计（`grounding` / `grounding_retry`）。
    - 数字归属：同一分句里同时提到对象（收款人、商户、对方名称等）和金额时，金额必须在证据里与该对象同时出现过；`calc` 的结果与它的输入相关——输入逐层追溯到原始数字（"5,800.04 + 1,000" 里的 5,800.04 本身是 calc 结果），至少有一个出现在该对象的记录里才算，人数这类小整数输入不计。按类别的小计（"转账 6,800.04" 是李四与张山的合计）因此能通过，输入与该对象毫无关系的照样拦；已知代价是"转给李四共 X"而 X 混了别人的流水时不再拦。分句只按中文逗号、顿号和不在数字中间的英文逗号切，"3,200.00" 的千分位逗号不切。
    - 笔数：列表总长、≤12 的小整数，以及工具返回列表里每个对象出现的条数（"转给李四 14 笔"）都算有出处；按对象的笔数同样按对象归属。
+   - 门槛与时间范围："超过 5000 元的支出""1000 元以上""最近 90 天"里的数是筛选条件，不是对象的金额，只要求有出处、不做归属核对（S6 场景回归发现"超过 5000 元的支出只有 1 笔：笔记本电脑 12,888.00 元"被误拦）。
 4. **状态词白名单**："成功 / 已转账 / 已完成 / 已冻结 / 已挂失 / 已申购"只有在 report 中对应节点为 `EXECUTED` 或 `changed=true` 时才允许出现；"今日已转出 0.00 元""本月已支付 3,200.00 元"这类前面是时间范围（今日、本月、累计等）、后面紧跟金额的统计说法不算（实测模型照抄余额接口的 `today_transferred_out` 时被误拦），"今日已转出给李四"、没有时间范围的"已转出 200 元"照样拦。"已提交 / 已发起 / 确认框已弹出 / 请在确认框…"只有本轮真的提交了计划时才允许（实测有模型不调用 `submit_plan`、照抄上一轮结果说"已提交"）。
 4a. **计划结果的补充说明**：每个写节点都已执行时只用模板，不调大模型（实测它会把已执行的转账说成"还要点确认链接"）；有步骤没执行时才补充，交给大模型的报告去掉 `confirm_url`（链接只由模板给用户），且不允许成功类字眼。
 4b. **对话历史**：计划轮在历史里还原为实际发生的样子——助手调用 `submit_plan`（当时的参数，只有引用编号）、工具返回执行结果摘要（不含确认链接），没有助手文字。实测有模型在计划轮之后不调用工具、照抄上一条助手消息（模板结果、系统记录都被照抄过），所以历史里不放可以照抄的助手文字。
@@ -473,7 +475,7 @@ agent/
   memory/         store.py
   reserve/        ledger.py  spend_check.py  monitor.py              # §17 Aurix 预留
   triggers/       event_poller.py  watchers.py  scheduler.py  anomaly.py
-  analysis/       cache.py  sandbox.py  reports.py
+  analysis/       cache.py  reports.py  sandbox.py  _sql_worker.py(子进程)  tools.py
   compose/        templates.py  grounding.py
   screen/         classifier.py(注入/诈骗分类)  reply_check.py(回复后校验)  common.py   # §9 第 7 条，辅助模型
   audit/          log.py  replay.py

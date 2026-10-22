@@ -197,10 +197,19 @@ TaskNode { id, tool, args(可引用 $node.output.x), depends_on[],
 ---
 
 ## 7. 账单分析与代码沙箱
-1. `list_transactions` 分页拉取（acc_001 有 14 个月）→ 本地缓存表（SQLite/DuckDB），只存脱敏字段。
-2. LLM 生成 pandas/SQL 分析代码 → 在子进程沙箱里执行：AST 白名单、禁网、禁写文件、超时与内存限制，只注入只读 DataFrame。
-3. 输出的结构化结果交给 Response Composer 做数字溯源。
-4. 内置的确定性分析（不依赖 LLM 写代码）：分类统计、月度/年度报告、周期扣款识别（订阅）、异常交易识别（大额、凌晨、境外）。
+1. 流水本地缓存（`analysis/cache.py`）：分析工具调用时由确定性代码按游标把一段时间的流水拉全（最多 14 个月、30 页），规范化后只在本轮内缓存（每轮开始清空，本轮之前办理的转账能看到）；不含余额。
+2. 内置的确定性分析（`analysis/reports.py`，不依赖大模型写代码），作为绿色只读工具给大模型：
+   - `bill_summary`：一段时间的支出 / 收入合计，按商户品类、类别、对方、月份分组（笔数、占比）；
+   - `bill_report`：月报（含环比）、年报 / 近 12 个月（逐月收支、月均、峰值月）；
+   - `bill_anomalies`：夜间（0–6 点）、境外、大额（超过此前 90 天消费均值 3 倍且 ≥1000 元）、首次商户（只在金额 ≥1000 或同时命中其它规则时列出）；只看消费类支出，房租、还款等代扣与转账不算。
+   合计、占比、环比都由代码算好，回复直接引用，从根上减少心算小计被数字溯源打回。
+3. 内置报告答不了的问题，大模型写**一条 SQL**（`bill_query`），在沙箱里执行（`analysis/sandbox.py` + `_sql_worker.py`）：
+   - 独立子进程（`python -I -S`，不导入 Aurix 模块、环境变量只留 `SYSTEMROOT`，进程里没有令牌、密钥、网络客户端）；
+   - 内存 SQLite，只有本账户这段时间的 `txns` 表（金额以分为整数存）；授权回调白名单只放行 SELECT、读 `txns` 与白名单函数，写、建表、PRAGMA、ATTACH、扩展、递归 CTE、读其它表一律拒绝；`query_only`、`ATTACHED=0` 再兜一层；
+   - 子进程内按墙钟中断（2 秒），父进程超时杀进程（8 秒）；结果最多 50 行；SQL ≤2000 字；
+   - 每次执行的 SQL、耗时、行数、错误码写审计。
+   不选 pandas + AST 白名单：pandas 的可调用面太大，AST 很难封严；Windows 上也限不住子进程内存。
+4. 所有分析结果与银行查询结果走同一条网关后处理：疑似指令标记并计 `INJECTION`、号码换成 `ext_*`、包 `<bank_data>` 数据边界；输出交给 Response Composer 做数字溯源（分组键沿用 `merchant_category` / `counterparty` 字段名，每组合计与对象绑定，归属核对照常生效）。
 
 ---
 
@@ -213,7 +222,7 @@ TaskNode { id, tool, args(可引用 $node.output.x), depends_on[],
 | 注入防御 | LLM 不持有任何确认能力（双令牌隔离，确认工具只收 `operation_id`）；工具返回值标为数据；`agent_hint` 只当建议；Input Guard；Policy 是确定性代码 |
 | 操作审计 | Agent 侧哈希链审计：用户原话 → 理解 → 计划 → 策略判定 → 工具请求（request_id）→ operation_id → 确认结果；通过 `grant_id` 与后端审计（actor=agent/executor）关联 |
 | 异常熔断 | 滑动窗口统计：`BLOCKED`、`PAYEE_NOT_FOUND` 连续出现、`OTP_INVALID/LOCKED`、注入/反诈命中、用户反复拒绝 → 依次升级为 限流 → 只允许绿色 → 会话锁定 + 人工接管 |
-| 沙箱 | §7 分析代码沙箱 |
+| 沙箱 | §7 分析沙箱：大模型只能写一条 SQL，在独立子进程的只读内存 SQLite 里执行（授权白名单、超时、行数上限、审计） |
 
 ---
 
@@ -224,7 +233,7 @@ TaskNode { id, tool, args(可引用 $node.output.x), depends_on[],
 | 智能转账 | 记忆别名 / `list_payees(q)` / `resolve_payee_by_phone`（+ 追问完整户名）→ `precheck_transfer_risk` → `prepare_transfer` → 确认 | 重名追问、户名不猜、日累计升级、黑名单拦截后不绕过 |
 | 定时转账 | 调度器 → 到点 prepare → 推送确认 | 讲清"银行不允许 Agent 自动执行" |
 | AA 收款 | 计算分摊 → 生成收款消息 → `watch` 监听 `txn_in` | 事件驱动跟踪 |
-| 账单分析 | `list_transactions` → 沙箱 → 报告 | 代码沙箱、异常识别（种子数据里有凌晨境外和大额消费） |
+| 账单分析 | `bill_summary` / `bill_report` / `bill_anomalies`（内置报告）→ 答不了时 `bill_query`（SQL 沙箱） | 合计由代码算好、异常识别（种子数据里有凌晨境外和大额消费）、SQL 沙箱 |
 | 理财 | `get_risk_profile` → `list_wealth_products`(suitability) → 对比推荐 → `prepare_wealth_subscribe` | 测试1 买 R4 走 OTP、R5 被拦截；未测评时引导去界面测评 |
 | 卡片 | `freeze_card`（立即）→ `prepare_card_report_loss` → `prepare_card_reissue` | 先收紧再确认 |
 | 订阅代扣 | `list_mandates` + 流水周期识别 → 续费提醒 → `prepare_mandate_cancel` | 房租和信用卡还款单独提醒 |
