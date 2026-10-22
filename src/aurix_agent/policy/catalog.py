@@ -61,6 +61,7 @@ ANALYSIS_TOOL_ARGS: Mapping[str, frozenset[str]] = {
     "bill_report": frozenset({"account_id", "period"}),
     "bill_anomalies": frozenset({"account_id", "from", "to"}),
     "bill_query": frozenset({"account_id", "from", "to", "sql"}),
+    "bill_subscriptions": frozenset({"account_id"}),
 }
 
 # 不能出现在计划里的工具：取消操作只由计划执行器在中断/补偿时调用；分析工具只在对话里直接调用

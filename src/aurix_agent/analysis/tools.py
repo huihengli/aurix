@@ -6,6 +6,7 @@
 | `bill_report` | 月报（`2026-09`）、年报（`2026`）或近 12 个月（`last12m`） |
 | `bill_anomalies` | 异常交易：夜间、境外、大额（相对近 90 天均值）、首次商户 |
 | `bill_query` | 内置报告答不了时，写一条 SQL 在沙箱里查（`sandbox.py`） |
+| `bill_subscriptions` | 订阅与周期扣款：代扣协议 + 流水周期识别（`subscriptions.py`） |
 
 日期一律按银行时钟；截止日期晚于今天时按今天算。账户 ID 由网关核对（必须是本会话见过的账户）。
 """
@@ -13,7 +14,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any
@@ -30,9 +31,19 @@ from aurix_agent.analysis.reports import (
     year_report,
 )
 from aurix_agent.analysis.sandbox import run_sql
+from aurix_agent.analysis.subscriptions import LOOKBACK_DAYS as SUBSCRIPTION_DAYS
+from aurix_agent.analysis.subscriptions import find_subscriptions
 from aurix_agent.llm import ToolSpec
 
-ANALYSIS_TOOLS = ("bill_anomalies", "bill_query", "bill_report", "bill_summary")
+ANALYSIS_TOOLS = (
+    "bill_anomalies",
+    "bill_query",
+    "bill_report",
+    "bill_subscriptions",
+    "bill_summary",
+)
+# 订阅识别要先查代扣协议：由网关调用 list_mandates（ID 照常登记）
+FetchMandates = Callable[[], Awaitable[Any]]
 DEFAULT_ANOMALY_DAYS = 90
 _PERIOD = re.compile(r"^(\d{4})(?:-(\d{2}))?$")
 
@@ -121,6 +132,17 @@ ANALYSIS_SPECS: Mapping[str, ToolSpec] = {
         ),
         input_schema=_obj({"account_id": _ACCOUNT, "from": _nullable(_FROM), "to": _nullable(_TO)}),
     ),
+    "bill_subscriptions": ToolSpec(
+        name="bill_subscriptions",
+        description=(
+            "[只读] 订阅与周期扣款：代扣协议（含下次扣款日）加上近 6 个月流水里每月一次、"
+            "金额相近的支出（没有代扣协议的自动续费也能找到）。每项给出金额、下次扣款日、"
+            "是否即将扣款、是否房租 / 还款等必要支出；每月合计已算好（monthly_total，"
+            "不含必要支出的是 monthly_total_excluding_essential），直接引用。"
+            "要取消代扣时用 mandate_id 提交 prepare_mandate_cancel。"
+        ),
+        input_schema=_obj({"account_id": _ACCOUNT}),
+    ),
     "bill_query": ToolSpec(
         name="bill_query",
         description=(
@@ -159,9 +181,27 @@ class BillAnalyst:
     cache: TxnCache
 
     async def run(
-        self, tool: str, args: Mapping[str, Any], *, today: date, fetch: Fetch
+        self,
+        tool: str,
+        args: Mapping[str, Any],
+        *,
+        today: date,
+        fetch: Fetch,
+        mandates: FetchMandates | None = None,
     ) -> AnalysisRun:
         account = str(args["account_id"])
+        if tool == "bill_subscriptions":
+            if mandates is None:
+                raise AnalysisError("TOOL_NOT_ALLOWED", "订阅识别需要代扣协议数据")
+            raw = await mandates()
+            items = raw.get("items") if isinstance(raw, Mapping) else raw
+            listed = [
+                m
+                for m in (items if isinstance(items, list) else [])
+                if isinstance(m, Mapping) and m.get("account_id", account) == account
+            ]
+            w = await self._window(account, today - timedelta(days=SUBSCRIPTION_DAYS), today, fetch)
+            return self._done(find_subscriptions(w.rows, listed, today=today), w)
         if tool == "bill_report":
             return await self._report(account, str(args.get("period", "")), today, fetch)
         if tool == "bill_anomalies":

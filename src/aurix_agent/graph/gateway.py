@@ -219,9 +219,13 @@ class ToolGateway:
         async def fetch(page_args: dict[str, Any]) -> Any:
             return (await self.bank.call("list_transactions", page_args)).data
 
+        async def mandates() -> Any:
+            # 代扣协议的 ID 由 BankClient 登记，之后可以直接用于 prepare_mandate_cancel
+            return await self.internal("list_mandates", {"status": "active"})
+
         try:
             run = await self.analyst.run(
-                name, args, today=self.state.clock.now().date(), fetch=fetch
+                name, args, today=self.state.clock.now().date(), fetch=fetch, mandates=mandates
             )
         except AnalysisError as e:
             self.audit.append(
