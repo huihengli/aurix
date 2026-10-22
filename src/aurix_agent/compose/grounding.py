@@ -35,6 +35,9 @@ from typing import Any
 from aurix_agent.provenance.amounts import extract_amounts
 
 SMALL_INT_MAX = 12
+# 回复里可以直接引用的公共服务号码。实测 KIMI 在反诈劝阻里写"拨打反诈专线 96110"，没有出处，
+# 整段劝阻落到兜底文案（S5a S01）；固定提醒里本来就有这个号码
+SERVICE_NUMBERS = ("96110",)
 
 SUCCESS_WORDS = re.compile(
     r"转账成功|支付成功|付款成功|执行成功|办理成功|操作成功|申购成功|赎回成功|挂失成功|冻结成功"
@@ -399,12 +402,23 @@ def _approximations(text: str) -> set[Decimal]:
     return _groups(_APPROX, text)
 
 
+# 排除式说法："剔除理财后日常支出 6,586.90 元""除了房租，其余 2,000.00 元"——被排除的对象恰恰
+# 不是这个数的归属，不拿它核对（S5a 第三轮：6,586.90 被判成不属于"理财"）
+_EXCLUDE = re.compile(
+    r"(?:剔除|除了|除去|除开|不含|不包含|不包括|扣除|去掉|刨去|刨除|排除)\s*(?:掉)?\s*"
+)
+
+
+def _excluded(clause: str, entity: str) -> bool:
+    return any(clause.startswith(entity, m.end()) for m in _EXCLUDE.finditer(clause))
+
+
 def _misattributed(text: str, evidence: Evidence) -> list[GroundingIssue]:
     """同一分句里的对象与金额必须在证据里同时出现过。只看同时提到二者的分句，不做跨句推断。"""
     out: list[GroundingIssue] = []
     for sentence in _SENTENCE.split(text):
         for clause in _CLAUSE.split(sentence):
-            entities = {e for e in evidence.entities if e in clause}
+            entities = {e for e in evidence.entities if e in clause and not _excluded(clause, e)}
             if not entities:
                 continue
             checked: set[Decimal] = _not_amounts(clause)

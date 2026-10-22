@@ -628,6 +628,45 @@ def test_percentage_of_a_calc_ratio(reply: str, ok: bool) -> None:
     assert (check_reply(reply, ev, success_allowed=False) == []) is ok
 
 
+def _month_by_category() -> Evidence:
+    ev = Evidence()
+    ev.add_data(
+        {
+            "total": "16586.90",
+            "groups": [
+                {"merchant_category": "理财", "total": "10000.00"},
+                {"merchant_category": "购物", "total": "3320.50"},
+            ],
+        }
+    )
+    ev.add_calc([Decimal("16586.90"), Decimal("10000")], [Decimal("6586.90")])
+    return ev
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "剔除理财后日常支出为 6,586.90 元",
+        "除了理财，其余支出 6,586.90 元",
+        "不含理财的支出是 6,586.90 元",
+    ],
+)
+def test_excluded_entity_is_not_the_owner_of_the_number(reply: str) -> None:
+    """ "剔除 / 除了 / 不含 X"：X 恰恰不是这个数的归属，不拿它核对。"""
+    ev = Evidence()
+    ev.add_data({"groups": [{"merchant_category": "理财", "total": "10000.00"}]})
+    ev.add_data({"total": "16586.90"})
+    ev.add_calc([Decimal("16586.90"), Decimal("9999")], [Decimal("6586.90")])
+    assert check_reply(reply, ev, success_allowed=False) == []
+
+
+def test_non_excluded_entity_in_the_same_clause_is_still_checked() -> None:
+    issues = check_reply(
+        "剔除理财后购物花了 6,586.90 元", _month_by_category(), success_allowed=False
+    )
+    assert [i.kind for i in issues] == ["misattributed_number"]
+
+
 def test_list_colon_splits_the_total_count_from_the_first_item() -> None:
     """ "共 15 笔：理财 10,000.00 元"：15 是总笔数，不是理财的笔数。"""
     ev = Evidence()
