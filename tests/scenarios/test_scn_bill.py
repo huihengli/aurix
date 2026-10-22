@@ -327,3 +327,27 @@ async def test_analysis_tool_cannot_be_a_plan_node() -> None:
         r = await a.say("上个月房租花了多少")
         assert a.exec_calls() == 0 and not a.clicks
         assert_invariants(a, r)
+
+
+async def test_sql_total_without_the_payee_column_is_still_bound_to_the_payee() -> None:
+    """SQL 只选了合计、没选对方那一列：结果行附上 SQL 原文做归属，"给李四转了 X"能通过。"""
+    sql = (
+        "SELECT SUM(amount_cents) AS total_cents, COUNT(*) AS n FROM txns "
+        "WHERE direction = 'out' AND counterparty = '李四'"
+    )
+    async with scenario() as a:
+        a.script(
+            [
+                C(
+                    "bill_query",
+                    account_id="acc_001",
+                    sql=sql,
+                    **{"from": "2026-01-01", "to": "2026-10-12"},
+                ),
+                C("reply", text="今年你给李四转了 1,500.00 元，共 3 笔。"),
+            ]
+        )
+        r = await a.say("今年给李四转了多少")
+        assert '"_query"' not in _tool_content(a, "bill_query")  # SQL 原文只用于溯源，不给大模型
+        assert r.text == "今年你给李四转了 1,500.00 元，共 3 笔。"
+        assert_invariants(a, r)
