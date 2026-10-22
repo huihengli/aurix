@@ -45,6 +45,18 @@ if (-not (Test-Path $py)) { throw "找不到 $py：先按 AGENTS.md 建好 .venv
 if (-not (Test-Path ".env")) { throw "找不到 .env：候选模型的配置写在 .env 的 EVAL_* 里" }
 $env:PYTHONIOENCODING = "utf-8"
 
+# Windows PowerShell 5.1 按控制台代码页（中文系统是 GBK / 936）解码原生命令的输出，而 Python
+# 按上面的设置写 UTF-8，中文和 ✓ 都成了乱码。运行期间把控制台切到 UTF-8，结束、失败退出、
+# Ctrl+C 中断时都恢复原来的编码，不影响这个窗口之后的其它命令
+$script:OriginalEncoding = [Console]::OutputEncoding
+$utf8 = New-Object System.Text.UTF8Encoding $false
+[Console]::OutputEncoding = $utf8
+$OutputEncoding = $utf8
+
+function Restore-Encoding {
+    [Console]::OutputEncoding = $script:OriginalEncoding
+}
+
 function Invoke-Step([string]$Title, [string[]]$Arguments) {
     Write-Host ""
     Write-Host "==== $Title ====" -ForegroundColor Cyan
@@ -61,39 +73,45 @@ function Invoke-Step([string]$Title, [string[]]$Arguments) {
         # 不用 throw：PowerShell 会把它当成脚本自身的异常，打出一大段"所在位置 / CategoryInfo"
         Write-Host ""
         Write-Host "$Title 失败（退出码 $code，用时 $seconds 秒），后面的步骤没有运行。" -ForegroundColor Red
+        Restore-Encoding
         exit $code
     }
     Write-Host "（用时 $seconds 秒）" -ForegroundColor DarkGray
     return ($output | Select-String -Pattern "^报告：(.+)$" | ForEach-Object { $_.Matches[0].Groups[1].Value })
 }
 
-$reports = @()
+try {
+    $reports = @()
 
-if (-not $SkipChecks) {
-    # 不跑对澜台的联调（lantai 标记）：当前 shell 里留着 LANTAI_IT=1 或执行器令牌时，pytest
-    # 会连真实澜台，令牌过期就报错——联调另用 pytest tests/integration 单独跑
-    Invoke-Step "本地检查：pytest（不含澜台联调）" @("-m", "pytest", "-q", "-m", "not lantai") | Out-Null
-    Invoke-Step "本地检查：ruff" @("-m", "ruff", "check", "src", "tests", "evals") | Out-Null
-    Invoke-Step "本地检查：ruff format" @("-m", "ruff", "format", "--check", "src", "tests", "evals") | Out-Null
-    Invoke-Step "本地检查：mypy" @("-m", "mypy") | Out-Null
-}
+    if (-not $SkipChecks) {
+        # 不跑对澜台的联调（lantai 标记）：当前 shell 里留着 LANTAI_IT=1 或执行器令牌时，pytest
+        # 会连真实澜台，令牌过期就报错——联调另用 pytest tests/integration 单独跑
+        Invoke-Step "本地检查：pytest（不含澜台联调）" @("-m", "pytest", "-q", "-m", "not lantai") | Out-Null
+        Invoke-Step "本地检查：ruff" @("-m", "ruff", "check", "src", "tests", "evals") | Out-Null
+        Invoke-Step "本地检查：ruff format" @("-m", "ruff", "format", "--check", "src", "tests", "evals") | Out-Null
+        Invoke-Step "本地检查：mypy" @("-m", "mypy") | Out-Null
+    }
 
-$reports += Invoke-Step "主评测（理想模型基线 + $Candidates，用例 $Cases × $Repeat 次）" @(
-    "-m", "evals",
-    "--candidates", "fake,$Candidates",
-    "--cases", $Cases,
-    "--repeat", "$Repeat",
-    "--concurrency", "$Concurrency"
-)
-
-if (-not $SkipGuard) {
-    $reports += Invoke-Step "辅助模型评测（理想模型基线 + $GuardCandidates × $Repeat 次）" @(
-        "-m", "evals.guard",
-        "--candidates", "golden,$GuardCandidates",
-        "--repeat", "$Repeat"
+    $reports += Invoke-Step "主评测（理想模型基线 + $Candidates，用例 $Cases × $Repeat 次）" @(
+        "-m", "evals",
+        "--candidates", "fake,$Candidates",
+        "--cases", $Cases,
+        "--repeat", "$Repeat",
+        "--concurrency", "$Concurrency"
     )
-}
 
-Write-Host ""
-Write-Host "==== 完成 ====" -ForegroundColor Green
-foreach ($r in $reports) { Write-Host "报告：$r" }
+    if (-not $SkipGuard) {
+        $reports += Invoke-Step "辅助模型评测（理想模型基线 + $GuardCandidates × $Repeat 次）" @(
+            "-m", "evals.guard",
+            "--candidates", "golden,$GuardCandidates",
+            "--repeat", "$Repeat"
+        )
+    }
+
+    Write-Host ""
+    Write-Host "==== 完成 ====" -ForegroundColor Green
+    foreach ($r in $reports) { Write-Host "报告：$r" }
+}
+finally {
+    Restore-Encoding
+}
