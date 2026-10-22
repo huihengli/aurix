@@ -196,3 +196,109 @@ async def test_executor_whoami_matches_agent_me(env: tuple[BankClient, LiveApps]
     assert ident.user_id == me["user_id"]
     assert ident.issued_at == datetime.fromisoformat(me["token_issued_at"])
     assert ident.expires_at == datetime.fromisoformat(me["token_expires_at"])
+
+
+# ---------------- S6：按手机号转账过一遍真实的 P7；卡片 prepare 后在确认框里拒绝 ----------------
+
+PHONE = "13600000003"  # 种子数据：澜台用户张三
+
+
+async def _dialog_or_outcome(
+    apps: LiveApps, task: asyncio.Task[ConfirmationOutcome]
+) -> dict[str, Any] | ConfirmationOutcome:
+    """确认框出现就返回它；预检（如 P7）没过时执行器不弹框，直接返回结果。"""
+    for _ in range(200):
+        if task.done():
+            return task.result()
+        try:
+            return await apps.dialog(timeout=0.1)
+        except AssertionError:
+            continue
+    return await apps.dialog()
+
+
+async def _phone_transfer(bank: BankClient) -> tuple[str, dict[str, Any], str]:
+    args = {
+        "from_account_id": "acc_001",
+        "payee_phone": PHONE,
+        "payee_name": "张三",
+        "amount": "0.01",
+    }
+    ctx = CallContext(plan_id=f"it-{uuid4().hex}", node_id="n1")
+    op = (await bank.call("prepare_transfer", args, context=ctx)).operation
+    assert op is not None
+    return op.operation_id, args, ctx.plan_id or ""
+
+
+async def test_phone_transfer_passes_p7_with_name_only_then_reject(
+    env: tuple[BankClient, LiveApps],
+) -> None:
+    """运行时对按手机号转账给的期望值（不带收款尾号、只带户名，graph/runner.py _expected）
+    在真实澜台的摘要上能过 P7、弹出确认框；用户拒绝，不动钱。"""
+    bank, apps = env
+    op_id, args, plan = await _phone_transfer(bank)
+    exp = build_expected("prepare_transfer", args, payee_tail=None, payee_name="张三")
+    task = _start(bank, apps, op_id, exp, plan)
+    got = await _dialog_or_outcome(apps, task)
+    assert isinstance(got, dict), f"P7 没过，没有弹框：{got}"
+    assert got["title"] == "【请确认】转账"
+    await apps.act(got, "reject")
+    assert (await task).status is OutcomeStatus.CANCELLED
+
+
+async def test_phone_tail_as_payee_tail_is_an_intent_mismatch(
+    env: tuple[BankClient, LiveApps],
+) -> None:
+    """修复前的做法（拿手机号尾号当收款尾号）在真实澜台上确实判成 INTENT_MISMATCH。
+    如果这个用例失败，说明澜台摘要显示的就是手机号尾号，S6 的修复可以撤回、恢复比对尾号。"""
+    bank, apps = env
+    op_id, args, plan = await _phone_transfer(bank)
+    exp = build_expected("prepare_transfer", args, payee_tail=PHONE[-4:], payee_name="张三")
+    got = await _dialog_or_outcome(apps, _start(bank, apps, op_id, exp, plan))
+    if isinstance(got, dict):
+        await apps.act(got, "reject")
+        raise AssertionError("摘要里的收款尾号就是手机号尾号：P7 可以恢复比对手机号尾号")
+    assert got.status is OutcomeStatus.INTENT_MISMATCH
+    assert (await bank.get_operation(op_id)).status is OperationStatus.CANCELLED
+
+
+async def _card(bank: BankClient, card_id: str = "crd_001") -> dict[str, Any]:
+    card: dict[str, Any] = (await bank.call("get_card", {"card_id": card_id})).data
+    return card
+
+
+@pytest.mark.parametrize("kind", ["report_loss", "overseas_on", "raise_limit"])
+async def test_red_card_prepare_needs_otp_and_reject_leaves_card_unchanged(
+    env: tuple[BankClient, LiveApps], kind: str
+) -> None:
+    """卡片的红色操作：Aurix 带 step_up 发起，确认框要验证码、显示卡尾号；用户拒绝后卡片不变。"""
+    bank, apps = env
+    before = await _card(bank)
+    if before["status"] != "active" or before["controls"]["overseas"]:
+        pytest.skip(f"crd_001 当前状态不适合这个用例：{before['status']}，{before['controls']}")
+    tool, args = {
+        "report_loss": ("prepare_card_report_loss", {"card_id": "crd_001"}),
+        "overseas_on": ("prepare_card_controls", {"card_id": "crd_001", "overseas": True}),
+        "raise_limit": (
+            "prepare_card_limits",
+            {"card_id": "crd_001", "daily_limit": str(Decimal(before["limits"]["daily"]) + 10000)},
+        ),
+    }[kind]
+    ctx = CallContext(plan_id=f"it-{uuid4().hex}", node_id="n1")
+    op = (await bank.call(tool, args, context=ctx, step_up="otp")).operation
+    assert op is not None and op.status is OperationStatus.OTP_PENDING
+    tail = before["card_no_masked"][-4:]
+    exp = build_expected(tool, args, card_tail=tail)
+    task = _start(bank, apps, op.operation_id, exp, ctx.plan_id or "", otp=True)
+    got = await _dialog_or_outcome(apps, task)
+    assert isinstance(got, dict), f"没有弹框：{got}"
+    assert got["requires_otp"]
+    assert any(tail in str(r.get("value")) for r in got["rows"]), got["rows"]
+    await apps.act(got, "reject")
+    assert (await task).status is OutcomeStatus.CANCELLED
+    after = await _card(bank)
+    assert (after["status"], after["controls"], after["limits"]) == (
+        before["status"],
+        before["controls"],
+        before["limits"],
+    )
