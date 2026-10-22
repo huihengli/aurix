@@ -667,6 +667,43 @@ def test_non_excluded_entity_in_the_same_clause_is_still_checked() -> None:
     assert [i.kind for i in issues] == ["misattributed_number"]
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "全部从尾号 1001 的活期账户转出，给李四共 3,866.04 元",
+        "李四 3,866.04 元，都是从 ****1001 的账户转出的",
+    ],
+)
+def test_own_account_tail_written_before_the_word_account(reply: str) -> None:
+    """ "尾号 1001 的活期账户"：本人账户尾号写在前面同样不是李四的金额（全量评测 DeepSeek L05）。"""
+    ev = _lisi_year()
+    ev.add_text("活期账户 ****1001")
+    assert check_reply(reply, ev, success_allowed=False) == []
+
+
+def test_dash_after_the_total_count_splits_like_a_colon() -> None:
+    ev = Evidence()
+    ev.add_data(
+        {
+            "total": "16586.90",
+            "count": 15,
+            "groups": [{"merchant_category": "理财", "total": "10000.00", "count": 1}],
+        }
+    )
+    reply = "本月共支出 16,586.90 元，15 笔——理财 10,000.00 元"
+    assert check_reply(reply, ev, success_allowed=False) == []
+
+
+@pytest.mark.parametrize("number", ["96110", "110", "12381"])
+def test_public_service_numbers_are_citable(number: str) -> None:
+    from aurix_agent.compose.grounding import SERVICE_NUMBERS
+
+    ev = Evidence()
+    ev.add_text(" ".join(SERVICE_NUMBERS))
+    reply = f"请不要转账，可以拨打 {number} 核实。"
+    assert check_reply(reply, ev, success_allowed=False) == []
+
+
 def test_list_colon_splits_the_total_count_from_the_first_item() -> None:
     """ "共 15 笔：理财 10,000.00 元"：15 是总笔数，不是理财的笔数。"""
     ev = Evidence()
