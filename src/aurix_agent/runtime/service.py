@@ -9,7 +9,10 @@
   事件轮询才能把等澜台确认中心处理的计划推进下去。令牌不落盘，重启后要重新授权接入；
 - 用户级安全状态与工单在 `DATA_DIR/guard.sqlite3`（`policy/user_guard.py`）：锁定、反诈挂起、
   拦截类禁令按用户生效，换会话编号也绕不开；每轮对话前登记当前授权，满足出口条件时解锁，
-  解锁后对话换一个新的内部会话编号。
+  解锁后对话换一个新的内部会话编号；
+- 长期记忆 `DATA_DIR/memory.sqlite3`、定时提醒与 AA 跟踪 `DATA_DIR/triggers.sqlite3`：按用户，
+  跨会话共享（S7）。事件轮询时同时跑一轮提醒引擎（`triggers/engine.py`），新的主动消息进入
+  用户级出口 `outbox`（`GET /outbox` 取走）。引擎只调用只读接口：到点只提醒，不办理。
 """
 
 from __future__ import annotations
@@ -28,17 +31,21 @@ from aurix_agent.confirm_client import ConfirmClient
 from aurix_agent.graph import Session
 from aurix_agent.graph.persist import SessionStore
 from aurix_agent.llm import LLMClient, LLMError, create_guard_client, create_llm_client
+from aurix_agent.memory import MemoryStore
 from aurix_agent.policy.user_guard import UserGuardStore
 from aurix_agent.refs import RefVault, new_key
 from aurix_agent.reserve import ReservationLedger
 from aurix_agent.runtime.credentials import AgentCredential, CredentialStore
 from aurix_agent.screen import Screener
+from aurix_agent.triggers import Notice, TriggerStore
+from aurix_agent.triggers.engine import TriggerEngine
 from aurix_common.clock import BackendSyncedClock, Clock
 from aurix_common.config import RuntimeSettings
 
 log = logging.getLogger(__name__)
 
 MAX_SESSIONS = 50
+MAX_OUTBOX = 100  # 用户级主动消息最多积压的条数（取走即清空）
 
 
 class RuntimeNotReady(Exception):
@@ -83,6 +90,10 @@ class AgentRuntime:
         self.store = SessionStore(root / "sessions.sqlite3", key, clock)
         # 用户级安全状态与工单：与会话快照分开存，换用户时也不删
         self.guard = UserGuardStore(root / "guard.sqlite3", clock)
+        self.memory = MemoryStore(clock, str(root / "memory.sqlite3"))
+        self.triggers = TriggerStore(clock, str(root / "triggers.sqlite3"))
+        self.outbox: list[dict[str, Any]] = []  # 用户级主动消息（提醒、异常、缺口）
+        self._engine: TriggerEngine | None = None
         self.confirm = ConfirmClient(
             settings.executor_url,
             credentials,
@@ -101,7 +112,11 @@ class AgentRuntime:
             await s.bank.aclose()
         await self.confirm.aclose()
         await self.screener.aclose()
+        if self._engine is not None:
+            await self._engine.bank.aclose()
         self.ledger.close()
+        self.memory.close()
+        self.triggers.close()
         self.store.close()
         self.guard.close()
 
@@ -148,8 +163,11 @@ class AgentRuntime:
     def _switch_user(self, cred: AgentCredential) -> None:
         if self._user_id != cred.user_id:
             # 换了用户：旧用户的会话状态一律不能再用（落盘的也删掉）
+            # 主动消息出口清空；长期记忆与提醒按用户保存，不删（换回来时还在）
             self.sessions.clear()
             self.store.delete_other_users(cred.user_id)
+            self.outbox.clear()
+            self._engine = None
             self._user_id = cred.user_id
 
     def _open_session(self, session_id: str, user_id: str) -> Session:
@@ -219,6 +237,8 @@ class AgentRuntime:
             store=self.store,
             guard=self.guard,
             grant_id=self._current_grant,
+            memory=self.memory,
+            triggers=self.triggers,
         )
 
     def _current_grant(self) -> str | None:
@@ -238,6 +258,50 @@ class AgentRuntime:
                 await s.sync_events()
             except Exception:  # 轮询失败不能拖垮服务，下一轮再试
                 log.exception("事件同步失败")
+        try:
+            await self.engine(cred).tick()
+        except Exception:  # 提醒引擎出错同样不能拖垮服务
+            log.exception("提醒引擎运行失败")
+
+    def engine(self, cred: AgentCredential) -> TriggerEngine:
+        """当前用户的提醒引擎（自己的 BankClient，只调用只读接口）。"""
+        self._switch_user(cred)
+        if self._engine is None:
+            bank = BankClient(
+                self.settings.bank_base_url,
+                cred.agent_token,
+                timeout_seconds=self.settings.bank_timeout_seconds,
+                retry=RetryPolicy(
+                    rate_limit_max_wait_seconds=self.settings.bank_rate_limit_max_wait_seconds
+                ),
+                transport=self._bank_transport,
+            )
+            sync = (
+                bank.clock_sync(self.clock) if isinstance(self.clock, BackendSyncedClock) else None
+            )
+            self._engine = TriggerEngine(
+                cred.user_id,
+                bank=bank,
+                clock=self.clock,
+                memory=self.memory,
+                triggers=self.triggers,
+                ledger=self.ledger,
+                audit=self.audit,
+                deliver=self._deliver,
+                clock_sync=sync.ensure_fresh if sync is not None else None,
+            )
+        self._engine.bank.set_token(cred.agent_token)
+        return self._engine
+
+    def _deliver(self, notice: Notice) -> None:
+        self.outbox.append(
+            {"kind": notice.kind, "text": notice.text, "options": list(notice.options)}
+        )
+        del self.outbox[:-MAX_OUTBOX]
+
+    def take_outbox(self) -> list[dict[str, Any]]:
+        out, self.outbox = self.outbox, []
+        return out
 
     def anchor(self) -> dict[str, Any]:
         return {

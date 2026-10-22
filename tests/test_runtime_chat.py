@@ -118,6 +118,9 @@ def test_cli_adapter_round_trip() -> None:
     from aurix_agent import cli
 
     def runtime(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/outbox":  # 用户级主动消息：提醒文字 + 快捷回复
+            notice = {"kind": "txn_anomaly", "text": "异常交易提醒", "options": ["冻结卡片"]}
+            return httpx.Response(200, json={"messages": [notice]})
         if request.url.path.endswith("/outbox"):
             return httpx.Response(200, json={"messages": ["计划已完成"]})
         return httpx.Response(200, json={"reply": "好的", "options": ["李四", "王五"]})
@@ -128,4 +131,5 @@ def test_cli_adapter_round_trip() -> None:
         assert cli.run(http, "cli", read=lambda _: next(inputs), out=printed.append) == 0
     assert "Aurix：好的" in printed and "  [2] 王五" in printed
     assert "Aurix（提醒）：计划已完成" in printed
+    assert "Aurix（提醒）：异常交易提醒" in printed and "  [1] 冻结卡片" in printed
     assert cli.CHAT_TIMEOUT_SECONDS > 300  # 要能等到用户在确认框里操作完

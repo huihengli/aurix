@@ -30,11 +30,17 @@ def _print_reply(body: dict[str, Any], out: Out) -> None:
 def _outbox(http: httpx.Client, session: str, out: Out) -> None:
     try:
         r = http.get(f"/sessions/{session}/outbox")
+        u = http.get("/outbox")
     except httpx.HTTPError:
         return
     if r.status_code == 200:
         for msg in r.json().get("messages", []):
             out(f"Aurix（提醒）：{msg}")
+    if u.status_code == 200:
+        for msg in u.json().get("messages", []):
+            out(f"Aurix（提醒）：{msg.get('text', '')}")
+            for i, option in enumerate(msg.get("options") or [], start=1):
+                out(f"  [{i}] {option}")
 
 
 def run(

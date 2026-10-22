@@ -291,3 +291,36 @@ def find_anomalies(rows: Sequence[Txn], *, start: date, end: date) -> dict[str, 
 
 def _total_amounts(values: Iterable[Decimal]) -> Decimal:
     return sum(values, Decimal("0"))
+
+
+def anomaly_reasons(t: Txn, earlier: Sequence[Txn]) -> list[str]:
+    """一笔消费命中的异常规则（S7 实时提醒用，与 `find_anomalies` 同一口径）。
+
+    `earlier` 是这笔之前的流水（至少带前 90 天）；夜间同样只作辅助信号，单独出现不算异常。
+    """
+    if not _consumption(t):
+        return []
+    history = sorted(
+        (x for x in earlier if _consumption(x) and x.occurred_at < t.occurred_at and x.id != t.id),
+        key=lambda x: x.occurred_at,
+    )
+    reasons: list[str] = []
+    if _overseas(t):
+        reasons.append("境外商户")
+    lookback = t.day - timedelta(days=LOOKBACK_DAYS)
+    prior = [x.amount for x in history if lookback <= x.day < t.day]
+    if len(prior) >= MIN_HISTORY:
+        mean = _total_amounts(prior) / len(prior)
+        if t.amount >= LARGE_FLOOR and t.amount > mean * LARGE_MULTIPLE:
+            reasons.append(
+                f"大额：超过此前 {LOOKBACK_DAYS} 天消费均值的 {LARGE_MULTIPLE} 倍"
+                f"（均值 {money(mean)} 元）"
+            )
+    first_day = min((x.day for x in earlier), default=t.day)
+    enough_history = (t.day - first_day).days >= NEW_MERCHANT_HISTORY_DAYS
+    new_merchant = all(x.counterparty != t.counterparty for x in history)
+    if new_merchant and enough_history and (reasons or t.amount >= LARGE_FLOOR):
+        reasons.append("首次在该商户消费")
+    if reasons and t.hour in NIGHT_HOURS:
+        reasons.insert(0, f"夜间交易（{t.occurred_at[11:16]}）")
+    return reasons

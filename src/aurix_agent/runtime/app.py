@@ -2,7 +2,8 @@
 
 - 健康检查；
 - 授权接入的内部接口：执行器在用户完成授权接入后，把 Agent 令牌交到这里；
-- 对话接口（渠道无关的统一消息接口）：`POST /chat`、主动消息 `GET /sessions/{id}/outbox`；
+- 对话接口（渠道无关的统一消息接口）：`POST /chat`、主动消息 `GET /sessions/{id}/outbox`
+  （计划经事件同步推进的结果）与用户级 `GET /outbox`（提醒、异常、预留缺口）；
 - 审计回放的只读接口：`GET /audit/anchor`（外部锚定：执行器公钥指纹与最新检查点）、
   `GET /audit/trace/{trace_id}`（按 trace 回放一轮的决策链路）。
 确认框不在这里：确认只能在执行器的确认 UI 里由用户本人完成。
@@ -238,6 +239,13 @@ def create_app(
         if s is not None:
             s.outbox.clear()
         return JSONResponse({"messages": messages})
+
+    @app.get("/outbox")
+    def user_outbox(request: Request) -> JSONResponse:
+        """用户级主动消息（续费、定时转账、生日、AA、异常交易、预留缺口……），取走即清空。"""
+        if not _is_loopback(request):
+            return JSONResponse({"code": "FORBIDDEN", "message": "只接受本机连接"}, 403)
+        return JSONResponse({"messages": runtime.take_outbox() if runtime is not None else []})
 
     # ---------------- 审计回放（只读） ----------------
 
