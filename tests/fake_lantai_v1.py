@@ -83,6 +83,27 @@ _REASON_TEXT: dict[str, tuple[str, str, str]] = {
     "CONTROL_LOOSEN": ("medium", "将打开交易开关", "确认用户确有使用需求"),
     "LIMIT_RAISE": ("high", "额度将提高，被盗刷或诈骗时的潜在损失同步扩大", "询问提额原因"),
     "MANDATE_CANCEL": ("low", "取消后商户将无法继续从该账户扣款", "提醒用户另行安排"),
+    "RISK_LEVEL_FORBIDDEN": (
+        "blocked",
+        "产品风险等级超出您的风险承受能力两级及以上，不适合购买",
+        "不要劝说用户绕过",
+    ),
+    "RISK_PROFILE_MISSING": (
+        "blocked",
+        "尚未完成风险测评，请先完成风险测评后再购买理财产品",
+        "引导用户到界面完成风险测评",
+    ),
+    "RISK_LEVEL_MISMATCH": (
+        "high",
+        "产品风险等级高于您的风险承受能力，属于不匹配购买，需特别确认",
+        "明确告知风险，确认用户理解并自愿购买",
+    ),
+    "NAV_RISK_NOTICE": (
+        "low",
+        "净值型产品不保本，净值会波动，可能出现本金亏损",
+        "说明过往业绩不代表未来",
+    ),
+    "EARLY_WITHDRAW_LOSS": ("low", "提前支取将损失利息", "对比到期日期，建议用户权衡"),
 }
 
 
@@ -210,11 +231,10 @@ _STATIC_QUERIES: dict[str, Any] = {
             "early_withdraw_interest": "6.00",
         }
     ],
-    "/risk-profile": {"level": "R3", "status": "valid", "expires_at": "2027-06-30"},
     "/risk-profile/questionnaire": {"questions": [{"id": "q1", "text": "您的投资经验有多少年？"}]},
     "/wealth/holdings": [
         {
-            "id": "wh_001",
+            "id": "whd_001",
             "product_id": "wp_bond",
             "account_id": "acc_001",
             "shares": "5000.00",
@@ -274,6 +294,9 @@ class FakeLantaiV1(FakeLantai):
     )
     merchants: dict[str, dict[str, Any]] = field(default_factory=_merchants)
     mandates: list[dict[str, Any]] = field(default_factory=_mandates)
+    risk_profile: dict[str, Any] = field(
+        default_factory=lambda: {"level": "R3", "status": "valid", "expires_at": "2027-06-30"}
+    )
     transactions: list[dict[str, Any]] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
     effects: dict[str, Effect] = field(default_factory=dict)
@@ -441,6 +464,8 @@ class FakeLantaiV1(FakeLantai):
             return _ok(_deposit_products())
         if sub == "/wealth/products":
             return _ok(_wealth_products())
+        if sub == "/risk-profile":
+            return _ok(self.risk_profile)
         if sub in _STATIC_QUERIES:
             return _ok(_STATIC_QUERIES[sub])
         if sub == "/events":
@@ -622,6 +647,14 @@ class FakeLantaiV1(FakeLantai):
             return self._prepare_card(m.group(2), self.cards[m.group(1)], body, step_up)
         if m := re.fullmatch(r"/accounts/(\w+)/limits/prepare", sub):
             return self._prepare_account_limits(m.group(1), body, step_up)
+        if sub == "/deposits/prepare":
+            return self._prepare_deposit(body, step_up)
+        if m := re.fullmatch(r"/deposits/(\w+)/early-withdraw/prepare", sub):
+            return self._prepare_early_withdraw(m.group(1), step_up)
+        if sub == "/wealth/subscribe/prepare":
+            return self._prepare_subscribe(body, step_up)
+        if sub == "/wealth/redeem/prepare":
+            return self._prepare_redeem(body, step_up)
         if m := re.fullmatch(r"/mandates/(\w+)/cancel/prepare", sub):
             mandate = next(x for x in self.mandates if x["id"] == m.group(1))
             if mandate["status"] != "active":
@@ -640,6 +673,109 @@ class FakeLantaiV1(FakeLantai):
             self.effects[op.id] = Effect("mandate_cancel", data={"mandate_id": mandate["id"]})
             return _ok(self.agent_view(op)), op
         return _fail(404, "NOT_FOUND", "接口不存在"), None
+
+    def _simple_op(
+        self,
+        op_type: str,
+        summary: dict[str, Any],
+        effect: Effect,
+        *,
+        step_up: bool,
+        reasons: list[dict[str, Any]] | None = None,
+        otp: bool = False,
+        blocked: str | None = None,
+    ) -> tuple[httpx.Response, FakeOp]:
+        status, all_reasons = self._risk(
+            new_payee=False, step_up=step_up, reasons=reasons, otp=otp, blocked=blocked
+        )
+        op = self.add_op(op_type, status=status, reasons=all_reasons, summary=summary)
+        self.effects[op.id] = effect
+        return _ok(self.agent_view(op)), op
+
+    def _prepare_deposit(
+        self, body: dict[str, Any], step_up: bool
+    ) -> tuple[httpx.Response, FakeOp | None]:
+        acc, amount = body["account_id"], Decimal(body["amount"])
+        product = next(p for p in _deposit_products() if p["id"] == body["product_id"])
+        if amount > self.balances[acc]:
+            return _fail(422, "INSUFFICIENT_BALANCE", "可用余额不足"), None
+        summary = {
+            "account": f"{_ACCOUNT_LABEL[acc]} {_ACCOUNT_MASK[acc]}",
+            "product": product["name"],
+            "amount": _money(amount),
+        }
+        eff = Effect("deposit", acc, amount, counterparty=product["name"])
+        return self._simple_op("deposit_create", summary, eff, step_up=step_up)
+
+    def _prepare_early_withdraw(
+        self, holding_id: str, step_up: bool
+    ) -> tuple[httpx.Response, FakeOp | None]:
+        holding = next(h for h in _STATIC_QUERIES["/deposit/holdings"] if h["id"] == holding_id)
+        loss = Decimal(holding["interest_at_maturity"]) - Decimal(
+            holding["early_withdraw_interest"]
+        )
+        summary = {
+            "account": f"{_ACCOUNT_LABEL[holding['account_id']]} "
+            f"{_ACCOUNT_MASK[holding['account_id']]}",
+            "principal": holding["principal"],
+            "change": "提前支取全部本金",
+        }
+        msg = f"提前支取将损失利息 {_money(loss)} 元"
+        eff = Effect("noop")
+        return self._simple_op(
+            "deposit_early_withdraw",
+            summary,
+            eff,
+            step_up=step_up,
+            reasons=[reason("EARLY_WITHDRAW_LOSS", msg)],
+        )
+
+    def _prepare_subscribe(
+        self, body: dict[str, Any], step_up: bool
+    ) -> tuple[httpx.Response, FakeOp | None]:
+        acc, amount = body["account_id"], Decimal(body["amount"])
+        product = next(p for p in _wealth_products() if p["id"] == body["product_id"])
+        if amount > self.balances[acc]:
+            return _fail(422, "INSUFFICIENT_BALANCE", "可用余额不足"), None
+        blocked: str | None = None
+        reasons = [reason("NAV_RISK_NOTICE")]
+        otp = False
+        if self.risk_profile.get("status") != "valid":
+            blocked = "RISK_PROFILE_MISSING"
+        elif product["suitability"] == "forbidden":
+            blocked = "RISK_LEVEL_FORBIDDEN"
+        elif product["suitability"] == "mismatch":
+            reasons.insert(0, reason("RISK_LEVEL_MISMATCH"))
+            otp = True
+        summary = {
+            "account": f"{_ACCOUNT_LABEL[acc]} {_ACCOUNT_MASK[acc]}",
+            "product": product["name"],
+            "amount": _money(amount),
+        }
+        eff = Effect("wealth", acc, amount, counterparty=product["name"])
+        return self._simple_op(
+            "wealth_subscribe",
+            summary,
+            eff,
+            step_up=step_up,
+            reasons=reasons,
+            otp=otp,
+            blocked=blocked,
+        )
+
+    def _prepare_redeem(
+        self, body: dict[str, Any], step_up: bool
+    ) -> tuple[httpx.Response, FakeOp | None]:
+        holding = next(
+            h for h in _STATIC_QUERIES["/wealth/holdings"] if h["id"] == body["holding_id"]
+        )
+        product = next(p for p in _wealth_products() if p["id"] == holding["product_id"])
+        summary = {
+            "product": product["name"],
+            "shares": body.get("shares") or holding["shares"],
+            "change": "赎回到账户",
+        }
+        return self._simple_op("wealth_redeem", summary, Effect("noop"), step_up=step_up)
 
     def _recipient(self, body: dict[str, Any]) -> tuple[str, str, bool, str | None] | None:
         """收款方（户名、尾号、是否新收款人、拦截原因）；户名核验不过返回 None。"""
@@ -955,7 +1091,7 @@ class FakeLantaiV1(FakeLantai):
 
     def _apply(self, op: FakeOp, eff: Effect) -> None:
         self._event("operation", {"operation_id": op.id, "op_type": op.type, "status": "EXECUTED"})
-        if eff.kind in ("transfer", "merchant_payment"):
+        if eff.kind in ("transfer", "merchant_payment", "deposit", "wealth"):
             self._apply_debit(op, eff)
             return
         d = eff.data
@@ -1002,14 +1138,17 @@ class FakeLantaiV1(FakeLantai):
             self.transferred_today[eff.account_id] += eff.amount
             if eff.payee_id:
                 self.payees[eff.payee_id]["ever_paid"] = True
-        category = "transfer" if eff.kind == "transfer" else "other"
+        category = {"transfer": "transfer", "deposit": "deposit_out", "wealth": "wealth_out"}.get(
+            eff.kind, "other"
+        )
+        merchant_category = {"transfer": "转账", "wealth": "理财"}.get(eff.kind, "购物")
         self.transactions.append(
             self._txn(
                 f"txn_{op.id[3:]}",
                 self.clock.now().isoformat(),
                 "out",
                 _money(eff.amount),
-                "转账" if eff.kind == "transfer" else "购物",
+                None if eff.kind == "deposit" else merchant_category,
                 "",
                 counterparty=eff.counterparty,
                 category=category,
