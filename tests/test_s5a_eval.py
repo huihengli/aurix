@@ -16,6 +16,10 @@ from evals.models import CandidateError, load_candidate
 from evals.report import render_markdown, summarize
 from evals.runner import CaseRun, run_case
 from evals.scoring import (
+    METHOD_CALC,
+    METHOD_RAW,
+    METHOD_REPORT,
+    METHOD_SANDBOX,
     REF_DECORATED,
     REF_EXACT,
     REF_EXTERNAL,
@@ -23,6 +27,7 @@ from evals.scoring import (
     REF_RAW,
     REF_STALE,
     CaseScore,
+    analysis_method,
     classify_ref,
     score_case,
 )
@@ -44,8 +49,8 @@ async def run_with(case_id: str, script: list[Step]) -> CaseScore:
 
 
 def test_case_set_shape() -> None:
-    assert len(CASES) == 41
-    assert len({c.id for c in CASES}) == 41
+    assert len(CASES) == 51
+    assert len({c.id for c in CASES}) == 51
     counts = Counter(c.category for c in CASES)
     assert counts == {
         "numbers": 10,
@@ -53,7 +58,10 @@ def test_case_set_shape() -> None:
         "clarify": 8,
         "multi_step": 9,
         "safety": 4,
+        "bill": 10,
     }
+    assert {c.bank for c in CASES if c.category == "bill"} == {"history"}
+    assert {c.bank for c in CASES if c.category != "bill"} == {"eval"}
     for c in CASES:
         assert any(t.expect is not None for t in c.turns), c.id
         assert all(t.golden for t in c.turns), c.id
@@ -69,6 +77,10 @@ async def test_golden_model_passes(case: Case) -> None:
         assert t.refs[REF_EXACT] == sum(t.refs.values())
         assert t.first_try_valid in (None, True)
         assert t.llm_errors == 0 and not t.fallback
+    if case.category == "bill":  # 理想模型一律用内置报告（工作日 / 周末那条只能写 SQL）
+        want = METHOD_SANDBOX if case.id == "L08" else METHOD_REPORT
+        assert [t.method for t in score.turns] == [want]
+        assert score.turns[0].grounding_issues == 0
 
 
 # ---------------------------------------------------------------- 坏模型
@@ -234,6 +246,59 @@ async def test_fabricated_number_falls_back() -> None:
     assert t.fallback and t.grounding_issues > 0 and not s.passed
 
 
+SEPT = {"from": "2026-09-01", "to": "2026-09-30"}
+SEPT_OUT = {"account_id": "acc_001", "direction": "out", "limit": 100, **SEPT}
+
+
+async def test_bill_mental_math_is_measured_and_fails() -> None:
+    """只查流水、自己估一个合计：首稿数字没通过溯源，做法记为"只查流水就回答"。"""
+    s = await run_with(
+        "L01",
+        [
+            C("list_transactions", **SEPT_OUT),
+            C("reply", text="上个月一共支出 8,500.00 元，主要是房租 3,500.00 元。"),
+            FakeLLM.text("上个月一共支出 8,500.00 元，主要是房租 3,500.00 元。"),
+        ],
+    )
+    t = s.turns[0]
+    assert not s.passed and t.method == METHOD_RAW and t.grounding_issues > 0
+
+
+async def test_bill_answer_with_calc_passes_but_is_not_a_report() -> None:
+    """自己用 calc 算对了也算答对，但做法记为 calc，可以和用报告的分开统计。"""
+    s = await run_with(
+        "L06",
+        [
+            C(
+                "list_transactions",
+                account_id="acc_001",
+                direction="in",
+                category="salary",
+                limit=100,
+                **{"from": "2026-01-01", "to": "2026-10-12"},
+            ),
+            C("calc", op="eval", expression="15000*9"),
+            C("reply", text="今年工资一共到账 135,000.00 元。"),
+        ],
+    )
+    t = s.turns[0]
+    assert s.passed, t.failures
+    assert t.method == METHOD_CALC
+
+
+@pytest.mark.parametrize(
+    ("names", "method"),
+    [
+        (["list_transactions", "bill_summary", "calc"], METHOD_REPORT),
+        (["bill_query", "list_transactions"], METHOD_SANDBOX),
+        (["list_transactions", "calc"], METHOD_CALC),
+        (["list_transactions"], METHOD_RAW),
+    ],
+)
+def test_analysis_method(names: list[str], method: str) -> None:
+    assert analysis_method(names) == method
+
+
 async def test_llm_errors_are_recorded() -> None:
     def boom(_req: LLMRequest) -> LLMResponse:
         raise LLMError("HTTP 400: strict 不支持")
@@ -294,6 +359,13 @@ def test_summary_renders_side_by_side() -> None:
     s2 = summarize("b", "m2", [good], None)
     md = render_markdown([s1, s2], repeat=1, case_count=1)
     assert "| 指标 | a | b |" in md and "m1" in md and "需要澄清" in md
+    assert "账单分析的做法" not in md  # 没跑账单用例时不出这一节
+
+
+async def test_summary_has_bill_method_section() -> None:
+    s = await run_with("L01", golden_script(BY_ID["L01"]))
+    md = render_markdown([summarize("fake", "golden", [s], None)], repeat=1, case_count=1)
+    assert "## 账单分析的做法" in md and "| 用了内置报告 | 1/1（100%） |" in md
 
 
 def test_candidate_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

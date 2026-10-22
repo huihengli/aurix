@@ -139,3 +139,16 @@ async def test_analyst_validates_arguments() -> None:
     with pytest.raises(AnalysisError) as e:
         await an.run("bill_summary", bad, today=TODAY, fetch=fetch)
     assert e.value.code == "DATE_INVALID"
+
+
+def test_transfers_and_wealth_tagged_as_other_are_not_consumption() -> None:
+    """有的流水类别不细：转账、理财申购也记成 other，按商户品类再排除，不当成大额消费。"""
+    b = _bank()
+    for i, (mc, amount) in enumerate((("转账", "9000.00"), ("理财", "10000.00"))):
+        b.transactions.append(
+            b._txn(
+                f"txn_x{i}", "2026-10-05T10:00:00+01:00", "out", amount, mc, "", counterparty="X"
+            )
+        )
+    a = find_anomalies(_rows(b), start=date(2026, 10, 1), end=TODAY)
+    assert a["items"] == []

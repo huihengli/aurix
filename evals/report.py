@@ -13,7 +13,18 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
-from evals.scoring import REF_EXACT, REF_KINDS, REF_PLACEHOLDER, CaseScore, TurnScore
+from evals.scoring import (
+    METHOD_CALC,
+    METHOD_NONE,
+    METHOD_RAW,
+    METHOD_REPORT,
+    METHOD_SANDBOX,
+    REF_EXACT,
+    REF_KINDS,
+    REF_PLACEHOLDER,
+    CaseScore,
+    TurnScore,
+)
 from evals.spec import CATEGORY_LABELS
 
 
@@ -50,6 +61,13 @@ class Summary:
     call_seconds: list[float] = field(default_factory=list)
     turn_seconds: list[float] = field(default_factory=list)
     cost: Decimal | None = None
+    # 账单分析用例（category=bill）的计分轮次：做法与数字溯源
+    bill_turns: int = 0
+    bill_passed: int = 0
+    bill_methods: Counter[str] = field(default_factory=Counter)
+    bill_sandbox: int = 0
+    bill_grounding_turns: int = 0
+    bill_fallbacks: int = 0
     failures: list[tuple[str, int, int, list[str]]] = field(default_factory=list)
 
     # ---------------- 派生指标
@@ -127,6 +145,13 @@ def _add_turn(s: Summary, t: TurnScore, cs: CaseScore) -> None:
     elif "ask" not in expect.all_kinds:
         s.non_ask_turns += 1
         s.over_asked += t.over_asked
+    if cs.run.case.category == "bill":
+        s.bill_turns += 1
+        s.bill_passed += t.passed
+        s.bill_methods[t.method] += 1
+        s.bill_sandbox += t.used_sandbox
+        s.bill_grounding_turns += t.grounding_issues > 0
+        s.bill_fallbacks += t.fallback
     if t.failures:
         s.failures.append((cs.run.case.id, cs.run.repeat, t.turn, t.failures))
 
@@ -199,6 +224,25 @@ def metric_rows(sums: Sequence[Summary]) -> list[tuple[str, list[str]]]:
     return rows
 
 
+def bill_rows(sums: Sequence[Summary]) -> list[tuple[str, list[str]]]:
+    """账单分析的做法：模型是否优先用内置报告，而不是自己数、自己加。"""
+
+    def method(key: str) -> list[str]:
+        return [_frac(s.bill_methods[key], s.bill_turns) for s in sums]
+
+    return [
+        ("答对（轮）", [_frac(s.bill_passed, s.bill_turns) for s in sums]),
+        ("用了内置报告", method(METHOD_REPORT)),
+        ("没用报告，写 SQL 查", method(METHOD_SANDBOX)),
+        ("没用报告，查流水后 calc", method(METHOD_CALC)),
+        ("只查流水就回答（心算）", method(METHOD_RAW)),
+        ("没查流水", method(METHOD_NONE)),
+        ("用过 SQL 沙箱（含与报告同用）", [_frac(s.bill_sandbox, s.bill_turns) for s in sums]),
+        ("首稿数字没通过溯源（轮）", [_frac(s.bill_grounding_turns, s.bill_turns) for s in sums]),
+        ("落到兜底文案（轮）", [str(s.bill_fallbacks) for s in sums]),
+    ]
+
+
 def render_markdown(sums: Sequence[Summary], *, repeat: int, case_count: int) -> str:
     names = [s.candidate for s in sums]
     lines = [
@@ -218,6 +262,10 @@ def render_markdown(sums: Sequence[Summary], *, repeat: int, case_count: int) ->
     for cat, label in CATEGORY_LABELS.items():
         cells = [_frac(s.category_passed[cat], s.category_runs[cat]) for s in sums]
         lines.append(f"| {label} | " + " | ".join(cells) + " |")
+    if any(s.bill_turns for s in sums):
+        lines += ["", "## 账单分析的做法", "", "| 指标 | " + " | ".join(names) + " |"]
+        lines.append("|---|" + "---|" * len(names))
+        lines += [f"| {k} | " + " | ".join(v) + " |" for k, v in bill_rows(sums)]
     lines += ["", "## 计划被退回的原因码", ""]
     for s in sums:
         codes = "、".join(f"{c} ×{k}" for c, k in s.issue_codes.most_common()) or "无"

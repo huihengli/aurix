@@ -22,7 +22,7 @@ def _amount(base: str, step: int) -> str:
     return f"{Decimal(base) + Decimal(step % 97) + Decimal(step % 7) / 10:.2f}"
 
 
-def _history(txn: Any) -> list[dict[str, Any]]:
+def history_rows(txn: Any) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
 
     def add(
@@ -177,7 +177,7 @@ def _history(txn: Any) -> list[dict[str, Any]]:
 class ScenarioLantai(FakeLantaiV1):
     def __post_init__(self) -> None:
         super().__post_init__()
-        self.transactions = _history(self._txn) + self.transactions
+        self.transactions = history_rows(self._txn) + self.transactions
 
     def add_payee(self, pid: str, name: str, account_no: str, *, ever_paid: bool = True) -> None:
         """测试脚本造数据（如重名收款人）：相当于用户之前在银行里保存过。"""

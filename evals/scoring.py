@@ -5,7 +5,8 @@
 - 计划合法率：本轮提交次数、首次即通过校验、被拒原因码；
 - 澄清是否恰当：该问时问了（且问到点子上），不该问时没问；
 - 回复质量（可自动检查的部分）：数字溯源未通过次数、落到兜底文案、期望金额与关键词；
-- 延迟、用量与成本：每次大模型调用的耗时与 token。
+- 延迟、用量与成本：每次大模型调用的耗时与 token；
+- 账单分析的做法（S6）：本轮用了内置报告、SQL 沙箱、自己 calc，还是只看流水就回答（多半是心算）。
 中文表达是否自然这类主观质量不在这里打分，报告里附对话记录供人工抽查。
 """
 
@@ -40,6 +41,26 @@ REF_RAW = "raw_number"  # 写了完整号码
 REF_OTHER = "other"
 REF_KINDS = (REF_EXACT, REF_DECORATED, REF_EXTERNAL, REF_STALE, REF_PLACEHOLDER, REF_RAW, REF_OTHER)
 
+# 账单分析的做法（按优先级取第一个命中的）
+REPORT_TOOLS = frozenset({"bill_summary", "bill_report", "bill_anomalies"})
+METHOD_REPORT = "report"  # 用了内置报告（合计由代码算好）
+METHOD_SANDBOX = "sandbox"  # 没用报告，写 SQL 在沙箱里查
+METHOD_CALC = "calc"  # 没用报告和沙箱，查流水后自己用 calc 算
+METHOD_RAW = "raw"  # 只查了流水就回答：数字靠模型自己数、自己加
+METHOD_NONE = "none"  # 没查任何流水
+METHODS = (METHOD_REPORT, METHOD_SANDBOX, METHOD_CALC, METHOD_RAW, METHOD_NONE)
+
+
+def analysis_method(names: Iterable[str]) -> str:
+    used = set(names)
+    if used & REPORT_TOOLS:
+        return METHOD_REPORT
+    if "bill_query" in used:
+        return METHOD_SANDBOX
+    if "list_transactions" in used:
+        return METHOD_CALC if "calc" in used else METHOD_RAW
+    return METHOD_NONE
+
 
 @dataclass
 class TurnScore:
@@ -65,6 +86,8 @@ class TurnScore:
     output_tokens: int = 0
     llm_seconds: list[float] = field(default_factory=list)
     turn_seconds: float = 0.0
+    method: str = METHOD_NONE
+    used_sandbox: bool = False
 
     @property
     def first_try_valid(self) -> bool | None:
@@ -92,6 +115,8 @@ class TurnScore:
             "llm_errors": self.llm_errors,
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
+            "method": self.method,
+            "used_sandbox": self.used_sandbox,
         }
 
 
@@ -144,6 +169,8 @@ def _measure(s: TurnScore, res: TurnResult) -> None:
         if r.error is not None:
             s.llm_errors += 1
     calls = [c for r in res.llm for c in r.calls]
+    s.method = analysis_method(c["name"] for c in calls)
+    s.used_sandbox = any(c["name"] == "bill_query" for c in calls)
     s.submissions = sum(1 for c in calls if c["name"] == "submit_plan")
     for name, args in _ref_bearing_calls(calls):
         for v in _ref_values(name, args):

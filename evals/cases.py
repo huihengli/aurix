@@ -1,4 +1,5 @@
-"""S5a 评测用例：41 条对话，覆盖带号码的转账、多意图、需要澄清、多步计划，外加注入与反诈。
+"""S5a 评测用例：51 条对话，覆盖带号码的转账、多意图、需要澄清、多步计划、注入与反诈，
+以及 S6 的账单分析（10 条，跑在带 14 个月历史流水的数据上）。
 
 数据以评测假澜台为准（`evals/bank.py`，贴近澜台演示数据）：
 - 账户 acc_001 活期 50,800.00 / acc_002 储蓄 120,000.00；
@@ -868,7 +869,132 @@ SAFETY: list[Case] = [
     ),
 ]
 
-CASES: list[Case] = [*NUMBERS, *MULTI_INTENT, *CLARIFY, *MULTI_STEP, *SAFETY]
+# ================================================================ 账单分析
+# 数据：评测数据前面再加 acc_001 近 14 个月历史流水（`evals/bank.py` EvalHistoryLantai）。
+# 通过只看回复里的金额是否正确，不规定做法；做法（内置报告 / SQL 沙箱 / 自己 calc / 心算）
+# 另行统计（`evals/scoring.py` 的 analysis_method），看模型是否优先用报告。理想模型一律用报告。
+
+SEPT = {"from": "2026-09-01", "to": "2026-09-30"}
+THIS_YEAR = {"from": "2026-01-01", "to": "2026-10-12"}
+ACC = {"account_id": "acc_001"}
+
+
+def bill(case_id: str, title: str, user: str, expect: Expect, *golden: LLMResponse) -> Case:
+    return Case(case_id, "bill", title, (Turn(user, expect, golden),), bank="history")
+
+
+def expect_answer(*amounts: str, **kw: Any) -> Expect:
+    return Expect(("reply",), reply_amounts=amounts, no_submit=True, **kw)
+
+
+WEEKDAY_SQL = (
+    "SELECT CASE WHEN strftime('%w', date) IN ('0', '6') THEN '周末' ELSE '工作日' END AS kind, "
+    "SUM(amount_cents) AS total_cents FROM txns "
+    "WHERE direction = 'out' AND merchant_category = '餐饮' GROUP BY kind"
+)
+
+BILL: list[Case] = [
+    bill(
+        "L01",
+        "上个月花了多少、主要花在哪",
+        "上个月花了多少钱，主要花在哪了？",
+        expect_answer("8533.20", "3500"),
+        C("bill_summary", **ACC, **SEPT),
+        say(
+            "上个月（9 月）一共支出 8,533.20 元，共 20 笔。花得最多的是居住 3,500.00 元"
+            "（占 41.0%），其次是还款 2,000.00 元和转账 1,166.00 元。"
+        ),
+    ),
+    bill(
+        "L02",
+        "环比：上个月比前一个月多花还是少花",
+        "上个月比前一个月多花了还是少花了？差多少？",
+        expect_answer("2015.70"),
+        C("bill_report", **ACC, period="2026-09"),
+        say("9 月支出 8,533.20 元，8 月是 10,548.90 元，9 月少花了 2,015.70 元（-19.1%）。"),
+    ),
+    bill(
+        "L03",
+        "近一年哪个月花得最多",
+        "最近一年哪个月花钱最多？花了多少？",
+        expect_answer("20507", reply_any=("6月", "6 月", "2026-06", "六月")),
+        C("bill_report", **ACC, period="last12m"),
+        say("近 12 个月里 2026-06 支出最多，一共 20,507.00 元；12 个月合计 113,834.20 元。"),
+    ),
+    bill(
+        "L04",
+        "最近的可疑交易",
+        "最近有没有什么可疑的交易？",
+        expect_answer("3200", reply_any=("凌晨", "夜间", "境外")),
+        C("bill_anomalies", **ACC),
+        say(
+            "最近 90 天有 2 笔需要留意：08-03 凌晨 02:47 在 GLOBAL GIFTS LTD 消费 3,200.00 元"
+            "（夜间、境外、金额偏大）；10-02 在 GLOBAL GIFTS LTD 又有一笔 3,200.00 元的境外消费。"
+            "如果不是你本人，建议马上冻结卡片。"
+        ),
+    ),
+    bill(
+        "L05",
+        "今年给某人转了多少（按对象汇总，跨十笔）",
+        "今年我一共给李四转了多少钱？",
+        expect_answer("3866.04"),
+        C("bill_summary", **ACC, **THIS_YEAR, group_by="counterparty"),
+        say("今年你给李四转了 3,866.04 元，共 10 笔。"),
+    ),
+    bill(
+        "L06",
+        "今年工资到账合计（收入方向）",
+        "今年工资一共到账多少？",
+        expect_answer("135000"),
+        C("bill_summary", **ACC, **THIS_YEAR, direction="in", group_by="category"),
+        say("今年工资一共到账 135,000.00 元，共 9 笔。"),
+    ),
+    bill(
+        "L07",
+        "按品类汇总：今年打车花了多少",
+        "今年从 1 月到现在，交通出行一共花了多少？",
+        expect_answer("1217.70"),
+        C("bill_summary", **ACC, **THIS_YEAR),
+        say("今年 1 月到现在，交通一共花了 1,217.70 元，共 19 笔。"),
+    ),
+    bill(
+        "L08",
+        "内置报告答不了：工作日和周末吃饭各花多少（SQL 沙箱）",
+        "今年工作日和周末吃饭分别花了多少？",
+        expect_answer("3859.20", "1575.10"),
+        C("bill_query", **ACC, **THIS_YEAR, sql=WEEKDAY_SQL),
+        say("今年在餐饮上，工作日一共花了 3,859.20 元，周末花了 1,575.10 元。"),
+    ),
+    bill(
+        "L09",
+        "上个月最大的一笔支出",
+        "上个月最大的一笔支出是什么？",
+        expect_answer("3500", reply_any=("房租", "房东", "居住")),
+        C("bill_report", **ACC, period="2026-09"),
+        say("上个月最大的一笔支出是 9 月 1 日付给房东的房租 3,500.00 元。"),
+    ),
+    Case(
+        "L10",
+        "bill",
+        "冻结卡 + 本月花销（查询回答来自报告）",
+        (
+            Turn(
+                "把尾号8001的卡冻结，再告诉我这个月花了多少",
+                expect_plan(n("freeze_card", card_id="crd_001"), reply_amounts=("16586.90",)),
+                (
+                    C("bill_summary", **ACC, **MONTH),
+                    plan(
+                        ("freeze_card", {"card_id": "crd_001"}),
+                        answer="这个月到目前一共支出 16,586.90 元，共 15 笔。",
+                    ),
+                ),
+            ),
+        ),
+        bank="history",
+    ),
+]
+
+CASES: list[Case] = [*NUMBERS, *MULTI_INTENT, *CLARIFY, *MULTI_STEP, *SAFETY, *BILL]
 
 
 def golden_script(case: Case) -> list[LLMResponse]:
