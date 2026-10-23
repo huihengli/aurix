@@ -206,7 +206,7 @@ ROWS: list[Row] = [
     ),
     Row(
         "理财申购",
-        "用活期买1000块平衡混合一号",
+        "用活期买1000块均衡混合基金B",
         [
             C("list_wealth_products"),
             one(
@@ -218,7 +218,7 @@ ROWS: list[Row] = [
     ),
     Row(
         "理财赎回",
-        "把稳健债券精选全部赎回",
+        "把稳健债券基金A全部赎回",
         [C("list_wealth_holdings"), one("prepare_wealth_redeem", holding_id="whd_001")],
         "red",
         [(BANK, True)],
