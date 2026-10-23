@@ -133,3 +133,32 @@ def test_cli_adapter_round_trip() -> None:
     assert "Aurix（提醒）：计划已完成" in printed
     assert "Aurix（提醒）：异常交易提醒" in printed and "  [1] 冻结卡片" in printed
     assert cli.CHAT_TIMEOUT_SECONDS > 300  # 要能等到用户在确认框里操作完
+
+
+def test_cli_shows_notices_without_waiting_for_input() -> None:
+    """用户停在输入提示时，后台线程照样把提醒取回来显示。"""
+    import threading
+
+    from aurix_agent import cli
+
+    notices = [{"kind": "schedule_transfer", "text": "定时提醒", "options": ["现在转账"]}]
+
+    def runtime(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/outbox":
+            return httpx.Response(200, json={"messages": notices[:1] and [notices.pop()]})
+        return httpx.Response(200, json={"messages": []})
+
+    printed: list[str] = []
+    got = threading.Event()
+
+    def out(line: str) -> None:
+        printed.append(line)
+        got.set()
+
+    stop = threading.Event()
+    with httpx.Client(base_url="http://runtime", transport=httpx.MockTransport(runtime)) as http:
+        t = cli.watch_outbox(http, "cli", out, stop, interval=0.01)
+        assert got.wait(5)
+        stop.set()
+        t.join(5)
+    assert printed[:2] == ["Aurix（提醒）：定时提醒", "  [1] 现在转账"]
