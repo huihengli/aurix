@@ -422,6 +422,8 @@ def test_when_and_for_each_checks() -> None:
         s.validate(n0, {**ok, "depends_on": [], "when": "$n0.available > 1"})
     )
     assert "FOR_EACH_INVALID" in codes(s.validate(transfer("n1", "400", for_each=[1, 2])))
+    # 严格模式下模型把不用的 for_each 填成 []、as 为 null：当作不批量执行，不退回
+    assert s.validate(transfer("n1", "400", for_each=[], **{"as": None})).ok
     assert "FOR_EACH_INVALID" in codes(
         s.validate(transfer("n1", "400", for_each=list(range(11)), **{"as": "i"}))
     )

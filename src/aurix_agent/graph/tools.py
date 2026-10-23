@@ -227,7 +227,9 @@ def _node_branch(tool: str, vault: RefVault, reservations: Iterable[str]) -> dic
         props["fund_from"] = {
             "type": ["string", "null"],
             "enum": [*rsv, None],
-            "description": "动用哪笔 Aurix 预留（必须来自 reserve_list）；不动用预留时为 null",
+            "description": (
+                "动用哪笔进行中的 Aurix 预留（见上下文或 reserve_list）；不动用预留时为 null"
+            ),
         }
     return {
         "type": "object",
