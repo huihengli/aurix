@@ -27,7 +27,12 @@ from typing import Any
 
 from aurix_agent.analysis.cache import Txn, TxnCache, parse_txn
 from aurix_agent.analysis.reports import LOOKBACK_DAYS, anomaly_reasons
-from aurix_agent.analysis.subscriptions import is_essential, mandate_amount, mandate_date
+from aurix_agent.analysis.subscriptions import (
+    is_essential,
+    mandate_amount,
+    mandate_date,
+    mandate_group,
+)
 from aurix_agent.audit import AuditEvent, AuditLog
 from aurix_agent.bank import BankClient, BankError
 from aurix_agent.ingress.guard import scan_external
@@ -211,9 +216,7 @@ class TriggerEngine:
         who = str(d.get("counterparty") or "")
         if amount is None or not who:
             return
-        for tracker, person in self.triggers.mark_paid(
-            self.user_id, who, amount, str(ev.get("occurred_at") or "")
-        ):
+        for tracker, person in self.triggers.mark_paid(self.user_id, who, amount, event_time(ev)):
             view = tracker.view()
             self.audit.append(
                 AuditEvent.TRIGGER,
@@ -391,7 +394,7 @@ class TriggerEngine:
                 f"🔔 续费提醒：{name}的代扣 {money(amount)} 元将于 {_md(d)}"
                 f"（{_day_word((d - today).days)}）扣款。"
             )
-            if is_essential(name, str(m.get("category") or "")):
+            if is_essential(name, mandate_group(m)):
                 text += "这是房租、还款这类必要扣款，请确保账户余额充足。"
             else:
                 text += f"如果不想续费，可以对我说「取消{name}的代扣」。"
@@ -446,15 +449,20 @@ class TriggerEngine:
         return f"{kind}（尾号{a['tail']}）" if a.get("tail") else kind
 
 
+def event_time(ev: Mapping[str, Any]) -> str:
+    """事件发生时间。真实澜台的事件用 `ts`（联调核实），流水编号在顶层 `ref_id`。"""
+    return str(ev.get("ts") or ev.get("occurred_at") or "")
+
+
 def _event_txn(ev: Mapping[str, Any], account: str) -> Txn | None:
     """把 `txn_out` 事件规整成一笔流水（事件不带流水编号时用事件编号）。"""
     d = ev.get("data")
     if not isinstance(d, Mapping):
         return None
     raw = {
-        "id": d.get("transaction_id") or f"evt_{ev.get('id')}",
+        "id": d.get("transaction_id") or ev.get("ref_id") or f"evt_{ev.get('id')}",
         "account_id": account,
-        "occurred_at": ev.get("occurred_at"),
+        "occurred_at": event_time(ev),
         "direction": "out",
         "category": d.get("category") or "other",
         "merchant_category": d.get("merchant_category"),

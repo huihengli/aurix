@@ -46,6 +46,11 @@ def mandate_date(m: Mapping[str, Any]) -> date | None:
     return None
 
 
+def mandate_group(m: Mapping[str, Any]) -> str:
+    """代扣协议的品类：真实澜台是 `merchant_category`（居住 / 还款 / 订阅，联调核实）。"""
+    return str(m.get("merchant_category") or m.get("category") or "")
+
+
 def mandate_amount(m: Mapping[str, Any]) -> Decimal | None:
     try:
         d = Decimal(str(m.get("amount")))
@@ -103,7 +108,7 @@ def find_subscriptions(
         hist = recurring.get(name, [])
         if hist:
             matched.add(name)
-        group = merchant_group(hist[-1]) if hist else str(m.get("category") or "")
+        group = merchant_group(hist[-1]) if hist else mandate_group(m)
         items.append(
             _item(
                 name=name,

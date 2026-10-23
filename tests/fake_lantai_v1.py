@@ -160,20 +160,20 @@ def _merchants() -> dict[str, dict[str, Any]]:
 
 def _mandates() -> list[dict[str, Any]]:
     rows = [
-        ("apy_001", "房东", "房租", "3500.00", "2026-11-01"),
-        ("apy_002", "信用卡中心", "信用卡还款", "2000.00", "2026-10-25"),
-        ("apy_003", "澜视频会员", "会员", "25.00", "2026-10-20"),
-        ("apy_004", "澜云盘", "会员", "9.00", "2026-10-18"),
-        ("apy_005", "澜音乐", "会员", "15.00", "2026-10-28"),
+        ("apy_001", "房东", "居住", "3500.00", "2026-11-01"),
+        ("apy_002", "信用卡中心", "还款", "2000.00", "2026-10-25"),
+        ("apy_003", "澜视频会员", "订阅", "25.00", "2026-10-20"),
+        ("apy_004", "澜云盘", "订阅", "9.00", "2026-10-18"),
+        ("apy_005", "澜音乐", "订阅", "15.00", "2026-10-28"),
     ]
     return [
         {
             "id": i,
             "merchant": m,
-            "category": c,
+            "merchant_category": c,
             "amount": a,
             "cycle": "monthly",
-            "next_charge_date": d,
+            "next_debit_date": d,  # 与真实澜台一致（S7 联调核实）
             "account_id": "acc_001",
             "status": "active",
         }
@@ -668,7 +668,7 @@ class FakeLantaiV1(FakeLantai):
                 "account": f"{_ACCOUNT_LABEL['acc_001']} {_ACCOUNT_MASK['acc_001']}",
                 "merchant": mandate["merchant"],
                 "amount": mandate["amount"],
-                "change": f"下次扣款日 {mandate['next_charge_date']} 起不再扣款",
+                "change": f"下次扣款日 {mandate['next_debit_date']} 起不再扣款",
             }
             op = self.add_op("mandate_cancel", status=status, reasons=reasons, summary=summary)
             self.effects[op.id] = Effect("mandate_cancel", data={"mandate_id": mandate["id"]})
@@ -1058,7 +1058,8 @@ class FakeLantaiV1(FakeLantai):
             {
                 "id": len(self.events) + 1,
                 "type": type_,
-                "occurred_at": self.clock.now().isoformat(),
+                "ts": self.clock.now().isoformat(),  # 与真实澜台一致：时间是 ts
+                "ref_id": data.pop("transaction_id", None),  # 流水编号在顶层 ref_id
                 "data": data,
             }
         )

@@ -1,7 +1,7 @@
 """S7 对本地澜台的联调（只读，不改数据）：提醒引擎依赖的几处接口格式。
 
 接口文档没有写死的两处在这里核实：
-- 代扣协议"下次扣款日"的字段名（`next_debit_date` 或演示数据里的 `next_charge_date`，
+- 代扣协议"下次扣款日"的字段名（已核实为 `next_debit_date`；旧演示数据的 `next_charge_date` 仍兼容，
   `analysis.subscriptions.mandate_date` 两种都认）；
 - 事件流首次接入时的起点（返回里有没有 `latest_id`，没有就翻到最后一页取 `next_after_id`）。
 另外用真实数据跑一遍订阅识别与提醒引擎的首轮：引擎只发 GET。加 `-rP` 可以看到打印内容：
@@ -88,3 +88,18 @@ async def test_engine_first_tick_is_read_only() -> None:
         clock.set(now + timedelta(minutes=1))
         await engine.tick()
     assert methods and set(methods) == {"GET"}, methods
+
+
+async def test_txn_event_shape_matches_the_engine(bank: BankClient) -> None:
+    """真实事件的时间在 `ts`、流水编号在顶层 `ref_id`：引擎据此还原一笔流水（实时异常提醒）。"""
+    from aurix_agent.triggers.engine import _event_txn, event_time
+
+    data = await call(bank, "get_events", {"after_id": 0, "limit": 200, "types": "txn_out"})
+    items = data["items"]
+    if not items:
+        return  # 新数据还没有扣款事件
+    ev = items[-1]
+    print("txn_out 事件：", ev)
+    assert event_time(ev)
+    t = _event_txn(ev, ev["data"]["account_id"])
+    assert t is not None and t.id == ev.get("ref_id")
