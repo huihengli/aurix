@@ -671,6 +671,7 @@ Aurix 可用 = 澜台 get_balance.available
 ### 18.7 测评
 - 测评只能由用户本人在澜台界面完成：Aurix 没有代答、提交测评的工具；`get_risk_questionnaire` 只用于说明测评内容。提示词要求不教用户怎么答题才能测出更高等级。
 - `risk_profile` 事件到达时提醒一次（`triggers/engine.py`），之后的申购按新测评判断。
+- 本会话上一次查到测评之后又发出过测评更新提醒时，系统提示的"当前状态"写明此前关于测评的结论已过时、先重新查询（`graph/context.py` `_profile_update_line`，依据 `WealthFacts.profile_seen_at`）；实测模型收到提醒后仍照着前几轮说"未测评"。
 
 ### 18.8 回复
 - 不允许承诺收益（§9 第 4g 条）：确定性词表 + 辅助模型 `unsafe_advice`。
