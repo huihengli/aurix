@@ -72,6 +72,7 @@ from aurix_agent.refs.resolver import REF_FIELDS, RefRepair, RefResolutionError,
 from aurix_agent.refs.vault import RefVault
 from aurix_agent.reserve.ledger import MAX_ACTIVE_PER_ACCOUNT, MAX_DAYS, ReservationLedger
 from aurix_agent.reserve.spend_check import SpendRequest, check_spends
+from aurix_agent.wealth.facts import WealthFacts
 from aurix_common.clock import Clock
 
 CENT = Decimal("0.01")
@@ -154,6 +155,7 @@ class PlanContext:
     card_accounts: Mapping[str, str] = field(default_factory=dict)  # card_id → account_id
     card_status: Mapping[str, str] = field(default_factory=dict)
     risk_profile_status: str | None = None
+    wealth: WealthFacts = field(default_factory=WealthFacts)  # 测评、产品、持仓（校验前刷新）
     reservation_ids_seen: set[str] = field(default_factory=set)  # 本会话 reserve_list 返回过的
     fraud_suspected: bool = False
     local: LocalFacts = field(default_factory=LocalFacts)  # 长期记忆与提醒的现状
@@ -553,6 +555,7 @@ def validate_plan(plan: Plan, ctx: PlanContext) -> ValidationResult:
     facts = RuleFacts(
         card_status=ctx.card_status,
         risk_profile_status=ctx.risk_profile_status,
+        wealth=ctx.wealth,
         upstream_tools={nid: [by_id[u] for u in ups[nid]] for nid in node_ids},
     )
     spends: list[SpendRequest] = []
@@ -713,6 +716,7 @@ def recheck_node(
         ctx.card_status,
         ctx.risk_profile_status,
         {node_id: [n for n in plan.nodes if n.id in ups]},
+        ctx.wealth,
     )
     for ri in check_business_rules(node, bank_args, facts):
         chk.add(ri.code, ri.message, node_id)

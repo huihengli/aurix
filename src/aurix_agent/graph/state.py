@@ -22,6 +22,7 @@ from aurix_agent.provenance import ProvenanceContext
 from aurix_agent.refs import RefVault
 from aurix_agent.reserve import ReservationLedger
 from aurix_agent.triggers import TriggerStore
+from aurix_agent.wealth import WealthFacts
 from aurix_common.clock import Clock
 
 
@@ -190,6 +191,7 @@ class SessionState:
     balances: dict[str, Decimal] = field(default_factory=dict)  # 澜台 available
     baseline: DailyBaseline | None = None
     risk_profile_status: str | None = None
+    wealth: WealthFacts = field(default_factory=WealthFacts)  # 测评、产品、持仓（S8）
     reservation_ids_seen: set[str] = field(default_factory=set)
     trigger_ids_seen: set[str] = field(default_factory=set)  # 上下文或 trigger_list 里给过的
     fraud_suspected: bool = False
@@ -230,6 +232,7 @@ class SessionState:
             },
             card_status={cid: str(c["status"]) for cid, c in self.cards.items() if c.get("status")},
             risk_profile_status=self.risk_profile_status,
+            wealth=self.wealth,
             reservation_ids_seen=set(self.reservation_ids_seen),
             fraud_suspected=self.fraud_suspected,
             local=self.local_facts(),

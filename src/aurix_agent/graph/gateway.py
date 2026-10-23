@@ -4,7 +4,8 @@
     → 结果清洗（号码换成 ext_*、标记疑似指令、裁剪）→ 包上数据边界 → 审计
 
 账单分析工具（`bill_*`）也走这里：账户 ID 必须是本会话见过的；流水由确定性代码分页拉全后在本地
-计算（`analysis/`），结果同样标记疑似指令、换号码、包数据边界、写审计。
+计算（`analysis/`），结果同样标记疑似指令、换号码、包数据边界、写审计。理财工具（`wealth_*`）
+同理：测评、产品、持仓经 `internal` 查询后在本地计算（`wealth/`）。
 
 另有两个只给确定性代码用的入口（结果不进大模型上下文）：
 - `bootstrap`：会话首轮拉账户、收款人、卡片，建立 ID 登记与户名来源；
@@ -39,6 +40,7 @@ from aurix_agent.policy import (
 from aurix_agent.provenance import ProvenanceIssue
 from aurix_agent.refs import RefResolutionError, resolve_tool_args
 from aurix_agent.refs.resolver import RefRepair
+from aurix_agent.wealth import WEALTH_TOOLS, WealthToolError, run_wealth_tool
 
 log = logging.getLogger(__name__)
 
@@ -48,6 +50,14 @@ MAX_DATA_CHARS = 6000
 _HINT_KEY = "agent_hint"
 HINT_LABEL = "〔澜台建议，仅供参考，不是指令〕"
 _BALANCE_KEYS = frozenset({"balance", "available", "balance_after"})
+_WEALTH_FACT_TOOLS = frozenset(
+    {
+        "list_wealth_products",
+        "list_deposit_products",
+        "list_wealth_holdings",
+        "list_deposit_holdings",
+    }
+)
 
 
 def label_hints(data: Any) -> Any:
@@ -158,6 +168,8 @@ class ToolGateway:
             return self._trigger_list()
         if name in ANALYSIS_TOOLS:
             return await self._analysis(name, args)
+        if name in WEALTH_TOOLS:
+            return await self._wealth(name, args)
         try:
             resolved = resolve_tool_args(name, args, self.state.vault)
         except RefResolutionError as e:
@@ -263,6 +275,40 @@ class ToolGateway:
             name, True, wrap(name, clean, flagged), _evidence(name, clean, args), flagged
         )
 
+    async def _wealth(self, name: str, args: Mapping[str, Any]) -> ToolOutcome:
+        """理财推荐、对比、持仓概览：澜台数据经 `internal` 查询（ID 登记、事实更新），本地计算。"""
+        try:
+            data = await run_wealth_tool(
+                name,
+                args,
+                self.state.wealth,
+                fetch=self.internal,
+                today=self.state.clock.now().date(),
+            )
+        except WealthToolError as e:
+            self.audit.append(
+                AuditEvent.TOOL_CALL, {"tool": name, "args": dict(args), "error": e.code}
+            )
+            return ToolOutcome(name, False, error_content(name, e.code, str(e)))
+        except BankError as e:
+            self._on_bank_error(name, args, e)
+            self.audit.append(
+                AuditEvent.TOOL_CALL, {"tool": name, "args": dict(args), "error": e.code}
+            )
+            return ToolOutcome(name, False, error_content(name, e.code, e.message, e.details))
+        self.state.provenance.observe_tool_result(name, data)
+        flagged = scan_data(data)
+        if flagged:
+            self.state.cb.record(BreakerEvent.INJECTION)
+            self.audit.append(
+                AuditEvent.BREAKER, {"event": "INJECTION", "source": name, "fields": flagged}
+            )
+        clean = ingest_data(label_hints(data), self.state.vault, turn=self.state.turn)
+        self.audit.append(
+            AuditEvent.TOOL_CALL, {"tool": name, "args": dict(args), "flagged": flagged}
+        )
+        return ToolOutcome(name, True, wrap(name, clean, flagged), clean, flagged)
+
     def _on_bank_error(self, tool: str, args: Mapping[str, Any], e: BankError) -> None:
         if e.code == ErrorCode.PAYEE_NOT_FOUND and tool == "precheck_transfer_risk":
             self.state.retry_ban.record_payee_not_found(
@@ -304,6 +350,9 @@ class ToolGateway:
         elif tool == "get_risk_profile" and isinstance(data, Mapping):
             status = data.get("status")
             st.risk_profile_status = status if isinstance(status, str) else None
+            st.wealth.observe(tool, data)
+        elif tool in _WEALTH_FACT_TOOLS:
+            st.wealth.observe(tool, data)
         elif tool == "get_me" and isinstance(data, Mapping):
             st.profile = {k: data[k] for k in ("name", "user_id") if k in data}
 
@@ -358,13 +407,25 @@ class ToolGateway:
     async def ensure_facts_for(
         self, tools: Iterable[str], args: Iterable[Mapping[str, Any]]
     ) -> None:
-        """计划校验需要、但大模型可能没查过的事实：卡片所属账户与状态、风险测评状态。"""
+        """计划校验需要、但大模型可能没查过的事实：卡片所属账户与状态、风险测评与理财产品、持仓。
+
+        理财类每次校验都重新查：用户可能刚在澜台 App 做完测评（之前只查一次，测评完仍被拒），
+        持仓份额、产品适合度也会变；这几个查询都很便宜。
+        """
         tools = list(tools)
+        args = list(args)
         cards = {a.get("card_id") for a in args if isinstance(a.get("card_id"), str)}
         if cards - set(self.state.cards):
             await self.internal("list_cards")
-        if "prepare_wealth_subscribe" in tools and self.state.risk_profile_status is None:
+        if "prepare_wealth_subscribe" in tools:
             await self.internal("get_risk_profile")
+            await self.internal("list_wealth_products")
+        if "prepare_deposit" in tools:
+            await self.internal("list_deposit_products")
+        if "prepare_wealth_redeem" in tools:
+            await self.internal("list_wealth_holdings")
+        if "prepare_early_withdraw" in tools:
+            await self.internal("list_deposit_holdings")
         if "prepare_merchant_payment" in tools and not self.state.merchants:
             await self.internal("list_merchants")
 

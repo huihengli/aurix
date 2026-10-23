@@ -446,3 +446,60 @@ def _walk_money(data: Any, path: tuple[str, ...] = ()) -> Iterable[tuple[tuple[s
                 return
             if value.is_finite() and value > 0:
                 yield path, value
+
+
+# ---- 份额来源（S8：理财赎回的 shares） ----
+
+# 用户原话里的份额必须带"份"字："赎回 1000 份"。"赎回 5000 元"说的是金额，不能当份额
+_SHARES_IN_TEXT = re.compile(r"(?<![\d.])(\d{1,12}(?:\.\d{1,2})?)\s*份")
+
+
+class ShareProvenanceError(Exception):
+    code = "SHARES_UNSOURCED"
+
+
+@dataclass
+class ShareSources:
+    """份额的来源：用户原话里带"份"的数、工具返回里的 `shares` 字段（持仓、操作摘要）。
+    calc 的结果另由 `AmountSources` 记录（"赎回一半"先 calc），校验时一并认。"""
+
+    _values: dict[Decimal, list[str]] = field(default_factory=dict)
+
+    def _add(self, value: Decimal, detail: str) -> None:
+        self._values.setdefault(value.quantize(TWO_PLACES), []).append(detail)
+
+    def add_user_text(self, text: str, turn: int) -> None:
+        for m in _SHARES_IN_TEXT.finditer(text):
+            self._add(Decimal(m.group(1)), f"turn={turn}")
+
+    def add_tool_data(self, tool: str, data: Any) -> None:
+        for value in _walk_shares(data):
+            self._add(value, tool)
+
+    def check(self, shares: Decimal | str, amounts: AmountSources) -> None:
+        try:
+            value = Decimal(str(shares)).quantize(TWO_PLACES)
+        except InvalidOperation:
+            raise ShareProvenanceError("份额格式不正确") from None
+        if value in self._values:
+            return
+        if any(s.origin is AmountOrigin.CALC for s in amounts.sources(value)):
+            return
+        raise ShareProvenanceError(
+            "赎回份额必须来自用户原话（如「赎回 1000 份」）、持仓里的份额或 calc 结果；"
+            "用户说的是金额时先问清楚，或按净值用 calc 换算；全部赎回不填 shares"
+        )
+
+
+def _walk_shares(data: Any) -> Iterable[Decimal]:
+    if isinstance(data, Mapping):
+        for k, v in data.items():
+            if k == "shares" and isinstance(v, str | int) and not isinstance(v, bool):
+                m = re.match(r"^\s*(\d{1,12}(?:\.\d+)?)", str(v))
+                if m:
+                    yield Decimal(m.group(1))
+            else:
+                yield from _walk_shares(v)
+    elif isinstance(data, list):
+        for v in data:
+            yield from _walk_shares(v)

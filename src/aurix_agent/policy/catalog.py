@@ -2,7 +2,7 @@
 
 分级、计划校验、熔断都按这张表判断，不看大模型怎么描述工具。
 - 银行工具的元数据来自 `bank.tools.BANK_TOOLS`；
-- 本地工具：账单分析（`bill_*`，绿色只读，不进计划）；
+- 本地工具：账单分析（`bill_*`）与理财推荐、对比、持仓概览（`wealth_*`），绿色只读，不进计划；
   Aurix 资金预留（`docs/Agent详细设计.md` §17.6）：`reserve_list` 绿色只读；
   `reserve_create` / `reserve_release` 黄色，只能作为计划节点，
   经 `agent_action` 确认后由计划执行器执行。
@@ -68,6 +68,13 @@ ANALYSIS_TOOL_ARGS: Mapping[str, frozenset[str]] = {
     "bill_subscriptions": frozenset({"account_id"}),
 }
 
+# 理财推荐、对比、持仓概览（`wealth/`）：本地只读工具，大模型直接调用，不进计划
+WEALTH_TOOL_ARGS: Mapping[str, frozenset[str]] = {
+    "wealth_recommend": frozenset({"amount", "max_risk", "horizon_months"}),
+    "wealth_compare": frozenset({"product_ids", "amount"}),
+    "wealth_portfolio": frozenset(),
+}
+
 # 长期记忆的写工具：走 `memory_write` 确认框（不进计划确认框，每条记忆单独确认）
 MEMORY_TOOLS: frozenset[str] = frozenset(
     {"remember_relation", "remember_preference", "forget_memory"}
@@ -77,7 +84,9 @@ TRIGGER_WRITE_TOOLS: frozenset[str] = frozenset({"schedule_create", "aa_track", 
 
 # 不能出现在计划里的工具：取消操作只由计划执行器在中断/补偿时调用；分析工具、提醒列表只在对话里
 # 直接调用
-NOT_PLANNABLE: frozenset[str] = frozenset({"cancel_operation", "trigger_list", *ANALYSIS_TOOL_ARGS})
+NOT_PLANNABLE: frozenset[str] = frozenset(
+    {"cancel_operation", "trigger_list", *ANALYSIS_TOOL_ARGS, *WEALTH_TOOL_ARGS}
+)
 
 _LOCAL: tuple[ToolMeta, ...] = (
     ToolMeta(
@@ -166,6 +175,10 @@ _ANALYSIS: tuple[ToolMeta, ...] = tuple(
     )
     for name, args in sorted(ANALYSIS_TOOL_ARGS.items())
 )
+_WEALTH: tuple[ToolMeta, ...] = tuple(
+    ToolMeta(name, ToolOrigin.LOCAL, Category.QUERY, AgentTier.GREEN, args)
+    for name, args in sorted(WEALTH_TOOL_ARGS.items())
+)
 
 
 def _from_bank(t: BankTool) -> ToolMeta:
@@ -185,10 +198,10 @@ def _from_bank(t: BankTool) -> ToolMeta:
 
 TOOL_CATALOG: Mapping[str, ToolMeta] = {
     **{name: _from_bank(t) for name, t in BANK_TOOLS.items()},
-    **{t.name: t for t in (*_LOCAL, *_ANALYSIS)},
+    **{t.name: t for t in (*_LOCAL, *_ANALYSIS, *_WEALTH)},
 }
 
-LOCAL_TOOLS: frozenset[str] = frozenset(t.name for t in (*_LOCAL, *_ANALYSIS))
+LOCAL_TOOLS: frozenset[str] = frozenset(t.name for t in (*_LOCAL, *_ANALYSIS, *_WEALTH))
 
 
 def tool_meta(name: str) -> ToolMeta | None:

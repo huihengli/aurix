@@ -1,7 +1,8 @@
 """每轮动态生成的工具 schema（`docs/Agent详细设计.md` §1.5 第一层、§3.1、§8）。
 
 大模型能用的只有：
-- 只读工具（绿色，自动执行）：查询类银行工具、`reserve_list`、`trigger_list` 与账单分析 `bill_*`；
+- 只读工具（绿色，自动执行）：查询类银行工具、`reserve_list`、`trigger_list`、账单分析 `bill_*`
+  与理财 `wealth_*`；
 - 控制工具：`ask_user`、`reply`、`submit_plan`、`calc`。
 
 **没有任何写工具，也没有任何确认类工具。** 写操作只能经 `submit_plan` 整体提交。
@@ -26,6 +27,7 @@ from aurix_agent.plan.validator import FORBIDDEN_ARGS
 from aurix_agent.policy import DEBIT_TOOLS, NOT_PLANNABLE, TOOL_CATALOG, ToolMeta
 from aurix_agent.provenance import CALC_TOOL
 from aurix_agent.refs import REF_FIELDS, RefVault
+from aurix_agent.wealth import WEALTH_SPECS, WEALTH_TOOLS
 
 # 只读工具：事件流由运行时自己轮询，银行时钟和用户概要由运行时维护
 HIDDEN_QUERY_TOOLS = frozenset({"get_events", "get_bank_time", "get_me"})
@@ -38,6 +40,7 @@ READ_TOOLS: tuple[str, ...] = (
     "reserve_list",
     "trigger_list",
     *ANALYSIS_TOOLS,
+    *WEALTH_TOOLS,
 )
 # 计划里允许出现的只读节点（给 `when` 条件或 `$` 引用取数据）
 PLAN_QUERY_TOOLS = frozenset(
@@ -287,6 +290,8 @@ def submit_plan_spec(vault: RefVault, reservations: Iterable[str]) -> ToolSpec:
 def read_tool_spec(tool: str, vault: RefVault) -> ToolSpec | None:
     if tool in ANALYSIS_SPECS:
         return ANALYSIS_SPECS[tool]
+    if tool in WEALTH_SPECS:
+        return WEALTH_SPECS[tool]
     meta = TOOL_CATALOG[tool]
     args = args_schema(tool, vault)
     if args is None:

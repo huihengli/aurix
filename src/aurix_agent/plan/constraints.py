@@ -4,17 +4,21 @@
 - 扣款节点（转账、商户支付、存定期、理财申购）的金额不超过 Aurix 可用余额；动用预留须显式
   `fund_from`，且不超过该预留剩余额（由 `reserve.check_spends` 合计判断）；
 - 补发卡之前必须已经挂失（卡片状态为 lost，或本计划里有它的上游挂失节点）；
-- 理财申购前风险测评必须有效（否则不提交，引导用户去界面测评）。
+- 理财申购前风险测评必须有效（否则不提交，引导用户去界面测评）；产品超出风险承受能力两级及以上
+  直接拒绝（不 prepare，也不让大模型换个写法再交）；金额不低于起购额（S8）；
+- 存定期：产品在售、金额在起存额与单笔上限之间；赎回 / 提前支取：持有存在且进行中，赎回份额
+  不超过持有份额（S8）。
 """
 
 from __future__ import annotations
 
 import heapq
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from aurix_agent.plan.dsl import Plan, PlanNode
 from aurix_agent.policy.catalog import tool_meta
+from aurix_agent.wealth.facts import PROFILE_VALID, WealthFacts, to_decimal
 
 LOST_STATUS = "lost"
 
@@ -32,6 +36,7 @@ class RuleFacts:
     card_status: Mapping[str, str]
     risk_profile_status: str | None
     upstream_tools: Mapping[str, list[PlanNode]]  # 节点 id → 它的全部上游节点
+    wealth: WealthFacts = field(default_factory=WealthFacts)  # 测评、产品、持仓（校验前刷新）
 
 
 Rule = Callable[[PlanNode, Mapping[str, object], RuleFacts], RuleIssue | None]
@@ -56,22 +61,108 @@ def _reissue_needs_loss(
     return None
 
 
-def _wealth_needs_profile(
-    node: PlanNode, args: Mapping[str, object], facts: RuleFacts
-) -> RuleIssue | None:
-    status = facts.risk_profile_status
+def _profile_issue(facts: RuleFacts) -> RuleIssue | None:
+    profile = facts.wealth.profile
+    status = profile.status if profile is not None else facts.risk_profile_status
     if status is None:
         return RuleIssue("RISK_PROFILE_UNKNOWN", "需要先查询风险测评状态（get_risk_profile）")
-    if status != "valid":
+    if status != PROFILE_VALID:
+        what = profile.describe() if profile is not None else "风险测评无效"
+        return RuleIssue("RISK_PROFILE_INVALID", f"{what}，需要用户本人先在澜台 App 完成风险测评")
+    return None
+
+
+def _wealth_subscribe(
+    node: PlanNode, args: Mapping[str, object], facts: RuleFacts
+) -> RuleIssue | None:
+    """申购：测评有效 → 产品已知 → 适合度不是"高两级" → 金额不低于起购额。
+
+    适合度以澜台的 `suitability` 为准，再按产品风险等级与测评上限复核一次（只会更严）：
+    澜台说 match、而风险等级比上限高两级的，同样按不能购买处理。
+    """
+    if issue := _profile_issue(facts):
+        return issue
+    product = facts.wealth.products.get(str(args.get("product_id")))
+    if product is None:
+        return RuleIssue("WEALTH_PRODUCT_UNKNOWN", "需要先查询理财产品（list_wealth_products）")
+    profile = facts.wealth.profile
+    cap = profile.cap if profile is not None else None
+    over = product.risk - cap if product.risk is not None and cap is not None else None
+    if product.suitability == "unassessed":
+        return RuleIssue("RISK_PROFILE_INVALID", "银行显示还没有有效的风险测评")
+    if product.suitability == "forbidden" or (over is not None and over >= 2):
+        user = profile.describe() if profile is not None else "你的测评结果"
         return RuleIssue(
-            "RISK_PROFILE_INVALID", "风险测评未完成或已过期，请引导用户在银行界面完成测评后再申购"
+            "WEALTH_FORBIDDEN",
+            f"「{product.name}」风险等级 {product.risk_label}，超出你的风险承受能力 {user} "
+            "两级及以上",
         )
+    amount = to_decimal(args.get("amount"))
+    if amount is not None and product.min_amount is not None and amount < product.min_amount:
+        return RuleIssue(
+            "AMOUNT_BELOW_MIN",
+            f"「{product.name}」起购金额 {product.min_amount:.2f} 元，"
+            "申购金额低于起购额，请向用户确认",
+        )
+    return None
+
+
+def _deposit_create(
+    node: PlanNode, args: Mapping[str, object], facts: RuleFacts
+) -> RuleIssue | None:
+    product = facts.wealth.deposit_products.get(str(args.get("product_id")))
+    if product is None:
+        return RuleIssue("DEPOSIT_PRODUCT_UNKNOWN", "需要先查询定期产品（list_deposit_products）")
+    if not product.on_sale:
+        return RuleIssue("PRODUCT_NOT_ON_SALE", f"「{product.name}」目前不在售")
+    amount = to_decimal(args.get("amount"))
+    if amount is not None and product.min_amount is not None and amount < product.min_amount:
+        return RuleIssue(
+            "AMOUNT_BELOW_MIN",
+            f"「{product.name}」起存金额 {product.min_amount:.2f} 元，"
+            "存入金额低于起存额，请向用户确认",
+        )
+    if amount is not None and product.max_amount is not None and amount > product.max_amount:
+        return RuleIssue(
+            "AMOUNT_ABOVE_MAX", f"「{product.name}」单笔最多存 {product.max_amount:.2f} 元"
+        )
+    return None
+
+
+def _wealth_redeem(
+    node: PlanNode, args: Mapping[str, object], facts: RuleFacts
+) -> RuleIssue | None:
+    holding = facts.wealth.holdings.get(str(args.get("holding_id")))
+    if holding is None:
+        return RuleIssue("HOLDING_UNKNOWN", "需要先查询理财持仓（list_wealth_holdings）")
+    if not holding.active:
+        return RuleIssue("HOLDING_INACTIVE", "这笔理财持仓已经赎回或不可赎回")
+    shares = to_decimal(args.get("shares"))
+    if shares is not None and holding.shares is not None and shares > holding.shares:
+        return RuleIssue(
+            "SHARES_EXCEED_HOLDING",
+            f"赎回份额超过持有份额（持有 {holding.shares} 份），请向用户确认",
+        )
+    return None
+
+
+def _early_withdraw(
+    node: PlanNode, args: Mapping[str, object], facts: RuleFacts
+) -> RuleIssue | None:
+    holding = facts.wealth.deposit_holdings.get(str(args.get("holding_id")))
+    if holding is None:
+        return RuleIssue("HOLDING_UNKNOWN", "需要先查询定期持有（list_deposit_holdings）")
+    if not holding.active:
+        return RuleIssue("HOLDING_INACTIVE", "这笔定期已经到期兑付或已支取")
     return None
 
 
 BUSINESS_RULES: Mapping[str, tuple[Rule, ...]] = {
     "prepare_card_reissue": (_reissue_needs_loss,),
-    "prepare_wealth_subscribe": (_wealth_needs_profile,),
+    "prepare_wealth_subscribe": (_wealth_subscribe,),
+    "prepare_deposit": (_deposit_create,),
+    "prepare_wealth_redeem": (_wealth_redeem,),
+    "prepare_early_withdraw": (_early_withdraw,),
 }
 
 
