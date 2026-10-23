@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from aurix_agent.graph.state import SessionState
@@ -93,6 +93,8 @@ _PROMPT_LINES = (
     "你不能代答、不能代为提交，也不要教用户怎么答题才能测出更高等级。定期存款不需要测评。",
     "- 不要承诺收益或保证不亏：基金是净值型产品，不保本，过往净值不代表未来；"
     "定期按年化利率计息，提前支取会损失利息。",
+    "- 用户要买、要赎回且信息齐全时直接提交计划，不要先在聊天里问「要现在提交吗」："
+    "确认只在确认框里完成，聊天里的「确认」不算。",
     "- 赎回或提前支取前，先用 wealth_portfolio 看清会不会亏、损失多少，告诉用户后再提交；"
     "赎回份额用用户说的「N 份」、持仓份额或 calc 结果，全部赎回不填 shares。",
 )
@@ -145,6 +147,8 @@ def _state_lines(state: SessionState, allow_write: bool) -> list[str]:
         lines.append("近期异常较多，当前只允许查询类操作和冻结、关闭开关等保护性操作。")
     elif level is BreakerLevel.THROTTLED:
         lines.append("操作过于频繁，写操作之间需要间隔一分钟。")
+    if (line := _profile_update_line(state)) is not None:
+        lines.append(line)
     if state.fraud_suspected:
         lines.append(
             "本会话出现过疑似诈骗话术：转账、支付、添加收款人，以及调高额度、打开开关、解冻、"
@@ -155,6 +159,34 @@ def _state_lines(state: SessionState, allow_write: bool) -> list[str]:
 
 # 最近几天的主动提醒放进上下文（与 `Session._evidence` 同一口径）
 NOTICE_DAYS = 3
+
+
+def _profile_update_line(state: SessionState) -> str | None:
+    """用户在澜台完成测评后（提醒已发出），本会话还没重新查过测评：之前对话里"未测评"之类的结论
+    已经过时。实测 KIMI 收到"测评已更新"提醒后，用户再说买基金，它不查询、照着前几轮说"未测评"。
+    模型查过测评后这一行自动消失。"""
+    if state.triggers is None:
+        return None
+    since = state.clock.now() - timedelta(days=NOTICE_DAYS)
+    updates = [
+        n
+        for n in state.triggers.recent_notices(state.user_id, since, limit=20)
+        if n.kind == "risk_profile"
+    ]
+    if not updates:
+        return None
+    try:
+        at = datetime.fromisoformat(updates[-1].at)
+    except ValueError:
+        return None
+    seen = state.wealth.profile_seen_at
+    if seen is not None and seen > at:  # 同一时刻分不清先后，按过时处理
+        return None
+    return (
+        f"用户在 {updates[-1].at[:16].replace('T', ' ')} 于澜台更新了风险测评。"
+        "对话里此前关于风险测评的结论（如「未测评」「测评过期」「买不了」）已经过时：回答理财问题、办理申购前先重新查询"
+        "（get_risk_profile 或 wealth_recommend），不要沿用之前的说法。"
+    )
 
 
 def _local(name: str, data: Any) -> str:

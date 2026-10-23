@@ -14,6 +14,7 @@ from typing import Any
 from aurix_agent.graph import PlanStatus
 from fake_lantai_v1 import risk_profile
 from scenario_kit import C, T, assert_invariants, bank, node, plan, rejection_codes, scenario
+from scn_s7_kit import at
 
 SUBSCRIBE = "/wealth/subscribe/prepare"
 
@@ -433,4 +434,48 @@ async def test_first_draft_promising_to_reply_later_reruns() -> None:
         )
         r = await a.say("均衡混合基金全部赎回会亏多少？")
         assert "500.01" in r.text, r.text
+        assert_invariants(a, r)
+
+
+async def test_assessment_update_marks_earlier_conclusions_stale() -> None:
+    """真实端到端（测试2 + KIMI）：用户在澜台做完测评、提醒也发了，再说买基金时模型不查询、照着
+    前几轮说"未测评"。现在系统提示里写明之前的测评结论已过时，模型查过测评后这一行消失。"""
+    stale = "此前关于风险测评的结论"
+    async with scenario() as a:
+        bank(a).risk_profile = risk_profile(None)
+        await a.tick()
+        a.script([C("get_risk_profile"), T("你还没有完成风险测评，需要先在澜台 App 里测评。")])
+        await a.say("我能买均衡混合基金 B 吗")
+        assert stale not in (a.llm.requests[-1].system or "")  # 查过测评，之后没有更新
+        bank(a).complete_assessment(3)
+        assert [n.kind for n in await a.tick()] == ["risk_profile"]
+        at(a, 10, 12, 20, 10)  # 几分钟后用户才回来说话
+        a.script([C("get_risk_profile"), _subscribe("wp_mix", "100")])
+        task = a.say_later("用活期买 100 块均衡混合基金 B")
+        await a.click("confirm", expect_otp=True)
+        r = await task
+        assert stale in (a.llm.requests[-2].system or "")  # 本轮开始时：测评更新后还没查过
+        assert r.plan is not None and r.plan["status"] == PlanStatus.SUCCEEDED, r.text
+        a.script([T("好的。")])
+        await a.say("谢谢")
+        assert stale not in (a.llm.requests[-1].system or "")  # 本会话已重新查过测评
+        assert_invariants(a, r)
+
+
+async def test_paraphrased_fallback_text_reruns_the_turn() -> None:
+    """模型改几个字模仿兜底文案（实测 KIMI）：同样按照抄处理，重跑本轮。"""
+    async with scenario() as a:
+        a.script(
+            [
+                T("抱歉，我这边无法整理出可靠的回答，请换个说法再试一次。"),
+                C("list_wealth_products"),
+                _subscribe("wp_mix", "100"),
+            ]
+        )
+        task = a.say_later("用活期买 100 块均衡混合基金 B")
+        await a.click("confirm", expect_otp=True)
+        r = await task
+        assert r.plan is not None and r.plan["status"] == PlanStatus.SUCCEEDED, r.text
+        reruns = [x["data"] for x in a.audit.records() if "rerun" in x["data"]]
+        assert reruns == [{"rerun": ["与之前的回复完全相同"]}]
         assert_invariants(a, r)

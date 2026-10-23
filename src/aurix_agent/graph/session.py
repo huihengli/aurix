@@ -743,8 +743,10 @@ class Session:
             if t.plan is None
             for part in (t.assistant, t.assistant.split(OPTIONS_HEAD)[0])
         ]
-        return any(norm == _squash(prev) for prev in recent) or any(
-            _squash(fixed) in norm for fixed in FIXED_REPLIES
+        return (
+            any(norm == _squash(prev) for prev in recent)
+            or any(_squash(fixed) in norm for fixed in FIXED_REPLIES)
+            or any(core in norm for core in FIXED_CORES)
         )
 
     def _options(self, options: list[str], evidence: Evidence) -> list[str]:
@@ -978,6 +980,9 @@ NOTICE_CONTEXT = timedelta(days=3)
 ECHO_MIN_CHARS = 8
 # 系统固定文案：大模型的回复里不该原样出现
 FIXED_REPLIES = (GROUNDING_FALLBACK, FRAUD_REPLY_TEXT, LOOP_EXHAUSTED_TEXT, LLM_DOWN_TEXT)
+# 系统固定文案的核心句：模型改几个字模仿兜底（"抱歉，我这边无法整理出可靠的回答，请换个说法
+# 再试一次"）同样算照抄，实测 KIMI 这样连着几轮都没办成用户的事
+FIXED_CORES = ("整理出可靠的回答", "暂时无法理解你的请求")
 
 
 OPTIONS_HEAD = "\n〔给用户的选项，用户可以回复编号〕"

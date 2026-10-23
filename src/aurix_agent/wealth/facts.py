@@ -20,7 +20,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -253,6 +253,8 @@ class WealthFacts:
     deposit_holdings: dict[str, DepositHolding] = field(default_factory=dict)
     # 产品 / 持仓 ID → 产品名（P7 比对用，随会话快照落盘；不含金额）
     names: dict[str, str] = field(default_factory=dict)
+    # 本会话最近一次查到测评的银行时间：之后又发出"测评已更新"提醒，说明之前的结论过时了
+    profile_seen_at: datetime | None = None
 
     def observe(self, tool: str, data: Any) -> None:
         if tool == "get_risk_profile":

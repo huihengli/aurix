@@ -351,6 +351,7 @@ class ToolGateway:
             status = data.get("status")
             st.risk_profile_status = status if isinstance(status, str) else None
             st.wealth.observe(tool, data)
+            st.wealth.profile_seen_at = st.clock.now()
         elif tool in _WEALTH_FACT_TOOLS:
             st.wealth.observe(tool, data)
         elif tool == "get_me" and isinstance(data, Mapping):
