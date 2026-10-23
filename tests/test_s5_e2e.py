@@ -584,7 +584,9 @@ async def test_ungrounded_query_answer_is_dropped_but_plan_result_stays(answer: 
         r = await task
         assert a.bank.cards["crd_001"]["status"] == "frozen"
         assert "已冻结" in r.text and ANSWER_DROPPED_TEXT in r.text
-        assert answer not in r.text and "999" not in r.text
+        # 审计锚点那一行是随机的十六进制摘要，偶尔会含 999，不参与比较
+        body = "\n".join(x for x in r.text.splitlines() if not x.startswith("审计锚点"))
+        assert answer not in body and "999" not in body
         replies = [x["data"] for x in a.audit.records() if x["event"] == "reply"]
         assert any("answer_grounding" in d for d in replies)
         assert any("answer_grounding_retry" in d for d in replies)
