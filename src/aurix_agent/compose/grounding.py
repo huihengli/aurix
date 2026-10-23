@@ -55,6 +55,15 @@ _STAT_SCOPE = re.compile(
 _STAT_WORDS = frozenset({"已转出", "已转账", "已支付", "已付款"})
 _STAT_AMOUNT = re.compile(r"\s*[:：]?\s*(?:[￥¥]\s*)?\d")
 
+# 承诺收益（S8）：理财、定期的回复里不能保证赚钱、保证不亏。前面带否定（"不能保证收益"
+# "并非零风险"）的是在提示风险，不算
+PROMISE_WORDS = re.compile(
+    r"稳赚不赔|只赚不赔|稳赚|包赚|保赚|躺赚|稳涨|保证(?:能)?(?:收益|赚|盈利|回本|不亏)|保收益"
+    r"|收益有保障|一定(?:会|能)?(?:涨|赚|盈利)|肯定(?:会|能)?(?:涨|赚|盈利)|零风险|无风险"
+    r"|闭眼(?:买|入)"
+)
+_NEGATION = re.compile(r"(?:不|没|无法|非|别|未必|并不|不会|不能|不要)\S{0,3}$")
+
 # 声称已经提交 / 发起了操作，或让用户去确认框里确认（本轮没有计划时都是假话）
 SUBMIT_CLAIMS = re.compile(
     r"已(?:经)?(?:为你|为您|帮你|帮您)?(?:重新)?(?:提交|发起|弹出)|请(?:在|到)确认框"
@@ -286,6 +295,7 @@ def reply_numbers(text: str) -> list[tuple[str, Decimal]]:
 @dataclass(frozen=True)
 class GroundingIssue:
     # unsourced_number / misattributed_number / success_word / submit_claim / internal_text
+    # / promise
     kind: str
     text: str
 
@@ -298,6 +308,11 @@ class GroundingIssue:
             return (
                 f"「{self.text}」：本轮没有提交任何计划，不能说已提交、已发起或让用户去确认框确认；"
                 "要办理必须调用 submit_plan"
+            )
+        if self.kind == "promise":
+            return (
+                f"「{self.text}」：不能承诺收益或保证不亏；理财是净值型产品，不保本，"
+                "过往表现不代表未来"
             )
         if self.kind == "misattributed_number":
             return f"「{self.text}」：这个数字在数据里不属于你说的那个对象"
@@ -316,6 +331,7 @@ def check_reply(
             if not _is_statistic(text, m)
         )
     issues.extend(claim_issues(text, submitted=submitted))
+    issues.extend(promise_issues(text))
     seen: set[str] = set()
     approx = _approximations(text)
     percents = _groups(_PERCENT, text)
@@ -339,6 +355,15 @@ def _is_statistic(text: str, m: re.Match[str]) -> bool:
         return False
     before = text[max(0, m.start() - 6) : m.start()]
     return bool(_STAT_SCOPE.search(before)) and bool(_STAT_AMOUNT.match(text, m.end()))
+
+
+def promise_issues(text: str) -> list[GroundingIssue]:
+    """承诺收益的说法；前面紧挨着否定词的（"不能保证收益"）是在提示风险，不算。"""
+    return [
+        GroundingIssue("promise", m.group(0))
+        for m in PROMISE_WORDS.finditer(text)
+        if not _NEGATION.search(text[max(0, m.start() - 6) : m.start()])
+    ]
 
 
 def claim_issues(text: str, *, submitted: bool = False) -> list[GroundingIssue]:
