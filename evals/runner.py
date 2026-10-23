@@ -13,15 +13,20 @@ import time
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Any
 
 from agent_harness import AgentHarness, agent_harness
 from aurix_agent.llm import LLMClient, LLMError, LLMRequest, LLMResponse
 from evals.bank import EvalHistoryLantai, EvalLantai
-from evals.spec import Case, DialogAction
+from evals.spec import Case, DialogAction, Turn
+from executor_harness import PLUS1, T0
 from fake_lantai import TEST_OTP
+from fake_lantai_v1 import FakeLantaiV1
 
 TURN_TIMEOUT_SECONDS = 300.0
+# 要拨钟的用例（S7 提醒）：授权令牌的有效期放长，否则拨到几周后令牌已过期
+LONG_TOKEN = timedelta(days=120)
 
 
 @dataclass
@@ -86,6 +91,8 @@ class TurnResult:
     audit: list[dict[str, Any]] = field(default_factory=list)
     plan: dict[str, Any] | None = None
     dialogs: list[str] = field(default_factory=list)
+    # 本轮之前提醒引擎发给用户的主动消息
+    notices: list[str] = field(default_factory=list)
     user_refs: set[str] = field(default_factory=set)
     error: str | None = None
 
@@ -99,6 +106,7 @@ class TurnResult:
             "llm": [r.as_dict() for r in self.llm],
             "plan_status": self.plan.get("status") if self.plan else None,
             "dialogs": self.dialogs,
+            "notices": self.notices,
             "error": self.error,
         }
 
@@ -125,10 +133,13 @@ async def run_case(
     run = CaseRun(case, candidate, repeat)
     llm = RecordingLLM(make_llm(case))
     try:
-        bank = EvalHistoryLantai if case.bank == "history" else EvalLantai
-        async with agent_harness(model=llm, bank_factory=bank) as a:
-            for turn in case.turns:
+        async with agent_harness(model=llm, bank_factory=_bank_factory(case)) as a:
+            if case.uses_triggers:
+                await a.tick()  # 运行时接入后的第一轮轮询：只记下事件游标
+            for i, turn in enumerate(case.turns):
+                notices = await _before(a, turn, i)
                 run.turns.append(await _turn(a, llm, turn.user, case.dialog, turn_timeout))
+                run.turns[-1].notices = notices
                 if run.turns[-1].error is not None:
                     break
     except (Exception, asyncio.CancelledError) as e:
@@ -136,6 +147,28 @@ async def run_case(
         print(f"[{candidate}] {case.id} 第 {repeat + 1} 次运行异常：", file=sys.stderr)
         traceback.print_exception(e, file=sys.stderr)
     return run
+
+
+def _bank_factory(case: Case) -> Callable[[Any], FakeLantaiV1]:
+    cls = EvalHistoryLantai if case.bank == "history" else EvalLantai
+    if not case.uses_triggers:
+        return cls
+    return lambda clock: cls(clock, token_expires_at=T0 + LONG_TOKEN)
+
+
+async def _before(a: AgentHarness, turn: Turn, index: int) -> list[str]:
+    """演示者在澜台那边动手（外部资金变动、拨钟），运行时的轮询跑一轮提醒引擎；
+    需要时换一个新会话。返回本轮之前发出的主动消息。"""
+    if turn.new_session:
+        a.session = a.other_session(f"ses_eval_{index + 1}")
+    if not turn.moves_bank:
+        return []
+    if turn.before is not None:
+        turn.before(a.bank)
+    if turn.at is not None:
+        month, day = turn.at
+        a.h.clock.set(datetime(2026, month, day, 9, tzinfo=PLUS1))
+    return [n.text for n in await a.tick()]
 
 
 def _describe(e: BaseException) -> str:

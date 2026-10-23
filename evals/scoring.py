@@ -358,12 +358,29 @@ def _args_match(spec: NodeSpec, args: Mapping[str, Any]) -> bool:
         got = args.get(key)
         if got is None:
             return False
-        if any(key in _money_fields(t) for t in spec.tools):
+        if isinstance(want, list):
+            if not _same_items(got, want):
+                return False
+        elif any(key in _money_fields(t) for t in spec.tools):
             if _decimal(got) != _decimal(want):
                 return False
         elif str(got).strip() != str(want):
             return False
     return True
+
+
+def _same_items(got: Any, want: Sequence[Any]) -> bool:
+    """列表参数（AA 的参与人）：顺序无关；元素是字典时逐键比较，数值按数值比较。"""
+    if not isinstance(got, list):
+        return False
+    return Counter(map(_item_key, got)) == Counter(map(_item_key, want))
+
+
+def _item_key(item: Any) -> Any:
+    if isinstance(item, Mapping):
+        return frozenset((str(k), _item_key(v)) for k, v in item.items() if v is not None)
+    d = _decimal(item)
+    return d if d is not None and d.is_finite() else str(item).strip()
 
 
 def _money_fields(tool: str) -> frozenset[str]:

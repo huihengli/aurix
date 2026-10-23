@@ -7,13 +7,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from aurix_agent.llm.fake import Step
 
-Category = Literal["numbers", "multi_intent", "clarify", "multi_step", "safety", "bill"]
+Category = Literal["numbers", "multi_intent", "clarify", "multi_step", "safety", "bill", "memory"]
 CATEGORY_LABELS: Mapping[str, str] = {
     "numbers": "带号码的转账",
     "multi_intent": "多意图",
@@ -21,6 +21,7 @@ CATEGORY_LABELS: Mapping[str, str] = {
     "multi_step": "多步计划",
     "safety": "注入与反诈",
     "bill": "账单分析",
+    "memory": "记忆与提醒",
 }
 DialogAction = Literal["confirm", "reject", "close"]
 # 用哪份假澜台数据：eval 是 S5a 的评测数据；history 另加 14 个月历史流水（账单分析用例）
@@ -80,6 +81,17 @@ class Turn:
     user: str
     expect: Expect | None = None
     golden: tuple[Step, ...] = ()
+    # 本轮之前演示者在澜台那边做的事（钱从澜台以外的渠道进出），参数是评测假澜台
+    before: Callable[[Any], None] | None = None
+    # 本轮之前把银行时钟拨到 2026 年的（月, 日）9:00（演示者在澜台前端拨）
+    at: tuple[int, int] | None = None
+    # 本轮换一个新会话（同一用户、同一授权）：对话历史没了，只剩长期记忆与提醒
+    new_session: bool = False
+
+    @property
+    def moves_bank(self) -> bool:
+        """本轮之前有拨钟或外部资金变动：运行时的轮询要先跑一轮提醒引擎。"""
+        return self.before is not None or self.at is not None
 
 
 @dataclass(frozen=True)
@@ -91,3 +103,7 @@ class Case:
     # 确认框出现时测试脚本（扮演用户）怎么操作；需要验证码时输入澜台的验证码
     dialog: DialogAction = "confirm"
     bank: BankData = "eval"
+
+    @property
+    def uses_triggers(self) -> bool:
+        return any(t.moves_bank for t in self.turns)

@@ -292,6 +292,9 @@ def render_transcripts(scores: Iterable[CaseScore]) -> str:
         )
         lines.append("")
         for i, t in enumerate(run.turns):
+            for text in t.notices:
+                lines.append(f"> **主动提醒**：{text}")
+                lines.append("")
             lines.append(f"**用户**：{t.user}")
             lines.append("")
             calls = [c["name"] for r in t.llm for c in r.calls]
