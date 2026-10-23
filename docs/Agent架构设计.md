@@ -191,6 +191,7 @@ TaskNode { id, tool, args(可引用 $node.output.x), depends_on[],
   | `txn_in` | 匹配 AA 收款目标（memo/金额/对方），汇报进度 |
   | `txn_out` | 实时异常检测（凌晨、境外、大额、新商户）→ 提醒，并建议冻结 |
   | `mandate / deposit` | 状态同步；定期到期提醒 |
+  | `risk_profile` | 用户在澜台完成测评后提醒一次，之后的申购按新测评判断 |
   | `txn_out`（代扣、刷卡等不经过 Aurix 的扣款） | 重新计算 Aurix 预留是否出现缺口，有缺口就提醒 |
 - **Scheduler**：定时转账、续费提醒（基于 `list_mandates.next_debit_date`）、生日联动。**到点后的写操作也只能 prepare 并通知用户确认**，银行不允许自动执行，在设计和演示中都要说清楚。
 
@@ -235,7 +236,7 @@ TaskNode { id, tool, args(可引用 $node.output.x), depends_on[],
 | 定时转账 | 调度器 → 到点 prepare → 推送确认 | 讲清"银行不允许 Agent 自动执行" |
 | AA 收款 | 计算分摊 → 生成收款消息 → `watch` 监听 `txn_in` | 事件驱动跟踪 |
 | 账单分析 | `bill_summary` / `bill_report` / `bill_anomalies`（内置报告）→ 答不了时 `bill_query`（SQL 沙箱） | 合计由代码算好、异常识别（种子数据里有凌晨境外和大额消费）、SQL 沙箱 |
-| 理财 | `get_risk_profile` → `list_wealth_products`(suitability) → 对比推荐 → `prepare_wealth_subscribe` | 测试1 买 R4 走 OTP、R5 被拦截；未测评时引导去界面测评 |
+| 理财 | `wealth_recommend`（测评 + 适合度过滤，确定性代码）/ `wealth_compare` → `prepare_wealth_subscribe`；`wealth_portfolio` → 说明亏损 / 利息损失 → `prepare_wealth_redeem` / `prepare_early_withdraw` | 理财操作一律红色（R3 也要验证码）、R4 另有不匹配提示、R5 校验阶段固定答复不 prepare；未测评时引导去界面测评；P7 绑定产品名；不承诺收益（`Agent详细设计.md` §18） |
 | 卡片 | `freeze_card`（立即）→ `prepare_card_report_loss` → `prepare_card_reissue` | 先收紧再确认 |
 | 订阅代扣 | `list_mandates` + 流水周期识别 → 续费提醒 → `prepare_mandate_cancel` | 房租和信用卡还款单独提醒 |
 | 跨场景联动 | 记忆（爱人=张三，生日）→ 月初 `reserve_create(1000, until=生日)` → 生日前 2 天：`list_merchants` → `prepare_merchant_payment`(mch_flower, `fund_from`=预留) + (mch_cake, `fund_from`=预留) → `reserve_release` 剩余 | 平时任何不带 `fund_from` 的扣款都动不了这 1000 元；只有为这件事的支付才能从预留里出 |

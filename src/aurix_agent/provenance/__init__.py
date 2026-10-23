@@ -19,6 +19,8 @@ from aurix_agent.provenance.amounts import (
     AmountProvenanceError,
     AmountSource,
     AmountSources,
+    ShareProvenanceError,
+    ShareSources,
     extract_amounts,
     parse_amount,
 )
@@ -79,11 +81,13 @@ class ProvenanceContext:
     ids: IdRegistry
     names: NameSources = field(default_factory=NameSources)
     amounts: AmountSources = field(default_factory=AmountSources)
+    shares: ShareSources = field(default_factory=ShareSources)
 
     def observe_user_text(self, text: str, turn: int) -> None:
         """用户消息（已替换引用）：户名、金额的来源。"""
         self.names.add_user_text(text)
         self.amounts.add_user_text(text, turn)
+        self.shares.add_user_text(text, turn)
 
     def observe_memory_name(self, name: str) -> None:
         self.names.add_memory_name(name)
@@ -94,6 +98,7 @@ class ProvenanceContext:
         ID 由 BankClient 自动登记，这里不重复。
         """
         self.amounts.add_tool_data(tool, data)
+        self.shares.add_tool_data(tool, data)
         if tool == "list_payees":
             self.names.add_payee_list(data)
 
@@ -125,6 +130,14 @@ class ProvenanceContext:
                 self.amounts.check(str(out[money]), debit=tool in DEBIT_AMOUNT_TOOLS)
             except AmountProvenanceError as e:
                 issue(money, e.code, str(e))
+
+        for name in spec.share_fields if spec else ():
+            if out.get(name) is None:
+                continue
+            try:
+                self.shares.check(str(out[name]), self.amounts)
+            except ShareProvenanceError as e:
+                issue(name, e.code, str(e))
 
         for arg, kinds in id_args_for(tool).items():
             if out.get(arg) is None:
@@ -165,6 +178,8 @@ __all__ = [
     "ProvenanceContext",
     "ProvenanceIssue",
     "ProvenanceReport",
+    "ShareProvenanceError",
+    "ShareSources",
     "SplitResult",
     "add_months",
     "bank_today",

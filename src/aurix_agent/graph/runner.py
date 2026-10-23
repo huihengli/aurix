@@ -429,6 +429,9 @@ class PlanExecutor:
             or node.tool == "reserve_create"
         ):
             await self.gateway.refresh_daily_facts()
+        if node.tool in _PRODUCT_TOOLS:
+            # 测评、适合度、持仓份额按 prepare 前的最新数据复核（恢复的计划里这些事实是空的）
+            await self.gateway.ensure_facts_for([node.tool], [bound_args])
         remaining = self._remaining_amounts(run)
         mine = [n.operation_id for n in run.nodes.values() if n.operation_id and n is not nr]
         rc = recheck_node(
@@ -1158,8 +1161,17 @@ class PlanExecutor:
             out["merchant"] = self.state.merchants.get(merchant, merchant)
         if isinstance(args.get("purpose"), str):
             out["purpose"] = str(args["purpose"])
+        if product := self._product_name(args):
+            out["product"] = product
+        if args.get("shares") is not None:
+            out["shares"] = str(args["shares"])
         out.update(self._local_display(tool, args))
         return out
+
+    def _product_name(self, args: Mapping[str, Any]) -> str | None:
+        """理财 / 定期节点的产品名：取自本会话澜台返回的产品列表或持仓（确定性数据）。"""
+        key = args.get("product_id") or args.get("holding_id")
+        return self.state.wealth.names.get(key) if isinstance(key, str) else None
 
     def _expected(self, tool: str, args: Mapping[str, Any], d: NodeDecision) -> Any:
         name, tail = self._payee_label(args, d)
@@ -1179,6 +1191,9 @@ class PlanExecutor:
             payee_tail=tail if tool == "prepare_transfer" else None,
             payee_name=name if tool == "prepare_transfer" else None,
             card_tail=card_tail,
+            # 申购 / 存定期 / 赎回 / 提前支取：澜台摘要里的 product 必须是这款产品（S8 联调核实
+            # 摘要写的就是产品名）；本会话没见过产品名时只比对类型与金额
+            product_name=self._product_name(args) if tool in _PRODUCT_TOOLS else None,
         )
 
     def _agent_step(
@@ -1219,8 +1234,10 @@ class PlanExecutor:
         for key, label in (("holding_id", "holding"), ("mandate_id", "mandate")):
             if isinstance(args.get(key), str):
                 params[label] = str(args[key])
-        if isinstance(args.get("product_id"), str):
-            params["product"] = str(args["product_id"])
+        if product := self._product_name(args) or args.get("product_id"):
+            params["product"] = str(product)[:40]
+        if args.get("shares") is not None:
+            params["shares"] = str(args["shares"])
         if isinstance(args.get("memo"), str) and args["memo"]:
             memo = str(args["memo"])
             params["memo"] = memo if len(memo) <= 40 else memo[:39] + "…"
@@ -1261,6 +1278,14 @@ class PlanExecutor:
 
 # 确认框与结果模板里要显示收款方的工具
 _PAYEE_TOOLS = frozenset({"prepare_transfer", "add_payee", "schedule_create"})
+_PRODUCT_TOOLS = frozenset(
+    {
+        "prepare_wealth_subscribe",
+        "prepare_wealth_redeem",
+        "prepare_deposit",
+        "prepare_early_withdraw",
+    }
+)
 
 
 def _clip(text: str, n: int = 40) -> str:

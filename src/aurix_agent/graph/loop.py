@@ -66,7 +66,19 @@ FINAL_ISSUES: Mapping[str, str] = {
     ),
     "BREAKER_BLOCKED": "近期异常较多，暂时只能办理查询和冻结、关闭开关等保护性操作。",
     "BREAKER_THROTTLED": "近期操作有些频繁，为了安全，两次办理之间需要间隔一分钟，请稍后再说一次。",
+    # 理财适当性（S8）：测评只能由用户本人在澜台完成；超出风险承受能力两级的产品银行不允许买，
+    # 不让大模型换个写法再交，也不让它组织"劝说"的话
+    "RISK_PROFILE_INVALID": (
+        "购买理财前需要先完成风险测评。测评只能由你本人在澜台 App 的风险测评页面完成，"
+        "我不能代答或代为提交；完成后告诉我，我再帮你看适合的产品。定期存款不需要测评，可以照常办理。"
+    ),
+    "WEALTH_FORBIDDEN": (
+        "这款产品的风险等级超出了你的风险承受能力两级及以上，银行不允许购买，我也不会建议你绕过这个限制。"
+        "可以看看风险等级不高于你测评结果的产品，需要的话我帮你列出来。"
+    ),
 }
+# 这些结论的具体说明（由确定性代码按银行数据生成）附在固定答复后面
+_FINAL_DETAIL = frozenset({"RETRY_BANNED", "RISK_PROFILE_INVALID", "WEALTH_FORBIDDEN"})
 
 
 @dataclass
@@ -89,6 +101,8 @@ class LoopResult:
     evidence: Evidence = field(default_factory=Evidence)
     messages: list[Message] = field(default_factory=list)
     system: str = ""
+    # 本轮是否成功调用过只读工具：没查过任何数据却写了数字，说明数字是编的（会话据此重跑本轮）
+    read_ok: bool = False
 
 
 class AgentLoop:
@@ -150,7 +164,9 @@ class AgentLoop:
         last_issues: list[PlanIssue] = []
 
         def done(kind: Literal["reply", "ask", "plan", "final", "fail"], **kw: Any) -> LoopResult:
-            return LoopResult(kind, evidence=evidence, messages=messages, system=system, **kw)
+            return LoopResult(
+                kind, evidence=evidence, messages=messages, system=system, read_ok=read_ok, **kw
+            )
 
         for _ in range(MAX_STEPS):
             resp = await self.complete(LLMRequest(system=system, messages=messages, tools=tools))
@@ -190,7 +206,7 @@ class AgentLoop:
                     final = [i for i in check.issues if i.code in FINAL_ISSUES]
                     if final:
                         text = "\n".join(dict.fromkeys(FINAL_ISSUES[i.code] for i in final))
-                        detail = next((i.message for i in final if i.code == "RETRY_BANNED"), "")
+                        detail = next((i.message for i in final if i.code in _FINAL_DETAIL), "")
                         return done("final", text=f"{text}\n{detail}".strip())
                     rejections += 1
                     last_issues = check.issues

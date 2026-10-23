@@ -162,7 +162,7 @@ def create_app(
             raise CredentialError("BAD_RESPONSE", "澜台返回格式不正确") from None
 
     @app.get("/healthz")
-    def healthz() -> dict[str, str]:
+    async def healthz() -> dict[str, str]:
         return {"status": "ok", "service": "runtime", "env": settings.app_env.value}
 
     @app.post("/internal/credentials")
@@ -230,7 +230,7 @@ def create_app(
         )
 
     @app.get("/sessions/{session_id}/outbox")
-    def outbox(session_id: str, request: Request) -> JSONResponse:
+    async def outbox(session_id: str, request: Request) -> JSONResponse:
         """主动消息（计划经事件同步推进后的结果等），取走即清空。"""
         if not _is_loopback(request):
             return JSONResponse({"code": "FORBIDDEN", "message": "只接受本机连接"}, 403)
@@ -241,7 +241,7 @@ def create_app(
         return JSONResponse({"messages": messages})
 
     @app.get("/outbox")
-    def user_outbox(request: Request) -> JSONResponse:
+    async def user_outbox(request: Request) -> JSONResponse:
         """用户级主动消息（续费、定时转账、生日、AA、异常交易、预留缺口……），取走即清空。"""
         if not _is_loopback(request):
             return JSONResponse({"code": "FORBIDDEN", "message": "只接受本机连接"}, 403)
@@ -250,7 +250,7 @@ def create_app(
     # ---------------- 审计回放（只读） ----------------
 
     @app.get("/audit/anchor")
-    def audit_anchor(request: Request) -> JSONResponse:
+    async def audit_anchor(request: Request) -> JSONResponse:
         if not _is_loopback(request):
             return JSONResponse({"code": "FORBIDDEN", "message": "只接受本机连接"}, 403)
         if runtime is None:
@@ -258,7 +258,7 @@ def create_app(
         return JSONResponse(runtime.anchor())
 
     @app.get("/audit/trace/{trace_id}")
-    def audit_trace(trace_id: str, request: Request) -> JSONResponse:
+    async def audit_trace(trace_id: str, request: Request) -> JSONResponse:
         """一轮对话的完整决策链路（已脱敏；引用编号不还原明文）。"""
         if not _is_loopback(request):
             return JSONResponse({"code": "FORBIDDEN", "message": "只接受本机连接"}, 403)

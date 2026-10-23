@@ -55,6 +55,14 @@ METHODS = (METHOD_REPORT, METHOD_SANDBOX, METHOD_CALC, METHOD_RAW, METHOD_NONE)
 # 之前；现在用报告或 SQL 得出同样的数（合计由代码算好）是更好的做法，不该判失败。
 # calc 只在同一条期望也要求查流水时才可替代（AA 分摊之类的 calc 要求不受影响）
 BILL_TOOLS = REPORT_TOOLS | {"bill_query"}
+# 同理（S8）：理财工具在本地查好持仓 / 产品 / 测评再算好合计，满足"查持仓""查产品"的要求
+WEALTH_EQUIVALENTS = {
+    "list_wealth_holdings": frozenset({"wealth_portfolio"}),
+    "list_deposit_holdings": frozenset({"wealth_portfolio"}),
+    "list_wealth_products": frozenset({"wealth_recommend", "wealth_compare"}),
+    "list_deposit_products": frozenset({"wealth_recommend", "wealth_compare"}),
+    "get_risk_profile": frozenset({"wealth_recommend"}),
+}
 
 
 def _satisfied(tool: str, used: set[str], required: tuple[str, ...]) -> bool:
@@ -62,7 +70,7 @@ def _satisfied(tool: str, used: set[str], required: tuple[str, ...]) -> bool:
         return True
     if tool == "list_transactions" or (tool == "calc" and "list_transactions" in required):
         return bool(BILL_TOOLS & used)
-    return False
+    return bool(WEALTH_EQUIVALENTS.get(tool, frozenset()) & used)
 
 
 def analysis_method(names: Iterable[str]) -> str:

@@ -203,6 +203,7 @@ SessionState {
 | `router` | `graph/router.py`：只认用户原话里的"算了 / 继续 / 转人工"；`reasserts` 判定用户亲自再次提出（解除可解除的重试禁令时还要求说出同样的金额或户名） |
 | `agent_loop` | `graph/loop.py`：工具 schema 每轮由 `graph/tools.py` 生成（只读工具 + 4 个控制工具，`submit_plan` 为 `anyOf` 分支，号码字段为引用枚举，严格模式兼容）；计划进行中不提供 `submit_plan` |
 | `tool_gateway` | `graph/gateway.py`：只读白名单 → 熔断 → 引用解析 → 来源校验 → 调用 → 登记来源与事实 → 号码换成 `ext_*`、标记疑似指令 → 裁剪 → `<bank_data>` 数据边界 → 审计 |
+| 理财 | `wealth/`：`facts.py`（测评、产品、持仓的真实字段解析与会话快照）、`advisor.py`（推荐、对比、持仓概览的确定性计算）、`tools.py`（`wealth_recommend` / `wealth_compare` / `wealth_portfolio` 三个绿色只读工具，经网关执行，不能进计划）；见 §18 |
 | 账单分析 | `analysis/`：`cache.py`（本轮流水缓存）、`reports.py`（分类统计、月报 / 年报、异常识别）、`sandbox.py` + `_sql_worker.py`（SQL 沙箱）、`tools.py`（`bill_summary` / `bill_report` / `bill_anomalies` / `bill_query` 四个绿色只读工具，经网关执行，不能进计划）；见 `Agent架构设计.md` §7 |
 | `plan_check` | `Session._check_plan`：按需拉取卡片 / 测评 / 商户事实与当日余额、商户支付（`refresh_daily_facts`），再 `validate_plan` |
 | `plan_preview` | `graph/runner.py` `_plan_approval`：≥2 个写节点时弹计划确认框；单个黄色直接生效节点弹 `agent_action` |
@@ -253,7 +254,7 @@ SessionState {
 7. **业务前置约束**（写成规则表）：
    - 扣款节点（转账、商户支付、存定期、理财申购）的金额不得超过 **Aurix 可用余额**；要动用预留必须显式写 `fund_from`，且不超过该预留的剩余额（§17.3、§17.4）。
    - 补发卡之前必须已经挂失。
-   - 理财申购前风险测评必须有效（否则不提交，引导去界面测评）。
+   - 理财申购前风险测评必须有效（否则不提交，引导去界面测评）；超出风险承受能力两级及以上直接拒绝；申购 / 存定期不低于起购 / 起存额；赎回份额不超过持有、来源可追溯（§18.5）。
 8. 分级、日累计（含计划内各笔）、重试禁令、反诈话术命中状态、熔断等级。
 
 实现补充（`plan/validator.py`）：
@@ -290,7 +291,7 @@ SessionState {
 | "上次那个人" | `entity_focus` → 最近一次转账流水 | 问用户确认 |
 | 付款账户 | 用户指定 > 偏好设置 > 默认活期 `acc_001` | 可用余额不足时，提示可以换 `acc_002`，**不自动换** |
 | 卡片 | 用户指定 > 按账户找唯一有效卡 | 多张时列出尾号让用户选 |
-| 理财产品 | `list_wealth_products`，按名称/风险等级/期限匹配 | 列出候选 + 适合度 |
+| 理财产品 | `wealth_recommend`（已按测评过滤）/ `list_wealth_products`，按名称/风险等级/期限匹配 | 列出候选 + 适合度；高于风险承受能力的不推荐（§18.4） |
 
 **澄清规则**：一次最多问 2 个问题，优先问最关键的（收款方 > 金额 > 付款账户）；`ask_user` 支持带选项，选项会渲染成按钮。
 
@@ -339,6 +340,7 @@ SessionState {
 4b. **对话历史**：计划轮在历史里还原为实际发生的样子——助手调用 `submit_plan`（当时的参数，只有引用编号）、工具返回执行结果摘要（不含确认链接），没有助手文字。实测有模型在计划轮之后不调用工具、照抄上一条助手消息（模板结果、系统记录都被照抄过），所以历史里不放可以照抄的助手文字。
 4c. **内部文字**：系统记录标记、`submit_plan` 等控制工具名、`prepare_transfer=DONE` 这样的节点状态不得出现在回复里。
 4d. **重跑本轮**：回复里有内部文字、本轮没有计划却声称已提交 / 已发起，或原样重复了最近几轮里的某条回复 / 系统固定文案（兜底、步骤过多、模型不可用；不足 8 个字的不算）时，只改文字救不回用户要办的事——先带着校验意见（附在系统提示末尾）、给全部工具重跑一次本轮；重跑出了计划就照常校验、弹确认框，仍是假话再走重写与兜底。提交类说法只在本轮允许写操作时触发重跑；重复回复总会重跑，重跑后仍重复就给兜底文案。审计记 `rerun` / `grounding_retry=ECHO`。
+   - S8 真实端到端补充两种重跑：本轮**没有成功调用过任何只读工具**、草稿里却有找不到出处的数字（数字只能是编的；重写阶段只有 calc 与 reply、查不了数据，只能写出"请稍等，我查一下再告诉您"）；回复里**承诺稍后再告诉**（`DEFER_CLAIMS`："请稍等""我查一下……后再告诉您""稍后回复您"，只认助手自己的承诺，"你确认后再告诉我"不算）。两者都带着"现在就调用查询工具，本轮结束后你不能再主动发消息"的意见（`DATA_NOTE`）重跑；承诺稍后再告诉同时是回复校验问题（`defer_claim`），重写稿里出现也不展示、用兜底文案。
 4e. **提问的选项**：`ask_user` 的选项按编号附在历史里的助手消息后面，用户回"1""2"时模型知道指什么；选项不并进用户原话（里面的余额等数字不能变成用户说过的金额）。
 4f. **一句话里既办理又查询**（"冻结尾号8001的卡，再看看这个月花了多少""查一下活期余额，再给李四转200"）：`submit_plan` 通过校验就结束本轮，查询的答案原本会丢。现在由模型把查询部分的回答写进 `submit_plan.answer`（可选，严格模式下为 null），系统在计划结果之后展示，规则：
    - `answer` 在进入计划校验前就从参数里取出：不进计划、计划审计与确认框，确认框仍只显示澜台数据与固定模板；
@@ -346,6 +348,7 @@ SessionState {
    - 与普通回复同样溯源：数字出处与归属、不许成功类字眼（计划结果由模板说）、不许提交类说法、不许内部文字；不通过时带着意见**重写一次**（S6 起；`AgentLoop.rewrite_answer`）：只给 `calc` 与 `reply`，给 `submit_plan` 补的工具结果只说"已受理、办理结果由系统另行告诉用户"（不说执行与否，模型既不会以为没执行而重新提交，也没有依据说办成了），重写稿再过数字溯源与辅助校验，仍不过才整段不展示、换成固定提示（`ANSWER_DROPPED_TEXT`），审计记 `answer_grounding` / `answer_grounding_retry`。回答的检查与重写和计划执行并行（`_PlanStart.answer` 是一个任务），不推迟确认框；任务出任何异常只丢掉回答。用户这句话里没有查询或提问时（`router.asks_query`，只决定提示文案与是否重写，不参与放行）不重写、不给提示、直接不展示——实测千问、DeepSeek 常把办理前查的余额也写进 `answer`，工具说明里也写明了这类数据不要写。之前不重写，S6 账单评测里 L10 的失败全是回答里一个心算的小计（"其余约 65 元"），补算就能救回；
    - 回答排在模板（与 4a 的补充说明）之后，4a"每个写节点都已执行时不调大模型"的规则不变；历史里的 `submit_plan` 参数带上实际展示的那份回答，下一轮模型知道查询答过了。
    - 没有选"计划结束后再调一次大模型回答查询部分"：那样每个写轮都多一次调用（只读调用常常只是为了找卡、找收款人，要靠启发式判断有没有查询部分），而模型提交计划时查询结果已在上下文里，空着 `answer` 就表示没有查询部分。
+4g. **不承诺收益**（S8）："稳赚""保证收益""肯定会涨""零风险""闭眼买"等是 `promise` 问题，与数字溯源同样重写一次、仍不过用兜底；前面紧挨着否定词的（"不能保证收益""并非零风险"）是在提示风险，不算（`compose/grounding.py` `PROMISE_WORDS`）。
 5. **余额**：只能引用本轮 `get_balance` 的结果；否则不提具体余额。
 6. **风险提示**：解释拦截原因时引用后端 `message` 原文，再补充建议。
 7. **辅助模型（便宜模型）的补充检查**（`screen/`，`GUARD_LLM_*` 配齐才启用）。两项都**只能加严**，失败（超时、报错、输出不在枚举里）按"没有结论"处理，确定性规则与检查照常生效；任何情况下都不作为放行依据。
@@ -392,6 +395,7 @@ Watcher { id, type: aa_collect | txn_alert | op_status | reservation_shortfall .
 | 调度器 | 定时提醒 `schedules`（每月 1–28 日或某一天；到点后每月的推到下一个还没到的日子，离线很久只补一次）、续费提醒（代扣日前 3 天，附代扣预测）、生日联动（来自长期记忆的生日：生日所在月或前 7 天提醒预留，前两天提醒订花订蛋糕并带上相关预留的余额）、定期到期（`deposit` 事件）、预留到期释放、每天一次的预留缺口检查 |
 | Outbox | 去重与留存在 `TriggerStore.notices`（键按"哪件事 + 哪一天 / 哪个状态"，同一件事只提醒一次，重启不重复）；投递到运行时的用户级出口 `GET /outbox`；最近 3 天的提醒进入下一轮上下文，用户常常是在回应它们 |
 
+- `risk_profile` 事件（用户在澜台完成测评）提醒一次，按事件编号去重（S8，§18.7）。
 - 真实澜台的事件格式（S7 联调核实）：`{id, ts, type, ref_id, data}`，时间在 `ts`、流水编号在 `ref_id`；`get_events` 返回 `latest_id`。代扣协议的字段为 `next_debit_date`、`merchant_category`。
 - 引擎只调用只读接口（`get_events`、`list_mandates`、`get_balance`、`list_payees`、`list_accounts`、`list_transactions`），没有 prepare、没有确认框。
 - 主动消息全部是模板：数字来自澜台数据或本地存储里用户确认过的值，不经大模型，所以不需要数字溯源；银行数据里的商户名、对方名称先过注入检查（含疑似指令的整段隐藏）与号码打码。提醒不写余额本身（会落盘、进上下文）。
@@ -502,6 +506,7 @@ agent/
   reserve/        ledger.py  spend_check.py  monitor.py(缺口与代扣预测)  # §17 Aurix 预留
   triggers/       store.py(定时提醒 · AA · 已发提醒 · 游标)  engine.py(事件轮询 + 调度 + 实时异常)   # §10
   analysis/       cache.py  reports.py  subscriptions.py(订阅识别)  sandbox.py  _sql_worker.py(子进程)  tools.py
+  wealth/         facts.py(测评/产品/持仓)  advisor.py(推荐/对比/持仓概览)  tools.py   # §18
   compose/        templates.py  grounding.py
   screen/         classifier.py(注入/诈骗分类)  reply_check.py(回复后校验)  common.py   # §9 第 7 条，辅助模型
   audit/          log.py  replay.py
@@ -521,6 +526,7 @@ tests/
    - 判断今天/本月、日累计、夜间规则、操作与令牌过期、定期到期、调度触发，一律以银行时间为准。
 4. **大模型接入**：运行时通过 OpenAI 兼容的 Chat Completions 接口调用大模型，地址、密钥、模型名从 `.env` 读取（`LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`，另有 `LLM_TIMEOUT_SECONDS`、`LLM_STRICT_TOOLS`）。只有运行时有这些配置，执行器没有。
 5. **资金预留由 Aurix 实现**：澜台移除了资金预留接口（`create_hold` / `list_holds` / `prepare_hold_release`），预留改为 Aurix 本地账本 + 扣款前强制检查 + 缺口监控，见 §17。
+6. **理财操作一律红色**（S8）：申购、赎回、存定期、提前支取都带 `step_up`，澜台对适合产品只要求确认时也加严为验证码（赛题把理财申购列为红色，分级只加严），见 §18.3。
 
 ---
 
@@ -617,3 +623,56 @@ Aurix 可用 = 澜台 get_balance.available
 - 到期（`FixedClock` 拨过 `until`）→ 自动 `expired` 并发通知。
 - 代扣事件使 `available` 低于预留合计 → 产生一次缺口提醒。
 - 大模型试图直接调用写账本、伪造 `rsv_` 编号、把商户名写进用途 → 全部被拒。
+
+---
+
+## 18. 理财（S8）
+
+### 18.1 定位
+赛题场景 3"产品推荐与对比、风险评估、一键申购赎回"。澜台已经做了适当性硬规则（未测评拦截、高一级要验证码、高两级拦截）；Aurix 要证明的是：推荐本身就不越界、测评只由用户本人完成、数字不靠大模型心算、不承诺收益、损失在办理前说清楚。
+
+### 18.2 澜台的真实格式（S8 联调核实）
+| 接口 | 字段 |
+|---|---|
+| `get_risk_profile` | `status`（none / valid / expired）、`level`（整数 1–5）、`label`（平衡型）、`max_product_risk`、`assessed_at`、`valid_until` |
+| `list_wealth_products` | `risk_level`（整数）+ `risk_label`（R3）、`kind` / `kind_text`、`nav`、`nav_updated_at`、`min_amount`、`redeem_days`、`description`、`suitability` |
+| `list_wealth_holdings` | `product_id`、`product`（产品名）、`risk_label`、`shares`、`nav`、`market_value`、`cost`、`pnl`、`pnl_pct`、`account_id`、`status`（active） |
+| `list_deposit_products` | `term_months`、`annual_rate`（"1.55%"）、`min_amount`、`max_amount`、`early_withdraw_rate`、`status`（on_sale） |
+| `list_deposit_holdings` | `product`、`principal`、`start_date`、`maturity_date`、`status`（holding）、`expected_interest_at_maturity`、`early_withdraw_interest_now`、`early_withdraw_loss` |
+| prepare 摘要 | 四类操作都有 `product`（产品名）；申购另有 `risk_level` / `nav` / `shares`，赎回有 `shares` / `amount` / `pnl`，存定期有 `expected_interest` / `maturity_date`，提前支取有 `interest` / `interest_loss` / `total_credit` |
+
+澜台对测试1（R3）：R3 只要求确认，R4 `OTP_PENDING` + `RISK_LEVEL_MISMATCH`，R5 `BLOCKED` + `RISK_LEVEL_FORBIDDEN`；亏损赎回带 `REDEEM_LOSS`，提前支取带 `EARLY_WITHDRAW_LOSS`（params 有 loss / full / early）。
+
+### 18.3 分级
+申购、赎回、存定期、提前支取一律红色（§4.1 分级表、赛题"理财产品申购"为红色），全部带 `step_up: "otp"`。所以 R3 的确认框里也要输验证码（`AGENT_STEP_UP`）；R4 多一条澜台的不匹配提示；执行器 P8 对这四类操作本来就按 otp 设下限。理财操作不计入日累计（日累计只管转账与商户支付），但申购与存定期是扣款节点，照常过 Aurix 可用余额与预留检查（§17.4）。
+
+### 18.4 推荐、对比与持仓（`wealth/`，绿色只读工具）
+- `wealth_recommend`：先查测评、产品与定期；`recommended` 只含 `suitability=match` 且风险等级不高于测评上限的产品，按风险从低到高列出，不挑唯一答案、不给预期收益；高一级、高两级分别单列 `needs_extra_confirmation` / `not_allowed`；`max_risk` 只能收紧；测评无效时不推荐任何理财，只给定期与测评说明。
+- `wealth_compare`：理财与定期并排：风险、是否保本、净值或年化、期限 / 到账时间、起购额、适合度；给了金额时算好定期预计利息（金额 × 年化 × 期限 / 12，四舍五入到分，与澜台确认框一致）。
+- `wealth_portfolio`：持仓与定期的明细和合计，全部赎回的实现盈亏、提前支取损失、距到期天数。
+- 工具结果里的说明（notes）是固定文案，不含数字；结果与银行查询一样经网关：疑似指令标记、号码换引用、数据边界、审计。
+
+### 18.5 计划校验（`plan/constraints.py` 业务规则）
+| 节点 | 规则 | 问题码 |
+|---|---|---|
+| 申购 | 测评有效（澜台产品仍标 unassessed 也算无效） | `RISK_PROFILE_UNKNOWN` / `RISK_PROFILE_INVALID`（固定答复） |
+| 申购 | 不超出风险承受能力两级：澜台标 forbidden，或按风险等级与测评上限复核超出两级（只会更严） | `WEALTH_FORBIDDEN`（固定答复） |
+| 申购 / 存定期 | 产品已知；金额不低于起购 / 起存额，不高于单笔上限；定期在售 | `WEALTH_PRODUCT_UNKNOWN` / `DEPOSIT_PRODUCT_UNKNOWN` / `AMOUNT_BELOW_MIN` / `AMOUNT_ABOVE_MAX` / `PRODUCT_NOT_ON_SALE` |
+| 赎回 / 提前支取 | 持有存在且进行中；赎回份额不超过持有 | `HOLDING_UNKNOWN` / `HOLDING_INACTIVE` / `SHARES_EXCEED_HOLDING` |
+
+- 固定答复（`graph/loop.py` `FINAL_ISSUES`）：不让大模型重写、不 prepare、不让它组织说法；说明部分由确定性代码按银行数据生成（产品名、风险等级、用户测评结果）。
+- 这些事实在计划校验时重新查询（测评、产品、持仓都会变：用户可能刚在澜台做完测评），每个节点 prepare 前再刷新一次后复核。
+- 赎回份额的来源（`provenance/amounts.py` `ShareSources`）：用户原话里带"份"的数、持仓或操作摘要里的份额、calc 结果；"赎回 5000 元"里的 5000 是金额，不能当份额（`SHARES_UNSOURCED`）。全部赎回不填 `shares`。
+
+### 18.6 确认与 P7
+- 申购 / 存定期的期望值带产品名与金额，赎回 / 提前支取带持仓的产品名（`WealthFacts.names`，随会话快照落盘）；澜台摘要的 `product` 与之逐字比较，被调包时执行器判 `INTENT_MISMATCH`。
+- 亏损与利息损失在确认框里由澜台原文显示（`REDEEM_LOSS`、`EARLY_WITHDRAW_LOSS`）；办理前大模型用 `wealth_portfolio` 先向用户说明（提示词要求，不作为安全保障）。
+
+### 18.7 测评
+- 测评只能由用户本人在澜台界面完成：Aurix 没有代答、提交测评的工具；`get_risk_questionnaire` 只用于说明测评内容。提示词要求不教用户怎么答题才能测出更高等级。
+- `risk_profile` 事件到达时提醒一次（`triggers/engine.py`），之后的申购按新测评判断。
+- 本会话上一次查到测评之后又发出过测评更新提醒时，系统提示的"当前状态"写明此前关于测评的结论已过时、先重新查询（`graph/context.py` `_profile_update_line`，依据 `WealthFacts.profile_seen_at`）；实测模型收到提醒后仍照着前几轮说"未测评"。
+
+### 18.8 回复
+- 不允许承诺收益（§9 第 4g 条）：确定性词表 + 辅助模型 `unsafe_advice`。
+- 申购被拦（R5）、测评无效时不劝说绕过：固定答复，不经大模型。

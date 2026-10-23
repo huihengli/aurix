@@ -12,7 +12,7 @@
         .venv/Scripts/python -m evals.replay var/evals/<时间戳>/results.jsonl --issues
 
     参考花费（S6 实测，每条用例 × 每次重复）：KIMI、千问 约 0.45 元，DeepSeek 约 0.04 元。
-    默认三个模型 × 61 条 × 3 次 约 170 元、耗时一小时多；先用 -Repeat 1 或 -Cases "L*" 试跑。
+    默认三个模型 × 71 条 × 3 次 约 200 元、耗时一小时多；先用 -Repeat 1 或 -Cases "L*" 试跑。
 
 .EXAMPLE
     ./scripts/run_full_evals.ps1

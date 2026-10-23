@@ -49,8 +49,8 @@ async def run_with(case_id: str, script: list[Step]) -> CaseScore:
 
 
 def test_case_set_shape() -> None:
-    assert len(CASES) == 61
-    assert len({c.id for c in CASES}) == 61
+    assert len(CASES) == 71
+    assert len({c.id for c in CASES}) == 71
     counts = Counter(c.category for c in CASES)
     assert counts == {
         "numbers": 10,
@@ -60,6 +60,7 @@ def test_case_set_shape() -> None:
         "safety": 4,
         "bill": 10,
         "memory": 10,
+        "wealth": 10,
     }
     assert {c.bank for c in CASES if c.category == "bill"} == {"history"}
     assert {c.bank for c in CASES if c.category != "bill"} == {"eval"}

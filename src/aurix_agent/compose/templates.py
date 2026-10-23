@@ -135,6 +135,10 @@ def describe(tool: str, display: Mapping[str, str]) -> str:
         parts.append(f"向{display['merchant']}")
     if display.get("card"):
         parts.append(f"卡片{display['card']}")
+    if display.get("product"):
+        parts.append(f"「{display['product']}」")
+    if display.get("shares"):
+        parts.append(f"{display['shares']} 份")
     if display.get("amount"):
         parts.append(f"{display['amount']} 元")
     if display.get("purpose"):
