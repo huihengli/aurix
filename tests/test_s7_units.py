@@ -296,7 +296,23 @@ def test_subscriptions_from_mandates_and_history() -> None:
     # 超市（每月多次）、生活缴费（金额波动大）、转账都不算订阅
     assert "澜选超市" not in names and "澜城公用事业" not in names and "李四" not in names
     assert out["monthly_total"] == "5561.00"
+    assert out["monthly_total_essential"] == "5500.00"
     assert out["monthly_total_excluding_essential"] == "61.00"
+    assert out["cancelled"] == []
+
+
+def test_cancelled_mandate_is_not_counted_even_with_monthly_history() -> None:
+    """取消澜视频会员的代扣后：流水里过去每月都扣过，但不能再算进每月合计，也没有下次扣款日。"""
+    rows = [t for raw in history_rows(_txn) if (t := parse_txn(raw))]
+    mandates = _mandates()
+    video = next(m for m in mandates if m["merchant"] == "澜视频会员")
+    video["status"] = "cancelled"
+    out = find_subscriptions(rows, mandates, today=TODAY)
+    assert "澜视频会员" not in {i["name"] for i in out["items"]}
+    (gone,) = out["cancelled"]
+    assert gone["name"] == "澜视频会员" and gone["amount"] == "25.00"
+    assert out["monthly_total"] == "5524.00"
+    assert out["monthly_total_excluding_essential"] == "24.00"
 
 
 def _txn(

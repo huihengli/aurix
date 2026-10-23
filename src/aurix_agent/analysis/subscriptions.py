@@ -31,6 +31,7 @@ _CANDIDATE_CATEGORIES = frozenset({"autopay", "other"})
 ESSENTIAL_GROUPS = frozenset({"居住", "还款"})
 ESSENTIAL_WORDS = ("房租", "房东", "还款", "信用卡", "物业", "贷款")
 ESSENTIAL_NOTE = "房租、信用卡还款等必要扣款取消后商户无法继续扣款，需要另行安排，不建议随意取消"
+CANCELLED_NOTE = "cancelled 里的代扣已经取消，以后不会再扣，不计入每月合计"
 
 
 def mandate_date(m: Mapping[str, Any]) -> date | None:
@@ -99,6 +100,13 @@ def find_subscriptions(
     recurring = _recurring(rows, start)
     items: list[dict[str, Any]] = []
     matched: set[str] = set()
+    # 代扣已取消的商户：流水里过去每月都扣，但以后不会再扣，不能再算进每月合计（真实端到端里
+    # 取消澜视频会员后，合计仍把它算进去，回复自相矛盾）
+    cancelled = {
+        str(m.get("merchant") or "").strip()
+        for m in mandates
+        if m.get("status", "active") == "cancelled"
+    }
     for m in mandates:
         if m.get("status", "active") != "active":
             continue
@@ -121,35 +129,40 @@ def find_subscriptions(
                 today=today,
             )
         )
+    ended: list[dict[str, Any]] = []
     for name, hist in sorted(recurring.items()):
         if name in matched:
             continue
         last = hist[-1]
-        items.append(
-            _item(
-                name=name,
-                amount=last.amount,
-                group=merchant_group(last),
-                source="history",
-                mandate_id=None,
-                next_date=add_months(last.day, 1),
-                hist=hist,
-                today=today,
-            )
+        item = _item(
+            name=name,
+            amount=last.amount,
+            group=merchant_group(last),
+            source="history",
+            mandate_id=None,
+            next_date=None if name in cancelled else add_months(last.day, 1),
+            hist=hist,
+            today=today,
         )
+        (ended if name in cancelled else items).append(item)
     items.sort(key=lambda i: (i["next_date"] or "9999", i["name"]))
-    total = sum((Decimal(i["amount"]) for i in items if i["amount"]), Decimal("0"))
-    optional = sum(
-        (Decimal(i["amount"]) for i in items if i["amount"] and not i["essential"]), Decimal("0")
-    )
+    counted = [i for i in items if i["amount"]]
+    total = sum((Decimal(i["amount"]) for i in counted), Decimal("0"))
+    essential = sum((Decimal(i["amount"]) for i in counted if i["essential"]), Decimal("0"))
     return {
         "as_of": today.isoformat(),
         "lookback_from": start.isoformat(),
         "count": len(items),
         "items": items,
+        # 各项合计都已算好：回复里分组说小计时直接引用，不要自己相加
         "monthly_total": money(total),
-        "monthly_total_excluding_essential": money(optional),
+        "monthly_total_essential": money(essential),
+        "monthly_total_excluding_essential": money(total - essential),
         "essential_note": ESSENTIAL_NOTE,
+        "cancelled": [
+            {"name": i["name"], "amount": i["amount"], "last_date": i["last_date"]} for i in ended
+        ],
+        "cancelled_note": CANCELLED_NOTE,
     }
 
 
