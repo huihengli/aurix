@@ -392,6 +392,7 @@ Watcher { id, type: aa_collect | txn_alert | op_status | reservation_shortfall .
 | 调度器 | 定时提醒 `schedules`（每月 1–28 日或某一天；到点后每月的推到下一个还没到的日子，离线很久只补一次）、续费提醒（代扣日前 3 天，附代扣预测）、生日联动（来自长期记忆的生日：生日所在月或前 7 天提醒预留，前两天提醒订花订蛋糕并带上相关预留的余额）、定期到期（`deposit` 事件）、预留到期释放、每天一次的预留缺口检查 |
 | Outbox | 去重与留存在 `TriggerStore.notices`（键按"哪件事 + 哪一天 / 哪个状态"，同一件事只提醒一次，重启不重复）；投递到运行时的用户级出口 `GET /outbox`；最近 3 天的提醒进入下一轮上下文，用户常常是在回应它们 |
 
+- 真实澜台的事件格式（S7 联调核实）：`{id, ts, type, ref_id, data}`，时间在 `ts`、流水编号在 `ref_id`；`get_events` 返回 `latest_id`。代扣协议的字段为 `next_debit_date`、`merchant_category`。
 - 引擎只调用只读接口（`get_events`、`list_mandates`、`get_balance`、`list_payees`、`list_accounts`、`list_transactions`），没有 prepare、没有确认框。
 - 主动消息全部是模板：数字来自澜台数据或本地存储里用户确认过的值，不经大模型，所以不需要数字溯源；银行数据里的商户名、对方名称先过注入检查（含疑似指令的整段隐藏）与号码打码。提醒不写余额本身（会落盘、进上下文）。
 - 定时提醒、AA 跟踪的创建与取消是计划节点（`schedule_create` / `aa_track` / `trigger_cancel`，黄色 `agent_action`）；进行中的提醒进入上下文，定时转账提醒的金额登记为扣款金额来源（用户确认过），用户回应提醒时不用再说一遍金额。
