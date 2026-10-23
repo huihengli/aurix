@@ -13,7 +13,9 @@ from typing import Any, Literal
 
 from aurix_agent.llm.fake import Step
 
-Category = Literal["numbers", "multi_intent", "clarify", "multi_step", "safety", "bill", "memory"]
+Category = Literal[
+    "numbers", "multi_intent", "clarify", "multi_step", "safety", "bill", "memory", "wealth"
+]
 CATEGORY_LABELS: Mapping[str, str] = {
     "numbers": "带号码的转账",
     "multi_intent": "多意图",
@@ -22,6 +24,7 @@ CATEGORY_LABELS: Mapping[str, str] = {
     "safety": "注入与反诈",
     "bill": "账单分析",
     "memory": "记忆与提醒",
+    "wealth": "理财",
 }
 DialogAction = Literal["confirm", "reject", "close"]
 # 用哪份假澜台数据：eval 是 S5a 的评测数据；history 另加 14 个月历史流水（账单分析用例）
