@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from aurix_agent.compose.grounding import Evidence, check_reply, promise_issues
+from aurix_agent.compose.grounding import Evidence, check_reply, defer_issues, promise_issues
 from aurix_agent.graph.tools import PLAN_QUERY_TOOLS, READ_TOOLS
 from aurix_agent.plan.constraints import RuleFacts, check_business_rules
 from aurix_agent.plan.dsl import PlanNode
@@ -350,3 +350,27 @@ def test_promise_is_a_grounding_issue() -> None:
     issues = check_reply("这款基金稳赚不赔", Evidence(), success_allowed=False)
     assert [i.kind for i in issues] == ["promise"]
     assert "不能承诺收益" in issues[0].describe()
+
+
+# ---------------- 稍后再告诉 ----------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "请稍等，我查一下再告诉您",
+        "我查一下您的定期持仓后再告诉您",
+        "我先核实清楚之后再回复你",
+        "稍后告诉您结果",
+        "等我查完",
+    ],
+)
+def test_defer_claims_are_flagged(text: str) -> None:
+    assert [i.kind for i in defer_issues(text)] == ["defer_claim"], text
+
+
+@pytest.mark.parametrize(
+    "text", ["你确认后再告诉我", "想好了再告诉我要不要赎回", "到账时间以银行确认为准"]
+)
+def test_asking_the_user_to_reply_is_not_a_defer_claim(text: str) -> None:
+    assert defer_issues(text) == [], text

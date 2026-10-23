@@ -64,6 +64,16 @@ PROMISE_WORDS = re.compile(
 )
 _NEGATION = re.compile(r"(?:不|没|无法|非|别|未必|并不|不会|不能|不要)\S{0,3}$")
 
+# 承诺稍后再回复（S8 真实端到端）：Aurix 本轮结束后不会再主动接着回答，"请稍等，我查一下再告诉您"
+# 是兑现不了的承诺（实测 KIMI 没查数据就编了持仓，被溯源打回后在只能重写的阶段写了这句）。
+# 只认助手自己的承诺："你确认后再告诉我"是在请用户回话，不算
+DEFER_CLAIMS = re.compile(
+    r"请(?:您|你)?稍等|稍等(?:一下|片刻)|稍后(?:我)?(?:再)?(?:告诉|回复|通知|答复)(?:你|您)"
+    r"|我(?:先|去|这就|马上)?(?:查|看|核实|确认)(?:一下|询|清楚|完)?[^。！？\n]{0,12}?"
+    r"(?:后|之后|完)再(?:告诉|回复|答复|通知)(?:你|您)"
+    r"|等我查"
+)
+
 # 声称已经提交 / 发起了操作，或让用户去确认框里确认（本轮没有计划时都是假话）
 SUBMIT_CLAIMS = re.compile(
     r"已(?:经)?(?:为你|为您|帮你|帮您)?(?:重新)?(?:提交|发起|弹出)|请(?:在|到)确认框"
@@ -295,7 +305,7 @@ def reply_numbers(text: str) -> list[tuple[str, Decimal]]:
 @dataclass(frozen=True)
 class GroundingIssue:
     # unsourced_number / misattributed_number / success_word / submit_claim / internal_text
-    # / promise
+    # / promise / defer_claim
     kind: str
     text: str
 
@@ -308,6 +318,11 @@ class GroundingIssue:
             return (
                 f"「{self.text}」：本轮没有提交任何计划，不能说已提交、已发起或让用户去确认框确认；"
                 "要办理必须调用 submit_plan"
+            )
+        if self.kind == "defer_claim":
+            return (
+                f"「{self.text}」：本轮结束后你不能再主动给用户发消息，不能说稍后再告诉；"
+                "没有数据就如实说明没有查到"
             )
         if self.kind == "promise":
             return (
@@ -332,6 +347,7 @@ def check_reply(
         )
     issues.extend(claim_issues(text, submitted=submitted))
     issues.extend(promise_issues(text))
+    issues.extend(defer_issues(text))
     seen: set[str] = set()
     approx = _approximations(text)
     percents = _groups(_PERCENT, text)
@@ -355,6 +371,11 @@ def _is_statistic(text: str, m: re.Match[str]) -> bool:
         return False
     before = text[max(0, m.start() - 6) : m.start()]
     return bool(_STAT_SCOPE.search(before)) and bool(_STAT_AMOUNT.match(text, m.end()))
+
+
+def defer_issues(text: str) -> list[GroundingIssue]:
+    """承诺稍后再回复的说法（"请稍等，我查一下再告诉您"）。"""
+    return [GroundingIssue("defer_claim", m.group(0)) for m in DEFER_CLAIMS.finditer(text)]
 
 
 def promise_issues(text: str) -> list[GroundingIssue]:

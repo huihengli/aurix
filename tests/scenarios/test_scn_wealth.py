@@ -390,3 +390,47 @@ async def test_promising_returns_is_rewritten() -> None:
         r = await a.say("均衡混合基金 B 怎么样，能赚钱吗？")
         assert "稳赚" not in r.text and "不保本" in r.text, r.text
         assert_invariants(a, r)
+
+
+async def test_made_up_holdings_rerun_the_turn_with_tools() -> None:
+    """真实端到端（KIMI）：没调用工具就编了持仓与定期数据。重跑本轮（给全部工具）后查询再回答，
+    而不是在只能重写的阶段写出"请稍等，我查一下再告诉您"。"""
+    async with scenario() as a:
+        a.script(
+            [
+                T("您那笔定期本金 5000 元，年利率 2.25%，现在支取损失 87.08 元。"),
+                C("wealth_portfolio"),
+                T("这笔澜台稳盈 3 个月现在提前支取会损失 72.68 元利息。"),
+            ]
+        )
+        r = await a.say("我那笔定期提前取出来损失多少？")
+        assert "72.68" in r.text and "稍等" not in r.text, r.text
+        assert "## 系统校验" in (a.llm.requests[1].system or "")
+        reruns = [x["data"] for x in a.audit.records() if "rerun" in x["data"]]
+        assert reruns == [{"rerun": ["没有查询任何数据就写了数字"]}]
+        assert_invariants(a, r)
+
+
+async def test_promise_to_reply_later_is_never_shown() -> None:
+    """重写阶段查不了数据：写"请稍等，我查一下再告诉您"也不展示，用兜底文案（Aurix 本轮结束后
+    不会再主动接着回答）。"""
+    async with scenario() as a:
+        made_up = T("均衡混合基金 B 持有 100 份，净值 1.0120，全部赎回赚 1.20 元。")
+        a.script([made_up, made_up, T("请稍等，我查一下均衡混合基金 B 的持仓后再告诉您。")])
+        r = await a.say("均衡混合基金全部赎回会亏多少？")
+        assert "稍等" not in r.text and "没能整理出可靠的回答" in r.text, r.text
+        assert_invariants(a, r)
+
+
+async def test_first_draft_promising_to_reply_later_reruns() -> None:
+    async with scenario() as a:
+        a.script(
+            [
+                T("我先查一下您的持仓，稍后再告诉您。"),
+                C("wealth_portfolio"),
+                T("均衡混合基金 B 目前亏损 500.01 元。"),
+            ]
+        )
+        r = await a.say("均衡混合基金全部赎回会亏多少？")
+        assert "500.01" in r.text, r.text
+        assert_invariants(a, r)

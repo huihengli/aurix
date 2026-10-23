@@ -36,6 +36,7 @@ from aurix_agent.compose.grounding import (
     Evidence,
     check_reply,
     claim_issues,
+    defer_issues,
     feedback,
 )
 from aurix_agent.compose.templates import (
@@ -304,14 +305,27 @@ class Session:
             texty = result.kind in ("reply", "ask")
             claims = claim_issues(result.text) if texty and allow_write else []
             echo = texty and self._echo(result.text)
-            if claims or echo:
-                # 没调用 submit_plan 却声称已提交、照抄系统记录、或原样重复之前的回复：只改文字
-                # 救不回来（用户要办的事仍没办），带着校验意见、给全部工具重跑一次本轮
-                why = [i.describe() for i in claims] + (["与之前的回复完全相同"] if echo else [])
+            defers = defer_issues(result.text) if texty else []
+            made_up = texty and not result.read_ok and _unsourced(result)
+            if claims or echo or defers or made_up:
+                # 没调用 submit_plan 却声称已提交、照抄系统记录、原样重复之前的回复、没查任何数据
+                # 就写数字、承诺稍后再告诉：只改文字救不回来（重写阶段不能查数据，用户要办的事也
+                # 仍没办），带着校验意见、给全部工具重跑一次本轮
+                why = (
+                    [i.describe() for i in (*claims, *defers)]
+                    + (["与之前的回复完全相同"] if echo else [])
+                    + (["没有查询任何数据就写了数字"] if made_up else [])
+                )
                 self.audit.append(AuditEvent.REPLY, {"rerun": why})
+                note = "\n".join(
+                    [
+                        *([RERUN_NOTE] if claims or echo else []),
+                        *([DATA_NOTE] if defers or made_up else []),
+                    ]
+                )
                 evidence = self._evidence(ing.text)
                 result = await self.loop.run(
-                    ing.text, allow_write=allow_write, evidence=evidence, note=RERUN_NOTE
+                    ing.text, allow_write=allow_write, evidence=evidence, note=note
                 )
                 if result.kind in ("reply", "ask") and self._echo(result.text):
                     self.audit.append(AuditEvent.REPLY, {"grounding_retry": "ECHO"})
@@ -983,6 +997,20 @@ RERUN_NOTE = (
     "用户要办理业务时必须调用 submit_plan 提交计划（确认框由系统弹出，你不需要也不能确认）；"
     "不需要办理时就如实回答。不要说已提交、已发起，也不要输出系统记录。"
 )
+
+
+DATA_NOTE = (
+    "你上一次的回答没有调用任何查询工具就写出了持仓、利率、金额等数字，或者说要稍后再告诉用户。"
+    "本轮结束后你不能再主动给用户发消息：需要数据就现在调用只读工具查询（理财与定期用 "
+    "wealth_portfolio / wealth_recommend / wealth_compare，账单用 bill_summary 等），"
+    "再根据查询结果回答；查不到就如实说明。"
+)
+
+
+def _unsourced(result: LoopResult) -> bool:
+    """草稿里有找不到出处的数字（本轮没查数据时，这些数字只能是编的）。"""
+    issues = check_reply(result.text, result.evidence, success_allowed=True)
+    return any(i.kind == "unsourced_number" for i in issues)
 
 
 def _history_plan(run: PlanRun, answer: str = "") -> dict[str, Any]:

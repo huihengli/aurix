@@ -101,6 +101,8 @@ class LoopResult:
     evidence: Evidence = field(default_factory=Evidence)
     messages: list[Message] = field(default_factory=list)
     system: str = ""
+    # 本轮是否成功调用过只读工具：没查过任何数据却写了数字，说明数字是编的（会话据此重跑本轮）
+    read_ok: bool = False
 
 
 class AgentLoop:
@@ -162,7 +164,9 @@ class AgentLoop:
         last_issues: list[PlanIssue] = []
 
         def done(kind: Literal["reply", "ask", "plan", "final", "fail"], **kw: Any) -> LoopResult:
-            return LoopResult(kind, evidence=evidence, messages=messages, system=system, **kw)
+            return LoopResult(
+                kind, evidence=evidence, messages=messages, system=system, read_ok=read_ok, **kw
+            )
 
         for _ in range(MAX_STEPS):
             resp = await self.complete(LLMRequest(system=system, messages=messages, tools=tools))
