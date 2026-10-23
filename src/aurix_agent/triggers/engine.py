@@ -6,7 +6,8 @@
   - `txn_in` → AA 跟踪：对方名称包含参与人称呼、金额等于应收 → 记为已收，汇报进度；
   - `txn_out` → 实时异常提醒（境外、大额、首次商户；夜间只作辅助信号，与 `bill_anomalies` 同一
     口径），附"冻结卡片"的快捷回复；有预留的账户再查一次预留缺口；
-  - `deposit` → 定期到期兑付通知。
+  - `deposit` → 定期到期兑付通知；
+  - `risk_profile` → 用户在澜台完成风险测评后提醒一次（测评只能由用户本人提交，S8）。
 - **调度**（按银行日期）：续费提醒（代扣日前 3 天，附代扣预测）、定时转账 / 普通提醒到点、
   生日联动（生日所在月提醒预留、生日前两天提醒订花订蛋糕并带上预留余额）、预留到期释放通知、
   AA 跟踪到期、每天一次的预留缺口检查。
@@ -41,6 +42,7 @@ from aurix_agent.reserve import ReservationLedger
 from aurix_agent.reserve.ledger import ReservationStatus
 from aurix_agent.reserve.monitor import ShortfallMonitor, mandate_gap
 from aurix_agent.triggers.store import Notice, Schedule, TriggerStore, money
+from aurix_agent.wealth.facts import risk_level
 from aurix_common.clock import Clock
 from aurix_common.redact import redact
 
@@ -185,6 +187,8 @@ class TriggerEngine:
                     debits.setdefault(d["account_id"], []).append(ev)
                 elif kind == "deposit" and d.get("status") == "matured":
                     self._deposit(out, ev, d)
+                elif kind == "risk_profile":
+                    self._risk_profile(out, ev, d)
             nxt = data.get("next_after_id")
             if isinstance(nxt, int) and not isinstance(nxt, bool) and nxt > after:
                 after = nxt
@@ -242,6 +246,18 @@ class TriggerEngine:
         detail = f"：{'，'.join(parts)}" if parts else ""
         text = f"🏦 定期存款 {holding} 已到期自动兑付{detail}。"
         self._emit(out, Notice(f"deposit:{holding}:{ev.get('id')}", "deposit_matured", text))
+
+    def _risk_profile(self, out: list[Notice], ev: Mapping[str, Any], d: Mapping[str, Any]) -> None:
+        level = risk_level(d.get("level"))
+        label = safe_name(d.get("label")) if d.get("label") else ""
+        tag = f"R{level}" if level else ""
+        what = f"「{label}」（{tag}）" if label and tag else (f"「{label}」" if label else tag)
+        result = f"已更新为{what}" if what else "已完成"
+        text = (
+            f"📝 你的风险测评{result}。之后买理财会按新的测评结果判断适合度，"
+            "需要的话我可以帮你看看适合的产品。"
+        )
+        self._emit(out, Notice(f"risk_profile:{ev.get('id')}", "risk_profile", text))
 
     async def _anomalies(
         self, out: list[Notice], account: str, evs: list[Mapping[str, Any]]
