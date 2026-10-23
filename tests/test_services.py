@@ -1,6 +1,8 @@
 import ast
+import inspect
 import pathlib
 
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from aurix_agent.runtime.app import create_app as create_runtime
@@ -75,3 +77,19 @@ def test_no_executor_token_literal_in_runtime() -> None:
     """运行时不处理执行器令牌：源码不引用 EXECUTOR_TOKEN_PREFIX（只认 lt_a_，其它一律拒绝）。"""
     for path in (SRC / "aurix_agent").rglob("*.py"):
         assert "EXECUTOR_TOKEN_PREFIX" not in path.read_text(encoding="utf-8"), path.name
+
+
+def test_http_endpoints_run_on_the_event_loop() -> None:
+    """接口一律 async def：同步接口会被 FastAPI 放进线程池，与事件循环里的确认框、主动消息并发
+    读写。实测 `/ui/dialogs` 在线程里读到刚登记、还没生成 nonce 的确认框，
+    用户点确认报 ACTION_INVALID。"""
+    for app in (
+        create_runtime(RuntimeSettings(_env_file=None)),  # type: ignore[call-arg]
+        create_executor(ExecutorSettings(_env_file=None)),  # type: ignore[call-arg]
+    ):
+        sync = [
+            r.path
+            for r in app.routes
+            if isinstance(r, APIRoute) and not inspect.iscoroutinefunction(r.endpoint)
+        ]
+        assert sync == [], sync

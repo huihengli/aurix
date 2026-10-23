@@ -211,7 +211,7 @@ def create_app(
         return state.vault.user_for_ui_session(token)
 
     @app.get("/healthz")
-    def healthz() -> dict[str, str]:
+    async def healthz() -> dict[str, str]:
         return {"status": "ok", "service": "executor", "env": settings.app_env.value}
 
     # ---------------- 运行时通道：银行操作确认 ----------------
@@ -349,7 +349,7 @@ def create_app(
     # ---------------- 确认 UI 通道 ----------------
 
     @app.get("/ui/authorize", response_class=HTMLResponse)
-    def authorize_page() -> str:
+    async def authorize_page() -> str:
         return AUTHORIZE_PAGE
 
     @app.post("/ui/authorize")
@@ -407,7 +407,7 @@ def create_app(
         return resp
 
     @app.get("/ui/dialogs")
-    def list_dialogs(request: Request) -> JSONResponse:
+    async def list_dialogs(request: Request) -> JSONResponse:
         user = ui_user(request)
         if user is None:
             return _error(401, "UI_UNAUTHORIZED", "请先在授权接入页完成授权")
@@ -415,7 +415,7 @@ def create_app(
         return JSONResponse({"dialogs": [d.model_dump(mode="json") for d in dialogs]})
 
     @app.get("/ui/dialogs/{cid}")
-    def get_dialog(cid: str, request: Request) -> JSONResponse:
+    async def get_dialog(cid: str, request: Request) -> JSONResponse:
         user = ui_user(request)
         if user is None:
             return _error(401, "UI_UNAUTHORIZED", "请先在授权接入页完成授权")
