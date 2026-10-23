@@ -20,7 +20,7 @@ from typing import Any, Literal
 from aurix_agent.audit import AuditEvent, AuditLog
 from aurix_agent.compose.grounding import Evidence
 from aurix_agent.compose.templates import CLARIFY_PREFIX, LLM_DOWN_TEXT, LOOP_EXHAUSTED_TEXT
-from aurix_agent.graph.context import history_messages, system_message
+from aurix_agent.graph.context import active_reservations, history_messages, system_message
 from aurix_agent.graph.gateway import ToolGateway, error_content
 from aurix_agent.graph.state import SessionState
 from aurix_agent.graph.tools import (
@@ -133,13 +133,15 @@ class AgentLoop:
         self, user_text: str, *, allow_write: bool, evidence: Evidence, note: str | None = None
     ) -> LoopResult:
         """`note`：重跑本轮时附在系统提示末尾的校验意见。"""
+        active = {v["reservation_id"] for v in active_reservations(self.state)}
+        self.state.reservation_ids_seen |= active  # 上下文里列出的预留（见 active_reservations）
         system = system_message(self.state, allow_write=allow_write)
         if note:
             system = f"{system}\n\n## 系统校验\n{note}"
         tools = build_tools(
             self.state.vault,
             allow_write=allow_write,
-            reservations=self.state.reservation_ids_seen,
+            reservations=active,  # fund_from 只能选进行中的预留，已关闭的旧编号不出现
         )
         messages = [*history_messages(self.state), Message(role="user", content=user_text)]
         specs = {s.name: s for s in tools}

@@ -56,7 +56,7 @@ from aurix_agent.compose.templates import (
     plan_header,
 )
 from aurix_agent.confirm_client import ConfirmClient
-from aurix_agent.graph.context import RECENT_TURNS
+from aurix_agent.graph.context import RECENT_TURNS, active_reservations
 from aurix_agent.graph.gateway import ToolGateway, audit_repairs
 from aurix_agent.graph.loop import AgentLoop, LoopResult, PlanCheck
 from aurix_agent.graph.persist import SessionStore, restore_session
@@ -602,6 +602,7 @@ class Session:
         ev.add_text(self.state.clock.now().date().isoformat())
         ev.add_text(" ".join(SERVICE_NUMBERS))  # 反诈专线等公共服务号码可以直接引用
         st = self.state
+        ev.add_data(active_reservations(st))
         if st.memory is not None:
             ev.add_data(st.memory.view(st.user_id))
         if st.triggers is not None:

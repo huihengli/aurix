@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date
 from decimal import Decimal
 from typing import Any
@@ -175,3 +176,50 @@ async def test_reservation_expiry_releases_and_notifies() -> None:
         rsv = a.ledger.get(rid)
         assert rsv is not None and rsv.status is ReservationStatus.EXPIRED
         assert [n for n in await a.tick() if n.kind == "reserve_expired"] == []
+
+
+def _release(a: AgentHarness, rsv_id: str) -> None:
+    """测试造数据：相当于用户之前已在确认框里同意释放这笔预留。"""
+    payload = {"reservation_id": rsv_id}
+    approval = LedgerApproval(
+        "reserve_release", "pln_seed", "n1", change_hash("reserve_release", payload)
+    )
+    a.ledger.release(approval=approval, reservation_id=rsv_id)
+
+
+async def test_active_reservation_is_in_context_and_usable_without_reserve_list() -> None:
+    """真实端到端：新建的预留大模型看不到编号，订蛋糕没写 fund_from、释放时选了早先查到的
+    旧预留。现在进行中的预留在上下文里，编号可以直接用；已关闭的旧编号不在 fund_from 里。"""
+    async with s7() as a:
+        old = _reserve(a, "20")
+        _release(a, old)
+        new = _reserve(a, "100")
+        a.script([plan("用预留订蛋糕", _pay("n1", "mch_cake", "50", new))])
+        task = a.say_later("用预留的钱订一个50元的蛋糕")
+        await a.click("confirm")
+        r = await task
+        req = a.llm.requests[0]
+        assert new in req.system and "旅行" in req.system and old not in req.system
+        node_schemas = json.dumps([t.input_schema for t in req.tools if t.name == "submit_plan"])
+        assert new in node_schemas and old not in node_schemas
+        assert r.plan is not None and r.plan["status"] == PlanStatus.SUCCEEDED, r.text
+        done = a.ledger.get(new)
+        assert done is not None and done.drawn == Decimal("50.00")
+        assert_invariants(a, r)
+
+
+async def test_releasing_a_closed_reservation_is_rejected_before_any_dialog() -> None:
+    async with s7() as a:
+        old = _reserve(a, "20")
+        _release(a, old)
+        a.script(
+            [
+                C("reserve_list", account_id="acc_001", include_closed=True),
+                plan("释放", node("n1", "reserve_release", reservation_id=old)),
+                T("这笔预留已经关闭了，不需要再释放。"),
+            ]
+        )
+        r = await a.say("把那笔预留释放掉")
+        assert "RESERVATION_CLOSED" in rejection_codes(a), r.text
+        assert not a.clicks
+        assert_invariants(a, r)

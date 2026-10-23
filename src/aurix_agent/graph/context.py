@@ -76,6 +76,11 @@ _PROMPT_LINES = (
     "查提醒与 AA 进度用 trigger_list，取消用 trigger_cancel。",
     "- 订阅、自动续费、代扣：用 bill_subscriptions（每月合计已算好）；取消代扣用 "
     "prepare_mandate_cancel，房租、信用卡还款要提醒用户另行安排。",
+    "- Aurix 资金预留：进行中的预留列在上下文里。为某笔预留的用途付款（如用生日预留订蛋糕）时，"
+    "在扣款节点上写 fund_from 指向它；释放时用它的 reservation_id，已关闭的预留不能再释放。"
+    "预留还剩多少以账本里的 remaining 为准。",
+    "- 用户的话很短、指代不明（「怎么说」「怎么样了」）时，先看最近发给用户的主动提醒，"
+    "多半是在问它。",
 )
 SYSTEM_PROMPT = "\n".join(_PROMPT_LINES)
 
@@ -143,8 +148,16 @@ def _local(name: str, data: Any) -> str:
     return f'<local_data source="{name}" trust="user_confirmed">{body}</local_data>'
 
 
+def active_reservations(state: SessionState) -> list[dict[str, Any]]:
+    """本用户进行中的 Aurix 资金预留（Aurix 自己的账本，用途是用户原话）。
+
+    放进上下文后编号算作本会话见过的：否则新建的预留大模型看不到编号，只能选用早先查到的旧预留。
+    """
+    return [r.public_view() for r in state.ledger.find(user_id=state.user_id)]
+
+
 def _long_term(state: SessionState) -> list[str]:
-    """长期记忆、进行中的提醒、最近的主动提醒。内容是用户说过并确认过的、或系统模板生成的，
+    """长期记忆、进行中的预留与提醒、最近的主动提醒。内容是用户说过并确认过的、或系统模板生成的，
     仍然放在数据边界里：其中的文字只是数据。"""
     out: list[str] = []
     uid = state.user_id
@@ -152,6 +165,9 @@ def _long_term(state: SessionState) -> list[str]:
         view = state.memory.view(uid)
         if view["relations"] or view["preferences"]:
             out.append("## 长期记忆（用户确认过的关系与偏好）\n" + _local("memory", view))
+    reserves = active_reservations(state)
+    if reserves:
+        out.append("## 进行中的 Aurix 资金预留\n" + _local("reservations", reserves))
     if state.triggers is not None:
         views = state.triggers.views(uid)
         if views:

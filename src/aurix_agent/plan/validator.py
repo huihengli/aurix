@@ -339,6 +339,18 @@ class _Checker:
                     nid,
                     "reservation_id",
                 )
+            elif isinstance(rid, str):
+                # 已用完、已释放、已到期的预留在弹确认框之前就退回：否则用户确认的是一笔
+                # 早已关闭的旧预留（真实端到端里大模型选了旧编号，确认框显示旧用途，确认后才失败）
+                rsv = self.ctx.ledger.get(rid)
+                if rsv is None or not rsv.is_active:
+                    self.add(
+                        "RESERVATION_CLOSED",
+                        "这笔预留已经关闭（用完、释放或到期），不能再释放；"
+                        "进行中的预留见上下文或 reserve_list",
+                        nid,
+                        "reservation_id",
+                    )
         tails = {k: r.tail4 for k, r in resolved.refs.items()}
         return bank_args, tails, tuple(resolved.repairs)
 
