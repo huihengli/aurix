@@ -46,6 +46,20 @@ def test_parse_plan_assigns_plan_id_and_aliases() -> None:
     assert plan.nodes[1].as_ == "p" and plan.nodes[1].on_failure == "skip"
 
 
+def test_empty_for_each_without_as_means_no_loop() -> None:
+    plan = parse_plan(
+        {"nodes": [{"id": "n1", "tool": "freeze_card", "for_each": [], "as": None}]},
+        plan_id="pln_1",
+    )
+    assert plan.nodes[0].for_each is None
+    # 写了循环变量的空列表不改写，仍由校验器判断
+    looped = parse_plan(
+        {"nodes": [{"id": "n1", "tool": "freeze_card", "for_each": [], "as": "c"}]},
+        plan_id="pln_2",
+    )
+    assert looped.nodes[0].for_each == [] and looped.nodes[0].as_ == "c"
+
+
 @pytest.mark.parametrize(
     "raw",
     [

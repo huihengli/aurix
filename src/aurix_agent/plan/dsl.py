@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 MAX_NODES = 12
 MAX_WRITE_NODES = 5
@@ -55,6 +55,15 @@ class PlanNode(BaseModel):
     on_failure: OnFailure = OnFailure.ABORT
     fund_from: str | None = Field(None, max_length=48)
     rationale: str | None = Field(None, max_length=200)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _empty_for_each_means_no_loop(cls, raw: Any) -> Any:
+        """严格模式下模型常把不用的 for_each 填成 []：没写循环变量的空列表就是不批量执行
+        （实测 KIMI 在 S7 评测里因此被退回重写 10 次）。写了 as 的空列表仍交给校验器判断。"""
+        if isinstance(raw, Mapping) and raw.get("for_each") == [] and raw.get("as") is None:
+            return {**raw, "for_each": None}
+        return raw
 
 
 class Plan(BaseModel):
