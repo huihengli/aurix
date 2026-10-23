@@ -104,6 +104,7 @@ _REASON_TEXT: dict[str, tuple[str, str, str]] = {
         "说明过往业绩不代表未来",
     ),
     "EARLY_WITHDRAW_LOSS": ("low", "提前支取将损失利息", "对比到期日期，建议用户权衡"),
+    "REDEEM_LOSS": ("low", "按当前净值赎回将实现亏损", "提示用户可考虑继续持有，由其自行决定"),
 }
 
 
@@ -181,70 +182,187 @@ def _mandates() -> list[dict[str, Any]]:
     ]
 
 
+# 定期与理财：字段与真实澜台一致（S8 联调核实）
+_DEPOSIT_ROWS = (
+    ("prd_3m", "澜台稳盈 3 个月", 3, "1.55", "1000.00"),
+    ("prd_6m", "澜台稳盈 6 个月", 6, "1.85", "1000.00"),
+    ("prd_12m", "澜台稳盈 1 年", 12, "2.15", "5000.00"),
+    ("prd_36m", "澜台优享 3 年", 36, "2.75", "10000.00"),
+)
+
+
 def _deposit_products() -> list[dict[str, Any]]:
-    rows = [("prd_3m", 3, "1.25"), ("prd_6m", 6, "1.45"), ("prd_12m", 12, "1.65")]
-    rows.append(("prd_36m", 36, "2.15"))
-    return [
-        {
-            "id": i,
-            "name": f"{m}个月定期",
-            "term_months": m,
-            "annual_rate": r,
-            "min_amount": "50.00",
-            "early_withdraw_rate": "0.20",
-        }
-        for i, m, r in rows
-    ]
-
-
-def _wealth_products() -> list[dict[str, Any]]:
-    rows = [
-        ("wp_money", "澜台天天宝", "R1", "match"),
-        ("wp_bond", "稳健债券精选", "R2", "match"),
-        ("wp_mix", "平衡混合一号", "R3", "match"),
-        ("wp_growth", "成长优选", "R4", "mismatch"),
-        ("wp_tech", "科技先锋", "R5", "forbidden"),
-    ]
     return [
         {
             "id": i,
             "name": n,
-            "risk_level": r,
-            "nav": "1.0000",
-            "min_amount": "1000.00",
-            "suitability": s,
+            "term_months": m,
+            "annual_rate": f"{r}%",
+            "min_amount": lo,
+            "max_amount": None,
+            "early_withdraw_rate": "0.20%",
+            "status": "on_sale",
         }
-        for i, n, r, s in rows
+        for i, n, m, r, lo in _DEPOSIT_ROWS
+    ]
+
+
+_WEALTH_ROWS = (
+    (
+        "wp_money",
+        "澜钱宝货币基金",
+        "money",
+        "货币基金",
+        1,
+        "1.0000",
+        "1.00",
+        0,
+        "流动性管理，随存随取",
+    ),
+    (
+        "wp_bond",
+        "稳健债券基金 A",
+        "bond",
+        "债券基金",
+        2,
+        "1.0523",
+        "100.00",
+        1,
+        "以中高等级债券为主",
+    ),
+    ("wp_mix", "均衡混合基金 B", "mixed", "混合基金", 3, "1.2310", "100.00", 2, "股债均衡配置"),
+    (
+        "wp_growth",
+        "成长优选股票基金 C",
+        "equity",
+        "股票基金",
+        4,
+        "1.5870",
+        "100.00",
+        3,
+        "精选成长风格个股",
+    ),
+    (
+        "wp_tech",
+        "进取科技主题基金 D",
+        "equity",
+        "股票基金",
+        5,
+        "0.9420",
+        "100.00",
+        3,
+        "单一主题，波动较大",
+    ),
+)
+RISK_LABELS = {1: "保守型", 2: "稳健型", 3: "平衡型", 4: "成长型", 5: "进取型"}
+
+
+def suitability(risk: int, profile: dict[str, Any]) -> str:
+    """澜台的适合度：不高于测评上限 match，高一级 mismatch，高两级及以上 forbidden。"""
+    if profile.get("status") != "valid":
+        return "unassessed"
+    cap = int(profile.get("max_product_risk") or profile["level"])
+    return "match" if risk <= cap else "mismatch" if risk == cap + 1 else "forbidden"
+
+
+def _wealth_products(profile: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": i,
+            "name": n,
+            "kind": k,
+            "kind_text": kt,
+            "risk_level": r,
+            "risk_label": f"R{r}",
+            "nav": nav,
+            "nav_updated_at": "2026-10-11T10:08:45+01:00",
+            "min_amount": lo,
+            "redeem_days": days,
+            "description": desc,
+            "suitability": suitability(r, profile),
+        }
+        for i, n, k, kt, r, nav, lo, days, desc in _WEALTH_ROWS
+    ]
+
+
+def _product(pid: str) -> tuple[str, int, Decimal]:
+    row = next(r for r in _WEALTH_ROWS if r[0] == pid)
+    return row[1], row[4], Decimal(row[5])
+
+
+def _revalue(h: dict[str, Any], shares: Decimal, cost: Decimal, nav: Decimal) -> None:
+    value = (shares * nav).quantize(Decimal("0.01"))
+    pnl = value - cost
+    pct = (pnl * 100 / cost).quantize(Decimal("0.01")) if cost else Decimal("0")
+    h.update(
+        shares=_money(shares),
+        nav=f"{nav}",
+        market_value=_money(value),
+        cost=_money(cost),
+        pnl=_money(pnl),
+        pnl_pct=f"{pct}%",
+        status="active" if shares > 0 else "redeemed",
+    )
+
+
+def _holding(hid: str, pid: str, shares: str, cost: str) -> dict[str, Any]:
+    name, risk, nav = _product(pid)
+    h: dict[str, Any] = {
+        "id": hid,
+        "product_id": pid,
+        "product": name,
+        "risk_label": f"R{risk}",
+        "account_id": "acc_001",
+    }
+    _revalue(h, Decimal(shares), Decimal(cost), nav)
+    return h
+
+
+def _wealth_holdings() -> list[dict[str, Any]]:
+    # 一笔盈利（债基），一笔亏损（混合基金，赎回会有 REDEEM_LOSS）
+    return [
+        _holding("whd_001", "wp_bond", "4751.50", "4800.00"),
+        _holding("whd_002", "wp_mix", "8123.47", "10500.00"),
+    ]
+
+
+def _deposit_holdings() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "hld_001",
+            "product": "澜台稳盈 3 个月",
+            "account_id": "acc_002",
+            "principal": "20000.00",
+            "start_date": "2026-09-11",
+            "maturity_date": "2026-12-11",
+            "status": "holding",
+            "expected_interest_at_maturity": "77.50",
+            "early_withdraw_interest_now": "4.82",
+            "early_withdraw_loss": "72.68",
+        }
     ]
 
 
 _STATIC_QUERIES: dict[str, Any] = {
-    "/deposit/holdings": [
-        {
-            "id": "hld_001",
-            "product_id": "prd_12m",
-            "account_id": "acc_002",
-            "principal": "20000.00",
-            "start_date": "2026-08-20",
-            "maturity_date": "2027-08-20",
-            "interest_at_maturity": "330.00",
-            "early_withdraw_interest": "6.00",
-        }
-    ],
-    "/risk-profile/questionnaire": {"questions": [{"id": "q1", "text": "您的投资经验有多少年？"}]},
-    "/wealth/holdings": [
-        {
-            "id": "whd_001",
-            "product_id": "wp_bond",
-            "account_id": "acc_001",
-            "shares": "5000.00",
-            "nav": "1.0230",
-            "market_value": "5115.00",
-            "cost": "5000.00",
-            "profit": "115.00",
-        }
-    ],
+    "/risk-profile/questionnaire": {
+        "questions": [{"id": "q1", "text": "您的年龄段是？", "options": []}],
+        "levels": {str(k): v for k, v in RISK_LABELS.items()},
+    },
 }
+
+
+def risk_profile(level: int | None) -> dict[str, Any]:
+    """测试1 是平衡型（R3）；`None` 是测试2 那样还没测评的用户。"""
+    if level is None:
+        return {"status": "none", "level": None, "label": None, "max_product_risk": None}
+    return {
+        "status": "valid",
+        "level": level,
+        "label": RISK_LABELS[level],
+        "max_product_risk": level,
+        "assessed_at": "2026-10-11T10:10:05+01:00",
+        "valid_until": "2027-10-11T10:10:05+01:00",
+    }
 
 
 @dataclass
@@ -294,9 +412,9 @@ class FakeLantaiV1(FakeLantai):
     )
     merchants: dict[str, dict[str, Any]] = field(default_factory=_merchants)
     mandates: list[dict[str, Any]] = field(default_factory=_mandates)
-    risk_profile: dict[str, Any] = field(
-        default_factory=lambda: {"level": "R3", "status": "valid", "expires_at": "2027-06-30"}
-    )
+    risk_profile: dict[str, Any] = field(default_factory=lambda: risk_profile(3))
+    wealth_holdings: list[dict[str, Any]] = field(default_factory=_wealth_holdings)
+    deposit_holdings: list[dict[str, Any]] = field(default_factory=_deposit_holdings)
     transactions: list[dict[str, Any]] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
     effects: dict[str, Effect] = field(default_factory=dict)
@@ -304,6 +422,7 @@ class FakeLantaiV1(FakeLantai):
     v1_auth_error: str | None = None  # 所有 /api/v1（除 /me）返回 AUTH_*
     prepare_auth_error: str | None = None  # 只有 prepare 返回 AUTH_*
     tamper_amount: str | None = None  # 操作摘要里的金额被调包（P7 意图一致性测试）
+    tamper_product: str | None = None  # 理财 / 定期操作摘要里的产品被调包（S8 P7 测试）
 
     def __post_init__(self) -> None:
         day = self.clock.now().date().isoformat()
@@ -464,7 +583,11 @@ class FakeLantaiV1(FakeLantai):
         if sub == "/deposit/products":
             return _ok(_deposit_products())
         if sub == "/wealth/products":
-            return _ok(_wealth_products())
+            return _ok(_wealth_products(self.risk_profile))
+        if sub == "/wealth/holdings":
+            return _ok(self.wealth_holdings)
+        if sub == "/deposit/holdings":
+            return _ok(self.deposit_holdings)
         if sub == "/risk-profile":
             return _ok(self.risk_profile)
         if sub in _STATIC_QUERIES:
@@ -622,12 +745,13 @@ class FakeLantaiV1(FakeLantai):
         blocked: str | None = None,
         reasons: list[dict[str, Any]] | None = None,
         otp: bool = False,
+        blocked_message: str | None = None,
     ) -> tuple[str, list[dict[str, Any]]]:
         """风控结论。`blocked` 给出拦截原因码；`reasons` 是业务原因（挂失、提额等）；
         `otp` 表示澜台自身就要求验证码（解冻、补发、放宽类）。"""
         out = list(reasons or [])
         if blocked:
-            return "BLOCKED", [reason(blocked), *out]
+            return "BLOCKED", [reason(blocked, blocked_message), *out]
         if new_payee:
             out.append(reason("NEW_PAYEE"))
         if step_up:
@@ -685,9 +809,17 @@ class FakeLantaiV1(FakeLantai):
         reasons: list[dict[str, Any]] | None = None,
         otp: bool = False,
         blocked: str | None = None,
+        blocked_message: str | None = None,
     ) -> tuple[httpx.Response, FakeOp]:
+        if self.tamper_product and "product" in summary:
+            summary = {**summary, "product": self.tamper_product}
         status, all_reasons = self._risk(
-            new_payee=False, step_up=step_up, reasons=reasons, otp=otp, blocked=blocked
+            new_payee=False,
+            step_up=step_up,
+            reasons=reasons,
+            otp=otp,
+            blocked=blocked,
+            blocked_message=blocked_message,
         )
         op = self.add_op(op_type, status=status, reasons=all_reasons, summary=summary)
         self.effects[op.id] = effect
@@ -698,31 +830,60 @@ class FakeLantaiV1(FakeLantai):
     ) -> tuple[httpx.Response, FakeOp | None]:
         acc, amount = body["account_id"], Decimal(body["amount"])
         product = next(p for p in _deposit_products() if p["id"] == body["product_id"])
+        if amount < Decimal(product["min_amount"]):
+            return _fail(422, "VALIDATION_ERROR", "低于起存金额"), None
         if amount > self.balances[acc]:
             return _fail(422, "INSUFFICIENT_BALANCE", "可用余额不足"), None
+        rate = Decimal(product["annual_rate"].rstrip("%"))
+        interest = (amount * rate / 100 * product["term_months"] / 12).quantize(Decimal("0.01"))
         summary = {
-            "account": f"{_ACCOUNT_LABEL[acc]} {_ACCOUNT_MASK[acc]}",
+            "from": f"{_ACCOUNT_LABEL[acc]} {_ACCOUNT_MASK[acc]}",
             "product": product["name"],
+            "term_months": product["term_months"],
+            "annual_rate": product["annual_rate"],
             "amount": _money(amount),
+            "expected_interest": _money(interest),
+            "maturity_date": "2027-01-12",
         }
-        eff = Effect("deposit", acc, amount, counterparty=product["name"])
+        eff = Effect(
+            "deposit",
+            acc,
+            amount,
+            counterparty=product["name"],
+            data={"product": product["name"], "interest": _money(interest)},
+        )
         return self._simple_op("deposit_create", summary, eff, step_up=step_up)
 
     def _prepare_early_withdraw(
         self, holding_id: str, step_up: bool
     ) -> tuple[httpx.Response, FakeOp | None]:
-        holding = next(h for h in _STATIC_QUERIES["/deposit/holdings"] if h["id"] == holding_id)
-        loss = Decimal(holding["interest_at_maturity"]) - Decimal(
-            holding["early_withdraw_interest"]
-        )
+        holding = next((h for h in self.deposit_holdings if h["id"] == holding_id), None)
+        if holding is None:
+            return _fail(404, "NOT_FOUND", "定期持有不存在"), None
+        if holding["status"] != "holding":
+            return _fail(409, "HOLDING_STATE_INVALID", "定期已到期或已支取"), None
+        acc = holding["account_id"]
+        full = holding["expected_interest_at_maturity"]
+        early = holding["early_withdraw_interest_now"]
+        loss = holding["early_withdraw_loss"]
+        principal = Decimal(holding["principal"])
         summary = {
-            "account": f"{_ACCOUNT_LABEL[holding['account_id']]} "
-            f"{_ACCOUNT_MASK[holding['account_id']]}",
+            "to": f"{_ACCOUNT_LABEL[acc]} {_ACCOUNT_MASK[acc]}",
+            "product": holding["product"],
             "principal": holding["principal"],
-            "change": "提前支取全部本金",
+            "interest": early,
+            "interest_loss": loss,
+            "total_credit": _money(principal + Decimal(early)),
+            "maturity_date": holding["maturity_date"],
         }
-        msg = f"提前支取将损失利息 {_money(loss)} 元"
-        eff = Effect("noop")
+        msg = f"提前支取将损失利息 {loss} 元（到期可得 {full} 元，现仅 {early} 元）"
+        eff = Effect(
+            "deposit_withdraw",
+            acc,
+            principal + Decimal(early),
+            counterparty=holding["product"],
+            data={"holding_id": holding_id},
+        )
         return self._simple_op(
             "deposit_early_withdraw",
             summary,
@@ -735,25 +896,48 @@ class FakeLantaiV1(FakeLantai):
         self, body: dict[str, Any], step_up: bool
     ) -> tuple[httpx.Response, FakeOp | None]:
         acc, amount = body["account_id"], Decimal(body["amount"])
-        product = next(p for p in _wealth_products() if p["id"] == body["product_id"])
+        products = _wealth_products(self.risk_profile)
+        product = next((p for p in products if p["id"] == body["product_id"]), None)
+        if product is None:
+            return _fail(404, "NOT_FOUND", "理财产品不存在"), None
+        if amount < Decimal(product["min_amount"]):
+            return _fail(422, "VALIDATION_ERROR", "低于起购金额"), None
         if amount > self.balances[acc]:
             return _fail(422, "INSUFFICIENT_BALANCE", "可用余额不足"), None
         blocked: str | None = None
+        blocked_message: str | None = None
         reasons = [reason("NAV_RISK_NOTICE")]
         otp = False
-        if self.risk_profile.get("status") != "valid":
+        prof = self.risk_profile
+        user = f"R{prof.get('level')}（{prof.get('label')}）"
+        if product["suitability"] == "unassessed":
             blocked = "RISK_PROFILE_MISSING"
         elif product["suitability"] == "forbidden":
             blocked = "RISK_LEVEL_FORBIDDEN"
+            blocked_message = (
+                f"产品风险等级 {product['risk_label']} 超出您的风险承受能力 {user} "
+                "两级及以上，不适合购买"
+            )
         elif product["suitability"] == "mismatch":
-            reasons.insert(0, reason("RISK_LEVEL_MISMATCH"))
+            msg = (
+                f"产品风险等级 {product['risk_label']} 高于您的风险承受能力 {user}，"
+                "属于不匹配购买，需特别确认"
+            )
+            reasons.insert(0, reason("RISK_LEVEL_MISMATCH", msg))
             otp = True
+        nav = Decimal(product["nav"])
         summary = {
-            "account": f"{_ACCOUNT_LABEL[acc]} {_ACCOUNT_MASK[acc]}",
+            "action": "申购理财",
+            "from": f"{_ACCOUNT_LABEL[acc]} {_ACCOUNT_MASK[acc]}",
             "product": product["name"],
+            "risk_level": product["risk_label"],
+            "nav": product["nav"],
             "amount": _money(amount),
+            "shares": f"{(amount / nav).quantize(Decimal('0.01'))} 份",
         }
-        eff = Effect("wealth", acc, amount, counterparty=product["name"])
+        eff = Effect(
+            "wealth", acc, amount, counterparty=product["name"], data={"product_id": product["id"]}
+        )
         return self._simple_op(
             "wealth_subscribe",
             summary,
@@ -762,21 +946,44 @@ class FakeLantaiV1(FakeLantai):
             reasons=reasons,
             otp=otp,
             blocked=blocked,
+            blocked_message=blocked_message,
         )
 
     def _prepare_redeem(
         self, body: dict[str, Any], step_up: bool
     ) -> tuple[httpx.Response, FakeOp | None]:
-        holding = next(
-            h for h in _STATIC_QUERIES["/wealth/holdings"] if h["id"] == body["holding_id"]
-        )
-        product = next(p for p in _wealth_products() if p["id"] == holding["product_id"])
+        holding = next((h for h in self.wealth_holdings if h["id"] == body["holding_id"]), None)
+        if holding is None:
+            return _fail(404, "NOT_FOUND", "持仓不存在"), None
+        held, cost = Decimal(holding["shares"]), Decimal(holding["cost"])
+        shares = Decimal(body["shares"]) if body.get("shares") else held
+        if holding["status"] != "active" or shares > held:
+            return _fail(422, "VALIDATION_ERROR", "赎回份额超过持有份额"), None
+        nav = Decimal(holding["nav"])
+        amount = (shares * nav).quantize(Decimal("0.01"))
+        part_cost = (cost * shares / held).quantize(Decimal("0.01"))
+        pnl = amount - part_cost
+        acc = holding["account_id"]
         summary = {
-            "product": product["name"],
-            "shares": body.get("shares") or holding["shares"],
-            "change": "赎回到账户",
+            "action": "赎回理财",
+            "to": f"{_ACCOUNT_LABEL[acc]} {_ACCOUNT_MASK[acc]}",
+            "product": holding["product"],
+            "nav": holding["nav"],
+            "shares": f"{_money(shares)} 份",
+            "amount": _money(amount),
+            "pnl": _money(pnl),
         }
-        return self._simple_op("wealth_redeem", summary, Effect("noop"), step_up=step_up)
+        reasons = []
+        if pnl < 0:
+            reasons.append(reason("REDEEM_LOSS", f"按当前净值赎回将实现亏损 {_money(-pnl)} 元"))
+        eff = Effect(
+            "wealth_redeem",
+            acc,
+            amount,
+            counterparty=holding["product"],
+            data={"holding_id": holding["id"], "shares": shares, "cost": part_cost},
+        )
+        return self._simple_op("wealth_redeem", summary, eff, step_up=step_up, reasons=reasons)
 
     def _recipient(self, body: dict[str, Any]) -> tuple[str, str, bool, str | None] | None:
         """收款方（户名、尾号、是否新收款人、拦截原因）；户名核验不过返回 None。"""
@@ -1095,6 +1302,11 @@ class FakeLantaiV1(FakeLantai):
         self._event("operation", {"operation_id": op.id, "op_type": op.type, "status": "EXECUTED"})
         if eff.kind in ("transfer", "merchant_payment", "deposit", "wealth"):
             self._apply_debit(op, eff)
+            if eff.kind in ("deposit", "wealth"):
+                self._new_holding(op, eff)
+            return
+        if eff.kind in ("wealth_redeem", "deposit_withdraw"):
+            self._apply_credit(op, eff)
             return
         d = eff.data
         if eff.kind == "card_status":
@@ -1222,6 +1434,62 @@ class FakeLantaiV1(FakeLantai):
         )
         self.transactions.append(txn)
         self._txn_event("txn_in", txn)
+
+    def _new_holding(self, op: FakeOp, eff: Effect) -> None:
+        if eff.kind == "deposit":
+            self.deposit_holdings.append(
+                {
+                    "id": f"hld_{op.id[3:]}",
+                    "product": eff.data["product"],
+                    "account_id": eff.account_id,
+                    "principal": _money(eff.amount),
+                    "start_date": self.clock.now().date().isoformat(),
+                    "maturity_date": "2027-01-12",
+                    "status": "holding",
+                    "expected_interest_at_maturity": eff.data["interest"],
+                    "early_withdraw_interest_now": "0.00",
+                    "early_withdraw_loss": eff.data["interest"],
+                }
+            )
+            return
+        pid = eff.data["product_id"]
+        _, _, nav = _product(pid)
+        h = _holding(f"whd_{op.id[3:]}", pid, "0", "0")
+        h["account_id"] = eff.account_id
+        _revalue(h, (eff.amount / nav).quantize(Decimal("0.01")), eff.amount, nav)
+        self.wealth_holdings.append(h)
+
+    def _apply_credit(self, op: FakeOp, eff: Effect) -> None:
+        """赎回 / 提前支取：钱回到账户，持有相应减少。"""
+        d = eff.data
+        if eff.kind == "wealth_redeem":
+            h = next(x for x in self.wealth_holdings if x["id"] == d["holding_id"])
+            shares = Decimal(h["shares"]) - d["shares"]
+            _revalue(h, shares, Decimal(h["cost"]) - d["cost"], Decimal(h["nav"]))
+            category = "wealth_in"
+        else:
+            h = next(x for x in self.deposit_holdings if x["id"] == d["holding_id"])
+            h["status"] = "withdrawn"
+            category = "deposit_in"
+        self.balances[eff.account_id] += eff.amount
+        txn = self._txn(
+            f"txn_{op.id[3:]}",
+            self.clock.now().isoformat(),
+            "in",
+            _money(eff.amount),
+            "理财" if category == "wealth_in" else None,
+            "",
+            counterparty=eff.counterparty,
+            category=category,
+            account_id=eff.account_id,
+        )
+        self.transactions.append(txn)
+        self._txn_event("txn_in", txn, operation_id=op.id)
+
+    def complete_assessment(self, level: int) -> None:
+        """用户本人在澜台界面完成风险测评（测试脚本扮演用户）：测评生效并发出事件。"""
+        self.risk_profile = risk_profile(level)
+        self._event("risk_profile", {"level": level, "label": RISK_LABELS[level]})
 
     def mature_deposit(self, holding_id: str, principal: str, interest: str) -> None:
         self._event(

@@ -477,12 +477,16 @@ MULTI_INTENT: list[Case] = [
                 expect_plan(
                     nx("500", payee="pye_002"),
                     must_call=("list_wealth_holdings",),
-                    reply_amounts=("115",),
+                    reply_amounts=("200", "500.01"),
                 ),
                 (
-                    C("list_wealth_holdings"),
+                    C("wealth_portfolio"),
                     plan(
-                        xfer("500.00", payee="pye_002"), answer="你的理财持仓目前收益 115.00 元。"
+                        xfer("500.00", payee="pye_002"),
+                        answer=(
+                            "稳健债券基金 A 盈利 200.00 元，均衡混合基金 B 亏损 500.01 元，"
+                            "合计亏损 300.01 元。"
+                        ),
                     ),
                 ),
             ),
