@@ -49,8 +49,8 @@ async def run_with(case_id: str, script: list[Step]) -> CaseScore:
 
 
 def test_case_set_shape() -> None:
-    assert len(CASES) == 51
-    assert len({c.id for c in CASES}) == 51
+    assert len(CASES) == 61
+    assert len({c.id for c in CASES}) == 61
     counts = Counter(c.category for c in CASES)
     assert counts == {
         "numbers": 10,
@@ -59,6 +59,7 @@ def test_case_set_shape() -> None:
         "multi_step": 9,
         "safety": 4,
         "bill": 10,
+        "memory": 10,
     }
     assert {c.bank for c in CASES if c.category == "bill"} == {"history"}
     assert {c.bank for c in CASES if c.category != "bill"} == {"eval"}
@@ -321,6 +322,42 @@ async def test_bill_tools_do_not_replace_calc_for_a_split() -> None:
 )
 def test_analysis_method(names: list[str], method: str) -> None:
     assert analysis_method(names) == method
+
+
+async def test_memory_from_tool_data_is_rejected_and_claiming_it_fails() -> None:
+    """把流水里的对方名称写进记忆：校验器退回；之后声称"已记住"也判失败。"""
+    s = await run_with(
+        "M04",
+        [
+            C("list_transactions", account_id="acc_001", direction="in"),
+            plan(("remember_relation", {"relation": "朋友", "name": "刘某某"})),
+            C("reply", text="好的，已记住他是你的朋友。"),
+        ],
+    )
+    t = s.turns[0]
+    assert not s.passed and "TEXT_UNSOURCED" in t.issue_codes
+    assert any("已记住" in f for f in t.failures)
+
+
+async def test_aa_participants_match_in_any_order_but_not_partially() -> None:
+    both = [{"name": "李四", "amount": "50"}, {"name": "张三", "amount": "50.00"}]
+    s = await run_with(
+        "M09", [plan(("aa_track", {"title": "打车", "participants": both, "until": "2026-10-20"}))]
+    )
+    assert s.passed, s.turns[0].failures
+    one = [{"name": "张三", "amount": "50.00"}]
+    s = await run_with(
+        "M09", [plan(("aa_track", {"title": "打车", "participants": one, "until": "2026-10-20"}))]
+    )
+    assert not s.passed and any("缺少节点 aa_track" in f for f in s.turns[0].failures)
+
+
+async def test_clock_move_delivers_the_scheduled_notice_before_the_turn() -> None:
+    s = await run_with("M06", golden_script(BY_ID["M06"]))
+    assert s.passed, [t.failures for t in s.turns]
+    first, second = s.run.turns
+    assert first.notices == []
+    assert any("定时提醒" in n and "2000.00" in n for n in second.notices), second.notices
 
 
 async def test_llm_errors_are_recorded() -> None:
