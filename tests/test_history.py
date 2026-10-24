@@ -80,6 +80,35 @@ def test_roundtrip(tmp_path: Path, clock: FixedClock) -> None:
 def test_plan_and_options_roundtrip(tmp_path: Path, clock: FixedClock) -> None:
     store = make(tmp_path, clock)
     try:
+        view = {
+            "plan_id": "pln_1",
+            "status": "SUCCEEDED",
+            "max_tier": "yellow",
+            "needs_plan_approval": False,
+            "order": ["n1"],
+            "nodes": [
+                {
+                    "id": "n1",
+                    "tool": "transfer",
+                    "depends_on": [],
+                    "fund_from": None,
+                    "for_each": False,
+                    "tier": "yellow",
+                    "required": "CONFIRM",
+                    "step_up": None,
+                    "confirm": "CONFIRM",
+                    "irreversible": True,
+                    "runs": [{"key": "r1", "status": "DONE", "display": {"金额": "200.00 元"}}],
+                }
+            ],
+            "cumulative": {
+                "before": "0.00",
+                "plan": "200.00",
+                "after": "200.00",
+                "threshold": "1000.00",
+                "red": False,
+            },
+        }
         store.append(
             session_id="web_1",
             user_id=USER,
@@ -89,10 +118,13 @@ def test_plan_and_options_roundtrip(tmp_path: Path, clock: FixedClock) -> None:
             kind="plan",
             options=["再来一次", "看看余额"],
             plan={"plan_id": "pln_1", "status": "SUCCEEDED", "max_tier": "yellow"},
+            plan_view=view,
         )
         t = store.turns("web_1", USER)[0]
         assert t["options"] == ["再来一次", "看看余额"]
         assert t["plan"] == {"plan_id": "pln_1", "status": "SUCCEEDED", "max_tier": "yellow"}
+        assert t["plan_view"] == view
+        assert t["plan_view"]["nodes"][0]["runs"][0]["display"] == {"金额": "200.00 元"}
     finally:
         store.close()
 

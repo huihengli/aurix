@@ -124,6 +124,8 @@ export const HistoryTurnSchema = z.object({
   kind: z.string().nullable(),
   options: z.array(z.string()),
   plan: PlanBriefSchema.nullable(),
+  // 与 /chat 的 plan_view 同源的脱敏预览；旧记录可能没有
+  plan_view: PlanViewSchema.nullable().optional(),
 });
 export type HistoryTurn = z.infer<typeof HistoryTurnSchema>;
 

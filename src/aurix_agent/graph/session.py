@@ -899,6 +899,7 @@ class Session:
                 kind=kind,
                 options=options,
                 plan=self._plan_brief(trace),
+                plan_view=self._plan_view(trace),
             )
         except Exception:  # 历史是只读回看用的，任何失败都不能影响对话本身
             log.exception("对话历史保存失败")
@@ -912,6 +913,16 @@ class Session:
                     "status": run.status.value,
                     "max_tier": run.validated.max_tier.value,
                 }
+        return None
+
+    def _plan_view(self, trace: str) -> dict[str, Any] | None:
+        """回看用的计划预览（与 /chat 的 plan_view 同源）：脱敏展示值，不含号码原文。
+
+        刷新后前端据此恢复完整计划卡与 DAG，而不是只剩一行状态。
+        """
+        for run in (self.state.active_run, self.state.last_run):
+            if run is not None and run.trace_id == trace:
+                return run.view()
         return None
 
     async def _witness(self) -> None:

@@ -22,7 +22,7 @@ export type Msg =
       options: string[];
       notices: string[];
       plan: PlanView | null;
-      // 历史里的计划轮只有摘要（没有节点参数与日累计），据此显示一行状态
+      // 旧历史可能只有摘要（没有节点参数与日累计）；有 plan_view 时优先画完整计划卡
       planBrief?: PlanBrief | null;
       anchor: Anchor | null;
       traceId: string;
@@ -168,7 +168,7 @@ function messagesFrom(turns: HistoryTurn[]): Msg[] {
       text: t.assistant,
       options: [],
       notices: [],
-      plan: null,
+      plan: t.plan_view ?? null,
       planBrief: t.plan,
       anchor: null,
       traceId: t.trace_id ?? "",
@@ -187,7 +187,7 @@ function tracesFrom(turns: HistoryTurn[]): TraceItem[] {
       at: Date.parse(t.at) || Date.now(),
       userText: t.user,
       kind: kindOf(t.kind),
-      plan: null,
+      plan: t.plan_view ?? null,
     }))
     .reverse();
 }

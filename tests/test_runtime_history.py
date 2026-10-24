@@ -201,6 +201,10 @@ async def test_history_lists_conversations_and_turns(tmp_path: Path) -> None:
             assert brief["status"] == "SUCCEEDED" and brief["max_tier"] == "yellow"
             assert turns[1]["trace_id"] == reply["trace_id"]
             assert "已执行" in turns[1]["assistant"]
+            # 回看要有完整计划预览（脱敏），刷新后才能画计划卡与 DAG
+            view = turns[1]["plan_view"]
+            assert view is not None and view["plan_id"] == brief["plan_id"]
+            assert isinstance(view.get("nodes"), list) and view["nodes"]
             # 记的是用户看到的文字，不是写进上下文的工具调用记录
             assert "submit_plan" not in str(turns[1]) and "call_" not in str(turns[1])
             for secret in (AGENT_TOKEN, "lt_a_", "rk_", "pye_001", "acc_001", ACCT):
