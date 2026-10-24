@@ -3,8 +3,10 @@ import { motion } from "motion/react";
 import { useEffect, useState } from "react";
 import { ease, spring } from "@shared/motion";
 import { animationSpan, PlainText } from "@shared/PlainText";
+import { TierChip } from "@shared/Tier";
 import { EXECUTOR_URL } from "../api";
 import { type Msg, useChat } from "../store";
+import { PLAN_STATUS } from "../tools";
 import { PlanCard } from "./PlanCard";
 
 const enter = { initial: { opacity: 0, y: 8 }, animate: { opacity: 1, y: 0 }, transition: { duration: 0.22, ease: ease.out } };
@@ -165,6 +167,13 @@ export function MessageView({ m }: { m: Msg }) {
           )}
         </div>
         {m.plan && <PlanCard plan={m.plan} traceId={m.traceId} />}
+        {/* 历史里的计划轮只有摘要（没有节点参数与日累计），显示一行状态就够了 */}
+        {!m.plan && m.planBrief && (
+          <div className="mt-2 inline-flex items-center gap-2 rounded-lg border border-line bg-sunken px-3 py-1.5 text-[11px] text-ink-2">
+            <TierChip tier={m.planBrief.max_tier} short />
+            <span>计划 · {PLAN_STATUS[m.planBrief.status] ?? m.planBrief.status}</span>
+          </div>
+        )}
       </div>
     </motion.div>
   );

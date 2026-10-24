@@ -89,6 +89,49 @@ const SessionStateSchema = z.object({
   kind: z.enum(["bank", "agent"]).nullable(),
 });
 
+// 对话历史（只读回看）：后端返回的都是用户当时看到的文字，已脱敏、已渲染成尾号
+export const ConversationSchema = z.object({
+  session_id: z.string(),
+  created_at: z.string(), // 银行时区
+  updated_at: z.string(),
+  expires_at: z.string(),
+  turns: z.number(),
+  summary: z.string(),
+  can_continue: z.boolean(), // 这段对话的运行状态还在不在（历史 3 天、状态快照 24 小时）
+});
+export type Conversation = z.infer<typeof ConversationSchema>;
+
+const ConversationsSchema = z.object({
+  authorized: z.boolean(),
+  conversations: z.array(ConversationSchema),
+});
+
+export const PlanBriefSchema = z.object({
+  plan_id: z.string(),
+  status: z.string(),
+  max_tier: Tier,
+});
+export type PlanBrief = z.infer<typeof PlanBriefSchema>;
+
+export const HistoryTurnSchema = z.object({
+  seq: z.number(),
+  at: z.string(), // 银行时区
+  user: z.string(),
+  assistant: z.string(),
+  trace_id: z.string().nullable(),
+  kind: z.string().nullable(),
+  options: z.array(z.string()),
+  plan: PlanBriefSchema.nullable(),
+});
+export type HistoryTurn = z.infer<typeof HistoryTurnSchema>;
+
+const HistorySchema = z.object({
+  session_id: z.string(),
+  turns: z.array(HistoryTurnSchema),
+  can_continue: z.boolean(),
+});
+export type History = z.infer<typeof HistorySchema>;
+
 export const AuditRecordSchema = z.object({
   seq: z.number(),
   ts: z.string(),
@@ -140,6 +183,10 @@ export const api = {
   userOutbox: () => call(UserOutboxSchema, "/outbox"),
   sessionState: (sid: string) => call(SessionStateSchema, `/sessions/${encodeURIComponent(sid)}/state`),
   sessionOutbox: (sid: string) => call(SessionOutboxSchema, `/sessions/${encodeURIComponent(sid)}/outbox`),
+  // 历史是只读的：没有删除、没有"从这里继续执行"，也没有任何确认入口
+  conversations: (limit = 10) => call(ConversationsSchema, `/sessions?limit=${limit}`),
+  history: (sid: string, limit = 200) =>
+    call(HistorySchema, `/sessions/${encodeURIComponent(sid)}/history?limit=${limit}`),
   anchor: () => call(AnchorSchema, "/audit/anchor"),
   trace: (id: string) =>
     call(z.object({ records: z.array(AuditRecordSchema) }), `/audit/trace/${encodeURIComponent(id)}`),
