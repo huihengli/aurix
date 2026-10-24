@@ -9,6 +9,9 @@
   `X-Aurix-UI-Session`），只有它能看确认框、提交用户的点击和验证码。运行时拿不到 UI 会话。
   确认应用（授权接入页 + 确认窗口）的静态文件挂在 `/ui/app/`，根地址重定向过去；
   整个 UI 通道只认 `EXECUTOR_UI_HOST` 这个主机名，与聊天页（`localhost`）分属不同的站。
+  聊天页可以把它当弹窗嵌入（`/?embed=dialog|authorize` → `/ui/app/?embed=…`）：被嵌入的
+  文档只对 `EXECUTOR_FRAME_ANCESTORS` 里的父页源开放嵌入，其余响应照旧谁都嵌不进；
+  嵌入模式改用请求头交付 UI 会话，因为跨站 iframe 里的 `SameSite=Strict` Cookie 不会被带上。
 
 服务只应绑定在本机（默认 127.0.0.1）。
 """
@@ -31,7 +34,12 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 from aurix_common.clock import BackendSyncedClock, Clock
 from aurix_common.config import ExecutorSettings
 from aurix_common.http_guard import install_local_guards
-from aurix_common.web import PAGE_CSP, install_security_headers, mount_static
+from aurix_common.web import (
+    PagePolicy,
+    confirm_csp,
+    install_security_headers,
+    mount_static,
+)
 from aurix_executor.approvals import (
     AgentConfirmation,
     AgentConfirmationManager,
@@ -69,6 +77,8 @@ UI_HEADER = "x-aurix-ui-session"
 MAX_WAIT_SECONDS = 60.0
 STATIC_DIR = Path(__file__).parent / "static"
 UI_APP_PATH = "/ui/app"
+# 聊天页把确认应用当弹窗嵌入时带上的布局参数（只允许这两个值，别的值直接丢掉）
+EMBED_VIEWS = frozenset({"dialog", "authorize"})
 SWEEP_INTERVAL_SECONDS = 1.0
 
 
@@ -204,7 +214,20 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.executor = state
-    install_security_headers(app, PAGE_CSP, no_store=True)
+    # 默认政策（接口 + 独立标签页打开时）：谁都嵌不进来。只有确认应用那份文档允许被聊天页
+    # 当弹窗嵌入，且父页是 `EXECUTOR_FRAME_ANCESTORS` 里的精确源——不是全局放开
+    install_security_headers(
+        app,
+        PagePolicy(confirm_csp(("'none'",))),
+        no_store=True,
+        overrides={
+            UI_APP_PATH: PagePolicy(
+                confirm_csp(settings.frame_ancestors),
+                frame_options=None,  # 改由 CSP 的 frame-ancestors 白名单决定
+                corp="cross-origin",  # 静态文件本身不含凭据，允许跨源嵌入以便当 iframe 文档
+            )
+        },
+    )
     ui_host = settings.executor_ui_host
 
     @app.middleware("http")
@@ -371,9 +394,14 @@ def create_app(
     # ---------------- 确认 UI 通道 ----------------
 
     @app.get("/")
-    async def root() -> RedirectResponse:
-        """聊天页只链接到这里：它的源码里不出现 /ui/ 路径。"""
-        return RedirectResponse(UI_APP_PATH + "/", status_code=307)
+    async def root(embed: str | None = None) -> RedirectResponse:
+        """聊天页只链接到这里：它的源码里不出现 /ui/ 路径。
+
+        `embed` 是聊天页把它当弹窗嵌入时的布局参数（`dialog` / `authorize`），
+        只透传认得的两个值，别的值丢掉——不把任意字符串反射进 Location。
+        """
+        query = f"?embed={embed}" if embed in EMBED_VIEWS else ""
+        return RedirectResponse(UI_APP_PATH + "/" + query, status_code=307)
 
     @app.get("/ui/authorize")
     async def authorize_page() -> RedirectResponse:

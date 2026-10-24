@@ -39,11 +39,15 @@ export type TraceItem = {
   plan: PlanView | null;
 };
 
+/** 聊天页里能打开的两个弹窗：授权接入（表单）与确认框。内容都由执行器在 iframe 里画。 */
+export type ConfirmModalMode = "authorize" | "dialog";
+
 type State = {
   sessionId: string;
   messages: Msg[];
   // awaiting：此刻有确认框在等用户；confirmed：本轮等过确认（之后进入执行）
-  pending: { text: string; startedAt: number; awaiting: boolean; confirmed: boolean } | null;
+  // autoOpened：这一轮已经自动把确认弹窗打开过一次（用户手动关掉后不再强开）
+  pending: { text: string; startedAt: number; awaiting: boolean; confirmed: boolean; autoOpened: boolean } | null;
   locked: boolean;
   status: Status | null;
   statusAt: number; // 取到状态时的本地时刻，用于在两次轮询之间推进银行时间
@@ -53,6 +57,20 @@ type State = {
   draft: string;
   consoleOpen: boolean;
   replay: { open: boolean; traceId: string | null; focusNode: string | null };
+  // 确认/授权弹窗。confirmCount 与 dialogSeen 只来自执行器发来的固定消息（数量，不含内容）；
+  // confirmFrame 表示 iframe 里的执行器有没有报"我起来了"（没报就是浏览器没连上它）
+  confirmModal: ConfirmModalMode | null;
+  confirmCount: number;
+  dialogSeen: boolean;
+  confirmFrame: "loading" | "ready";
+  // iframe 报上来的内容高度：弹窗据此长到刚好，里面就不会出现第二条滚动条
+  confirmHeight: number | null;
+  // 执行器报"一条都不剩了"：确认弹窗据此自动收起
+  confirmIdle: boolean;
+  // 等待确认的那一轮 /chat 已经返回（时间戳）：确认弹窗的第二条自动收起信号
+  confirmFinished: number | null;
+  // 用户刚在授权弹窗里提交令牌成功（时间戳）：授权弹窗据此自动收起
+  authorizeFinished: number | null;
   // 历史对话（只读回看）：后端是唯一的真相源，浏览器里不另存一份对话
   historyOpen: boolean;
   conversations: Conversation[];
@@ -64,6 +82,13 @@ type State = {
   pollPending: () => Promise<void>;
   refreshStatus: () => Promise<void>;
   toggleConsole: () => void;
+  openConfirmModal: (mode: ConfirmModalMode) => void;
+  closeConfirmModal: () => void;
+  setConfirmCount: (count: number) => void;
+  setConfirmFrame: (state: "loading" | "ready") => void;
+  setConfirmHeight: (px: number | null) => void;
+  setConfirmIdle: (idle: boolean) => void;
+  setAuthorizeFinished: () => void;
   openReplay: (traceId?: string | null) => void;
   closeReplay: () => void;
   focusNode: (node: string | null) => void;
@@ -194,6 +219,14 @@ export const useChat = create<State>((set, get) => ({
   draft: "",
   consoleOpen: true,
   replay: { open: false, traceId: null, focusNode: null },
+  confirmModal: null,
+  confirmCount: 0,
+  dialogSeen: false,
+  confirmFrame: "loading",
+  confirmHeight: null,
+  confirmIdle: false,
+  confirmFinished: null,
+  authorizeFinished: null,
   historyOpen: false,
   conversations: [],
   conversationsError: false,
@@ -207,7 +240,7 @@ export const useChat = create<State>((set, get) => ({
     if (!text || s.pending || s.locked) return;
     set({
       messages: [...s.messages, { id: uid(), role: "user", text }],
-      pending: { text, startedAt: Date.now(), awaiting: false, confirmed: false },
+      pending: { text, startedAt: Date.now(), awaiting: false, confirmed: false, autoOpened: false },
       draft: "",
     });
     try {
@@ -241,7 +274,10 @@ export const useChat = create<State>((set, get) => ({
       const kind = err.code === "NOT_AUTHORIZED" ? "auth" : err.code === "NETWORK" ? "unreachable" : "error";
       set((st) => ({ messages: [...st.messages, { id: uid(), role: "system", kind, text: err.message }] }));
     } finally {
-      set({ pending: null });
+      // 这一轮如果在等确认，等它结束（/chat 返回）也是"确认已经处理完"的独立信号：
+      // 不依赖 iframe 那条 idle 消息，弹窗照样能自己收起
+      const confirmed = get().pending?.confirmed ?? false;
+      set(confirmed ? { pending: null, confirmFinished: Date.now() } : { pending: null });
       void get().refreshStatus();
       // 历史面板开着时顺手刷新一下（这段对话刚多了两轮）
       if (get().historyOpen) void get().refreshConversations();
@@ -267,9 +303,29 @@ export const useChat = create<State>((set, get) => ({
       const st = await api.sessionState(get().sessionId);
       set((s) =>
         s.pending
-          ? { pending: { ...s.pending, awaiting: st.awaiting_confirmation, confirmed: s.pending.confirmed || st.awaiting_confirmation } }
+          ? {
+              pending: {
+                ...s.pending,
+                awaiting: st.awaiting_confirmation,
+                confirmed: s.pending.confirmed || st.awaiting_confirmation,
+              },
+            }
           : {},
       );
+      // 确认框真的在等用户：自动把确认弹窗打开一次。之后用户自己关掉就不再强开，
+      // 聊天里那个「待你确认」入口随时可以再打开
+      const p = get().pending;
+      if (p?.awaiting && !p.autoOpened) {
+        set({
+          pending: { ...p, autoOpened: true },
+          confirmModal: "dialog",
+          dialogSeen: false,
+          confirmIdle: false,
+          confirmFinished: null,
+          authorizeFinished: null,
+          confirmCount: 0,
+        });
+      }
     } catch {
       // 查不到就当没有确认在等：宁可不提示，也不误导
     }
@@ -338,6 +394,9 @@ export const useChat = create<State>((set, get) => ({
       locked: false,
       draft: "",
       historyOpen: false,
+      confirmModal: null,
+      confirmCount: 0,
+      dialogSeen: false,
     });
   },
 
@@ -355,6 +414,9 @@ export const useChat = create<State>((set, get) => ({
       locked: false,
       draft: "",
       historyOpen: false,
+      confirmModal: null,
+      confirmCount: 0,
+      dialogSeen: false,
     });
     await get().hydrate();
     const h = get().conversations.find((c) => c.session_id === sid);

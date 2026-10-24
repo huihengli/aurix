@@ -44,7 +44,13 @@ from aurix_common.clock import BackendSyncedClock, Clock
 from aurix_common.config import RuntimeSettings
 from aurix_common.http_guard import install_local_guards
 from aurix_common.link import LinkVerifier, WallClock
-from aurix_common.web import PAGE_CSP, install_security_headers, mount_static
+from aurix_common.web import (
+    PagePolicy,
+    chat_csp,
+    install_security_headers,
+    mount_static,
+    origin_of,
+)
 
 STATIC_DIR = Path(__file__).parent / "static"
 _API_PREFIXES = (
@@ -166,7 +172,15 @@ def create_app(
     )
     app.state.credentials = credentials
     app.state.runtime = None
-    install_security_headers(app, PAGE_CSP, no_store=False)
+    # 聊天页可以把执行器的确认应用当弹窗嵌进 iframe，所以 frame-src 只放行执行器那一个源；
+    # connect-src 仍是 'self'：聊天页的脚本依旧连不到执行器，只能"显示"它。
+    # no-cache：改完前端刷新就能看到，不用手动清缓存
+    install_security_headers(
+        app,
+        PagePolicy(chat_csp(origin_of(settings.executor_url))),
+        no_store=False,
+        cache_control="no-cache",
+    )
 
     @app.middleware("http")
     async def chat_host_only(

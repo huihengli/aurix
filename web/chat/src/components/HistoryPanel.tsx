@@ -63,6 +63,7 @@ export function HistoryPanel() {
   const pending = useChat((s) => s.pending);
   const openConversation = useChat((s) => s.openConversation);
   const newConversation = useChat((s) => s.newConversation);
+  const openConfirmModal = useChat((s) => s.openConfirmModal);
 
   return (
     <AnimatePresence>
@@ -115,8 +116,18 @@ export function HistoryPanel() {
                 </div>
               )}
               {!error && !authorized && (
-                <div className="rounded-xl border border-yellow/30 bg-yellow-soft px-3 py-2 text-[12px] text-yellow">
+                <div className="rounded-xl border border-yellow/30 bg-yellow-soft px-3 py-2 text-[12px] leading-relaxed text-yellow">
                   历史按用户保存。完成授权接入后才会显示。
+                  <button
+                    type="button"
+                    onClick={() => {
+                      toggleHistory();
+                      openConfirmModal("authorize");
+                    }}
+                    className="ml-1 underline underline-offset-2"
+                  >
+                    去授权
+                  </button>
                 </div>
               )}
               {!error && authorized && conversations.length === 0 && (

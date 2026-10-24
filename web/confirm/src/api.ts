@@ -1,6 +1,8 @@
 // 确认应用的全部网络请求：只连确认执行器（同源 /ui/*）。
-// UI 会话在 HttpOnly Cookie 里，脚本读不到也不保存；令牌只在提交授权的那一次请求里出现。
+// 独立标签页用 HttpOnly Cookie；被聊天页当弹窗嵌入时 Cookie 带不上，改用请求头
+// `X-Aurix-UI-Session`（见 ./session.ts）。令牌只在提交授权的那一次请求里出现。
 import { z } from "zod";
+import { forgetSession, rememberSession, uiSession } from "./session";
 
 const RowSchema = z.object({ label: z.string(), value: z.string(), free_text: z.boolean().default(false) });
 
@@ -36,7 +38,7 @@ const SessionSchema = z.object({
 });
 export type UiSession = z.infer<typeof SessionSchema>;
 
-// 授权成功的回执：响应里的 ui_session 不取（Cookie 已由执行器设置），这里也不声明它
+// 授权成功的回执：ui_session 只在被嵌入时（Cookie 用不上）留作请求头令牌，别的场景不保存
 const AuthorizedSchema = z.object({
   ok: z.literal(true),
   grant_id: z.string(),
@@ -44,6 +46,7 @@ const AuthorizedSchema = z.object({
   expires_at: z.string(),
   resumed: z.number().int().nonnegative(),
   audit_key_id: z.string(),
+  ui_session: z.string().optional(),
 });
 export type Authorized = z.infer<typeof AuthorizedSchema>;
 
@@ -59,7 +62,11 @@ export class ApiError extends Error {
   }
 }
 
-async function call<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, path: string, init?: RequestInit): Promise<T> {
+async function attempt<T>(
+  schema: z.ZodType<T, z.ZodTypeDef, unknown>,
+  path: string,
+  init?: RequestInit,
+): Promise<T> {
   let r: Response;
   try {
     r = await fetch(path, { credentials: "same-origin", cache: "no-store", ...init });
@@ -76,6 +83,32 @@ async function call<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, path: string
   return parsed.data;
 }
 
+/** 有 UI 会话令牌（嵌入模式）就带上请求头；没有就完全不碰请求，让 Cookie 起作用。 */
+function withSession(init: RequestInit | undefined, token: string | null): RequestInit | undefined {
+  if (!token) return init;
+  const headers = new Headers(init?.headers);
+  headers.set("X-Aurix-UI-Session", token);
+  return { ...init, headers };
+}
+
+async function call<T>(
+  schema: z.ZodType<T, z.ZodTypeDef, unknown>,
+  path: string,
+  init?: RequestInit,
+): Promise<T> {
+  const token = uiSession();
+  try {
+    return await attempt(schema, path, withSession(init, token));
+  } catch (e) {
+    // 手里的令牌被拒（执行器重启后旧令牌失效）：丢掉它，退回 Cookie 再试一次
+    if (token && e instanceof ApiError && e.status === 401) {
+      forgetSession();
+      return await attempt(schema, path, init);
+    }
+    throw e;
+  }
+}
+
 const json = (body: unknown): RequestInit => ({
   method: "POST",
   headers: { "Content-Type": "application/json" },
@@ -84,8 +117,12 @@ const json = (body: unknown): RequestInit => ({
 
 export const api = {
   session: () => call(SessionSchema, "/ui/session"),
-  authorize: (form: { grant_id: string; agent_token: string; executor_token: string }) =>
-    call(AuthorizedSchema, "/ui/authorize", json(form)),
+  authorize: async (form: { grant_id: string; agent_token: string; executor_token: string }) => {
+    const r = await call(AuthorizedSchema, "/ui/authorize", json(form));
+    // 嵌入模式续用：Cookie 在跨站 iframe 里带不上，改由请求头出示同一枚 UI 会话
+    if (r.ui_session) rememberSession(r.ui_session);
+    return r;
+  },
   dialogs: () => call(z.object({ dialogs: z.array(DialogSchema) }), "/ui/dialogs"),
   dialog: (cid: string) => call(DialogSchema, `/ui/dialogs/${encodeURIComponent(cid)}`),
   act: (cid: string, nonce: string, action: "confirm" | "reject" | "close", otp?: string) =>

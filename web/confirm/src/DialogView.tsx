@@ -32,23 +32,30 @@ const SEVERITY: Record<string, string> = {
   低: "border-line bg-sunken text-ink-2",
 };
 
-function Rows({ rows }: { rows: Row[] }) {
+// 嵌入在聊天页弹窗里时用紧凑尺寸（compact）：同样一份内容要在一屏里放下，
+// 数据行、风险、验证码这些都不能被截掉
+function Rows({ rows, compact = false }: { rows: Row[]; compact?: boolean }) {
   if (!rows.length) return null;
+  const rowPad = compact ? "px-3.5 py-1.5" : "px-4 py-2.5";
+  const label = compact ? "text-[11.5px]" : "text-[13px]";
+  const value = compact ? "text-[13px]" : "text-[15px]";
   return (
     <dl className="divide-y divide-line rounded-xl border border-line bg-surface">
       {rows.map((r, i) =>
         r.free_text ? (
-          <div key={i} className="m-2 rounded-lg border border-dashed border-ink-3/60 bg-canvas px-3 py-2">
-            <div className="flex items-center gap-2 text-[12px] text-ink-3">
+          <div key={i} className={`rounded-lg border border-dashed border-ink-3/60 bg-canvas ${compact ? "m-1.5 px-2.5 py-1.5" : "m-2 px-3 py-2"}`}>
+            <div className={`flex items-center gap-2 text-ink-3 ${compact ? "text-[11px]" : "text-[12px]"}`}>
               {r.label}
               <span className="rounded bg-ink-3/15 px-1.5 py-px text-[10px] text-ink-2">助手填写</span>
             </div>
-            <dd className="m-0 mt-0.5 text-[14px] break-all whitespace-pre-wrap text-ink-2">{r.value}</dd>
+            <dd className={`m-0 mt-0.5 break-all whitespace-pre-wrap text-ink-2 ${compact ? "text-[12.5px]" : "text-[14px]"}`}>
+              {r.value}
+            </dd>
           </div>
         ) : (
-          <div key={i} className="flex items-baseline justify-between gap-6 px-4 py-2.5">
-            <dt className="shrink-0 text-[13px] text-ink-3">{r.label}</dt>
-            <dd className="m-0 text-right text-[15px] font-medium break-all text-ink tabular-nums">{r.value}</dd>
+          <div key={i} className={`flex items-baseline justify-between gap-6 ${rowPad}`}>
+            <dt className={`shrink-0 text-ink-3 ${label}`}>{r.label}</dt>
+            <dd className={`m-0 text-right font-medium break-all text-ink tabular-nums ${value}`}>{r.value}</dd>
           </div>
         ),
       )}
@@ -56,7 +63,16 @@ function Rows({ rows }: { rows: Row[] }) {
   );
 }
 
-export function DialogView({ dialog, onChange }: { dialog: Dialog; onChange: (d: Dialog) => void }) {
+export function DialogView({
+  dialog,
+  onChange,
+  embedded = false,
+}: {
+  dialog: Dialog;
+  onChange: (d: Dialog) => void;
+  // 被聊天页当弹窗嵌入：不套卡片外框，内容直接铺在弹窗里，尺寸收紧
+  embedded?: boolean;
+}) {
   const [otp, setOtp] = useState("");
   const [busy, setBusy] = useState<null | "confirm" | "reject" | "close">(null);
   const [error, setError] = useState<string | null>(null);
@@ -120,42 +136,51 @@ export function DialogView({ dialog, onChange }: { dialog: Dialog; onChange: (d:
     const s = dialog.closed_status ?? "";
     const ok = s === "EXECUTED" || s === "APPROVED";
     return (
-      <section className="aurix-fade rounded-2xl border border-line bg-paper p-8 text-center">
-        <div className={`mx-auto grid size-12 place-items-center rounded-full text-xl ${ok ? "bg-green-soft text-green" : "bg-sunken text-ink-2"}`}>
+      <section className={`aurix-fade text-center ${embedded ? "" : "rounded-2xl border border-line bg-paper p-8"}`}>
+        <div className={`mx-auto grid size-11 place-items-center rounded-full text-lg ${ok ? "bg-green-soft text-green" : "bg-sunken text-ink-2"}`}>
           {ok ? "✓" : "—"}
         </div>
-        <div className="mt-3 text-[17px] font-semibold">{dialog.title}</div>
-        <div className="mt-1 text-[14px] text-ink-2">{CLOSED[s] ?? `已结束（${s || "未知状态"}）`}</div>
-        {dialog.message && <div className="mt-2 text-[13px] text-ink-3">{dialog.message}</div>}
+        <div className="mt-2.5 text-[15px] font-semibold">{dialog.title}</div>
+        <div className="mt-1 text-[13px] text-ink-2">{CLOSED[s] ?? `已结束（${s || "未知状态"}）`}</div>
+        {dialog.message && <div className="mt-1.5 text-[12px] text-ink-3">{dialog.message}</div>}
       </section>
     );
   }
 
   return (
-    <section
-      className={`aurix-fade overflow-hidden rounded-2xl border-2 bg-paper shadow-pop ${urgent ? "border-red" : "border-amber"}`}
-      aria-labelledby={`t-${dialog.confirmation_id}`}
-    >
-      <header className={`px-6 py-4 ${urgent ? "bg-red text-white" : "bg-frame text-white"}`}>
-        <div className="flex items-center gap-3">
-          <span className="rounded bg-white/15 px-2 py-0.5 text-[11px]">{KIND_LABEL[dialog.kind]}</span>
-          <span className="ml-auto font-mono text-[13px] tabular-nums opacity-90" aria-live="polite">
+    <section className={`aurix-fade ${embedded ? "" : "overflow-hidden rounded-2xl border-2 bg-paper shadow-pop"}`} aria-labelledby={`t-${dialog.confirmation_id}`}>
+      <header className={embedded ? "pb-2" : `px-6 py-4 text-white ${urgent ? "bg-red" : "bg-frame"}`}>
+        <div className="flex items-center gap-2">
+          <span
+            className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+              embedded ? (urgent ? "bg-red-soft text-red" : "bg-amber-soft text-[#6b4a10]") : "bg-white/15"
+            }`}
+          >
+            {KIND_LABEL[dialog.kind]}
+          </span>
+          <span
+            className={`ml-auto font-mono text-[11.5px] tabular-nums ${embedded ? "text-ink-3" : "opacity-90"}`}
+            aria-live="polite"
+          >
             剩余 {duration(remaining)}
           </span>
         </div>
-        <h2 id={`t-${dialog.confirmation_id}`} className="mt-2 text-[20px] font-semibold">
+        <h2 id={`t-${dialog.confirmation_id}`} className={`mt-1 font-semibold ${embedded ? "text-[16px] text-ink" : "text-[20px]"}`}>
           {dialog.title}
         </h2>
-        <p className="mt-1 text-[13px] opacity-85">{dialog.notice}</p>
+        <p className={`mt-0.5 leading-relaxed ${embedded ? "text-[11.5px] text-ink-3" : "text-[12px] opacity-85"}`}>{dialog.notice}</p>
       </header>
 
-      <div className="space-y-4 px-6 py-5">
-        <Rows rows={dialog.rows} />
+      <div className={embedded ? "space-y-2.5" : "space-y-3.5 px-6 py-5"}>
+        <Rows rows={dialog.rows} compact={embedded} />
 
         {dialog.risks.length > 0 && (
           <ul className="space-y-2">
             {dialog.risks.map((r, i) => (
-              <li key={i} className={`rounded-xl border px-4 py-3 text-[14px] leading-relaxed ${SEVERITY[r.severity] ?? SEVERITY["中"]}`}>
+              <li
+                key={i}
+                className={`rounded-xl border leading-relaxed ${embedded ? "px-3 py-2 text-[12.5px]" : "px-4 py-3 text-[14px]"} ${SEVERITY[r.severity] ?? SEVERITY["中"]}`}
+              >
                 <span className="mr-2 rounded bg-white/70 px-1.5 py-px text-[11px] font-semibold">风险 · {r.severity}</span>
                 {r.message}
               </li>
@@ -164,14 +189,14 @@ export function DialogView({ dialog, onChange }: { dialog: Dialog; onChange: (d:
         )}
 
         {dialog.steps.length > 0 && (
-          <ol className="space-y-3">
+          <ol className="space-y-2.5">
             {dialog.steps.map((s, i) => (
-              <li key={i} className="rounded-xl border border-line bg-surface p-3">
-                <div className="mb-2 flex items-center gap-2 text-[14px] font-semibold">
+              <li key={i} className={`rounded-xl border border-line bg-surface ${embedded ? "p-2.5" : "p-3"}`}>
+                <div className={`mb-2 flex items-center gap-2 font-semibold ${embedded ? "text-[13px]" : "text-[14px]"}`}>
                   <span className="grid size-6 place-items-center rounded-full bg-frame text-[12px] text-white">{i + 1}</span>
                   {s.title}
                 </div>
-                <Rows rows={s.rows} />
+                <Rows rows={s.rows} compact={embedded} />
                 {s.notes.length > 0 && (
                   <ul className="mt-2 space-y-0.5 text-[12px] text-ink-2">
                     {s.notes.map((n, j) => (
@@ -185,7 +210,7 @@ export function DialogView({ dialog, onChange }: { dialog: Dialog; onChange: (d:
         )}
 
         {dialog.notes.length > 0 && (
-          <ul className="space-y-1 rounded-xl bg-amber-soft px-4 py-3 text-[13px] text-[#6b4a10]">
+          <ul className={`space-y-1 rounded-xl bg-amber-soft text-[#6b4a10] ${embedded ? "px-3 py-2 text-[11.5px]" : "px-4 py-3 text-[13px]"}`}>
             {dialog.notes.map((n, i) => (
               <li key={i}>{n}</li>
             ))}
@@ -193,11 +218,16 @@ export function DialogView({ dialog, onChange }: { dialog: Dialog; onChange: (d:
         )}
 
         {dialog.requires_otp && (
-          <div className="rounded-xl border border-line bg-surface p-4">
-            <label className="block text-[13px] font-medium" htmlFor={`otp-${dialog.confirmation_id}`}>
-              短信验证码
-            </label>
-            {dialog.otp_hint && <div className="mt-0.5 text-[12px] text-ink-3">{dialog.otp_hint}</div>}
+          <div className={`rounded-xl border border-line bg-surface ${embedded ? "p-2.5" : "p-4"}`}>
+            <div className="flex items-baseline gap-2">
+              <label className={`font-medium ${embedded ? "text-[11.5px]" : "text-[13px]"}`} htmlFor={`otp-${dialog.confirmation_id}`}>
+                短信验证码
+              </label>
+              {dialog.otp_hint && <span className="text-[11px] text-ink-3">{dialog.otp_hint}</span>}
+              {dialog.attempts_left != null && (
+                <span className="ml-auto text-[11px] text-ink-3">还可尝试 {dialog.attempts_left} 次</span>
+              )}
+            </div>
             <input
               id={`otp-${dialog.confirmation_id}`}
               value={otp}
@@ -208,47 +238,53 @@ export function DialogView({ dialog, onChange }: { dialog: Dialog; onChange: (d:
               maxLength={dialog.otp_length}
               disabled={!actionable || !!busy}
               placeholder={"•".repeat(dialog.otp_length)}
-              className="mt-2 w-full rounded-lg border border-line-strong bg-paper px-4 py-3 text-center font-mono text-[22px] tracking-[0.5em] outline-none focus:border-frame"
+              className={`mt-1.5 w-full rounded-lg border border-line-strong bg-paper px-4 text-center font-mono outline-none focus:border-frame ${
+                embedded ? "py-1.5 text-[17px] tracking-[0.4em]" : "py-3 text-[22px] tracking-[0.5em]"
+              }`}
             />
-            {dialog.attempts_left != null && (
-              <div className="mt-1.5 text-[12px] text-ink-3">还可尝试 {dialog.attempts_left} 次</div>
-            )}
           </div>
         )}
 
         {(dialog.message || error) && (
-          <div className="rounded-lg bg-red-soft px-4 py-2.5 text-[13px] text-red" role="alert">
+          <div className={`rounded-lg bg-red-soft text-red ${embedded ? "px-3.5 py-2 text-[12.5px]" : "px-4 py-2.5 text-[13px]"}`} role="alert">
             {dialog.message ?? error}
           </div>
         )}
       </div>
 
-      <footer className="border-t border-line bg-surface px-6 py-4">
+      <footer
+        className={
+          embedded
+            ? // 嵌入时钉在弹窗底部：内容再长，"确认 / 拒绝"也不会滚出视野
+              "sticky bottom-0 z-10 -mx-4 mt-2.5 border-t border-line bg-paper px-4 pt-2 pb-2"
+            : "border-t border-line bg-surface px-6 py-4"
+        }
+      >
         {dialog.state === "processing" || busy ? (
-          <div className="py-2 text-center text-[14px] text-ink-2">
+          <div className="py-1.5 text-center text-[13px] text-ink-2">
             <span className="aurix-breathe">处理中，请稍候…</span>
           </div>
         ) : !actionable ? (
-          <div className="py-2 text-center text-[14px] text-ink-3">{remaining <= 0 ? "已超时，操作不会执行" : "暂不可操作"}</div>
+          <div className="py-1.5 text-center text-[13px] text-ink-3">{remaining <= 0 ? "已超时，操作不会执行" : "暂不可操作"}</div>
         ) : (
           // 确认与拒绝位置固定、大小一致，不用颜色诱导；"拦截"类风险不提供确认按钮
           <div className="grid grid-cols-2 gap-3">
             <button
               type="button"
               onClick={() => void act("reject")}
-              className="h-12 rounded-xl border-2 border-frame bg-surface text-[15px] font-semibold text-frame hover:bg-sunken"
+              className="h-10 rounded-lg border border-line-strong bg-surface text-[13.5px] font-semibold text-ink-2 transition-colors hover:bg-sunken"
             >
               拒绝
             </button>
             {blocked ? (
-              <div className="grid h-12 place-items-center rounded-xl bg-sunken text-[13px] text-ink-3">银行已拦截，不能确认</div>
+              <div className="grid h-10 place-items-center rounded-lg bg-sunken text-[12.5px] text-ink-3">银行已拦截，不能确认</div>
             ) : (
               <button
                 type="button"
                 onClick={() => void act("confirm")}
                 disabled={locked || !otpReady}
-                className={`relative h-12 overflow-hidden rounded-xl border-2 text-[15px] font-semibold text-white disabled:cursor-not-allowed ${
-                  urgent ? "border-red bg-red" : "border-frame bg-frame"
+                className={`relative h-10 overflow-hidden rounded-lg text-[13.5px] font-semibold text-white transition-opacity disabled:cursor-not-allowed ${
+                  urgent ? "bg-red" : "bg-frame"
                 } disabled:opacity-60`}
               >
                 {locked && (
@@ -265,10 +301,10 @@ export function DialogView({ dialog, onChange }: { dialog: Dialog; onChange: (d:
             )}
           </div>
         )}
-        <div className="mt-3 flex items-center justify-between text-[11px] text-ink-3">
+        <div className="mt-1.5 flex items-center justify-between gap-3 text-[10.5px] text-ink-3">
           <span>确认只在本窗口有效；聊天里的"确认"和发到聊天里的验证码都不算数。</span>
           {actionable && !busy && (
-            <button type="button" onClick={() => void act("close")} className="underline-offset-2 hover:underline">
+            <button type="button" onClick={() => void act("close")} className="shrink-0 underline-offset-2 hover:underline">
               关闭（不执行）
             </button>
           )}

@@ -1,8 +1,9 @@
 """S9 前端的服务端约束（`docs/前端设计.md` §3、§9.2）：
 
-- 两个服务的安全响应头（防嵌入、CSP、禁缓存）；
+- 两个服务的安全响应头（防嵌入、CSP、禁缓存）；确认应用只能被聊天页那一个源当弹窗嵌入；
 - 主机名分离：确认 UI 只在 EXECUTOR_UI_HOST 下提供，聊天页只在 CHAT_HOST 下提供；
-- 执行器根地址重定向到确认应用，`GET /ui/session` 探测授权且不回显任何凭据；
+- 执行器根地址重定向到确认应用（并把弹窗布局参数透传过去），`GET /ui/session` 探测授权且
+  不回显任何凭据；UI 会话也能只用请求头出示（弹窗嵌入时没有 Cookie 可带）；
 - 运行时 `GET /status`；
 - 前端源码规则：聊天页不出现确认页路径与令牌前缀，不用 innerHTML / eval，两个应用互不导入。
 """
@@ -13,12 +14,14 @@ import pathlib
 import re
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
 from aurix_agent.runtime.app import create_app as create_runtime
 from aurix_agent.runtime.credentials import AgentIdentity
 from aurix_common.config import ExecutorSettings, RuntimeSettings
+from aurix_executor.app import UI_HEADER
 from aurix_executor.app import create_app as create_executor
 from executor_harness import harness
 from fake_lantai import AGENT_TOKEN, EXECUTOR_TOKEN, GRANT_ID, USER_ID
@@ -63,7 +66,19 @@ def test_executor_root_redirects_to_confirm_app() -> None:
         assert r.status_code == 307 and r.headers["location"].startswith("/ui/app/")
 
 
+def test_executor_root_passes_embed_layout_to_confirm_app() -> None:
+    """聊天页把确认应用当弹窗嵌入：布局参数从根地址透传，认不出的值一律丢掉。"""
+    with _executor() as c:
+        for view in ("dialog", "authorize"):
+            r = c.get(f"/?embed={view}", follow_redirects=False)
+            assert r.status_code == 307, view
+            assert r.headers["location"] == f"/ui/app/?embed={view}", view
+        r = c.get("/?embed=evil", follow_redirects=False)
+        assert r.headers["location"] == "/ui/app/"
+
+
 def test_executor_responses_cannot_be_framed_or_cached() -> None:
+    """接口与独立页照旧谁都嵌不进：只有确认应用的文档对聊天页开放嵌入。"""
     with _executor() as c:
         for path in ("/", "/ui/session", "/ui/dialogs", "/healthz"):
             r = c.get(path, follow_redirects=False)
@@ -71,6 +86,39 @@ def test_executor_responses_cannot_be_framed_or_cached() -> None:
             assert "frame-ancestors 'none'" in r.headers["content-security-policy"], path
             assert "connect-src 'self'" in r.headers["content-security-policy"], path
             assert r.headers["cache-control"] == "no-store", path
+
+
+def test_confirm_app_is_framable_only_by_the_chat_page() -> None:
+    """确认应用那份文档：去掉 X-Frame-Options，改由 frame-ancestors 精确白名单限制父页。"""
+    with _executor() as c:
+        r = c.get("/ui/app/", follow_redirects=False)
+        assert r.status_code in (200, 503)  # 前端尚未构建时是 503 提示页
+        assert "x-frame-options" not in r.headers
+        csp = r.headers["content-security-policy"]
+        assert "frame-ancestors http://localhost:8100 http://127.0.0.1:8100" in csp
+        # 白名单只有聊天页那几个精确源，不是通配
+        assert "*" not in csp.split("frame-ancestors", 1)[1]
+        assert "connect-src 'self'" in csp
+        assert r.headers["cache-control"] == "no-store"
+
+
+def test_frame_ancestors_follow_the_chat_address() -> None:
+    """父页白名单跟着 CHAT_HOST / RUNTIME_PORT 推，改端口不会出现"能开页面、嵌不进来"的错配。"""
+    derived = ExecutorSettings(_env_file=None)  # type: ignore[call-arg]
+    assert derived.frame_ancestors == ["http://localhost:8100", "http://127.0.0.1:8100"]
+    moved = ExecutorSettings(_env_file=None, runtime_port=8123, chat_host="chat.local")  # type: ignore[call-arg]
+    assert moved.frame_ancestors == ["http://chat.local:8123", "http://127.0.0.1:8123"]
+
+
+def test_frame_ancestors_must_be_exact_origins() -> None:
+    """父页白名单只收精确源：通配、带路径、带协议前缀的写法一概拒绝。"""
+    for bad in ("*", "http://localhost:8100/", "localhost:8100", "https://*.example.com"):
+        with pytest.raises(ValidationError):
+            ExecutorSettings(_env_file=None, executor_frame_ancestors=[bad])  # type: ignore[call-arg]
+    ok = ExecutorSettings(  # type: ignore[call-arg]
+        _env_file=None, executor_frame_ancestors=["http://localhost:8100", "http://127.0.0.1:8100"]
+    )
+    assert ok.frame_ancestors == ["http://localhost:8100", "http://127.0.0.1:8100"]
 
 
 def test_ui_channel_only_on_ui_host() -> None:
@@ -124,6 +172,19 @@ async def test_authorize_sets_strict_httponly_cookie() -> None:
         assert "aurix_ui=" in cookie and "httponly" in cookie and "samesite=strict" in cookie
 
 
+async def test_ui_session_can_be_shown_as_header_without_cookie() -> None:
+    """弹窗嵌入时浏览器带不上 SameSite=Strict 的 Cookie：同一枚 UI 会话放进请求头，执行器照认。"""
+    async with harness(authorize=False) as h:
+        body = await h.authorize()
+        h.executor_http.headers[UI_HEADER] = body["ui_session"]
+        r = await h.executor_http.get("/ui/session")
+        assert r.json()["authorized"] is True
+        assert (await h.executor_http.get("/ui/dialogs")).status_code == 200
+        # 换一枚不存在的会话仍然被拒
+        h.executor_http.headers[UI_HEADER] = "ui_not-a-real-session"
+        assert (await h.executor_http.get("/ui/dialogs")).status_code == 401
+
+
 # ---------------- 运行时 ----------------
 
 
@@ -141,8 +202,12 @@ def test_runtime_page_headers() -> None:
         r = c.get("/", follow_redirects=False)
         assert r.headers["x-frame-options"] == "DENY"
         csp = r.headers["content-security-policy"]
-        assert "frame-src 'none'" in csp and "connect-src 'self'" in csp
+        # 只能把执行器那一个源放进 iframe（确认弹窗）；脚本仍然只连运行时
+        assert "frame-src http://127.0.0.1:8200" in csp and "connect-src 'self'" in csp
+        assert "frame-ancestors 'none'" in csp
         assert "script-src 'self'" in csp and "unsafe-eval" not in csp
+        # 改完前端刷新就能看到（no-cache：每次都向服务端确认）
+        assert r.headers["cache-control"] == "no-cache"
 
 
 def test_status_without_authorization() -> None:

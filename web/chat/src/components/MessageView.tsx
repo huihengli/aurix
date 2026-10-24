@@ -4,7 +4,6 @@ import { useEffect, useState } from "react";
 import { ease, spring } from "@shared/motion";
 import { animationSpan, PlainText } from "@shared/PlainText";
 import { TierChip } from "@shared/Tier";
-import { EXECUTOR_URL } from "../api";
 import { type Msg, useChat } from "../store";
 import { PLAN_STATUS } from "../tools";
 import { PlanCard } from "./PlanCard";
@@ -80,6 +79,7 @@ const KIND_BANNER: Partial<Record<string, { tone: string; label: string }>> = {
 export function MessageView({ m }: { m: Msg }) {
   const pending = useChat((s) => s.pending);
   const locked = useChat((s) => s.locked);
+  const openConfirmModal = useChat((s) => s.openConfirmModal);
 
   if (m.role === "user")
     return (
@@ -98,17 +98,17 @@ export function MessageView({ m }: { m: Msg }) {
           {m.kind === "auth" ? (
             <>
               <div className="font-medium">尚未完成授权接入，或授权已过期</div>
+              {m.text && <div className="mt-1 text-[13px] text-ink-2">{m.text}</div>}
               <div className="mt-1 text-[13px] text-ink-2">
-                请在澜台"助手授权"页签发令牌后，到确认执行器的授权接入页粘贴。令牌不要发到聊天里。
+                请在澜台"助手授权"页签发令牌后，到授权接入弹窗粘贴。令牌不要发到聊天里。
               </div>
-              <a
-                href={EXECUTOR_URL}
-                target="aurix-confirm"
-                rel="noopener noreferrer"
+              <button
+                type="button"
+                onClick={() => openConfirmModal("authorize")}
                 className="mt-3 inline-block rounded-lg bg-ink px-3.5 py-2 text-[13px] font-medium text-white"
               >
                 打开授权接入页
-              </a>
+              </button>
             </>
           ) : (
             <div className="text-ink-2">{m.text}</div>
@@ -144,14 +144,13 @@ export function MessageView({ m }: { m: Msg }) {
           )}
           <FadeIn id={m.id} text={m.text} fresh={m.fresh} />
           {m.kind === "auth" && (
-            <a
-              href={EXECUTOR_URL}
-              target="aurix-confirm"
-              rel="noopener noreferrer"
+            <button
+              type="button"
+              onClick={() => openConfirmModal("authorize")}
               className="mt-3 inline-block rounded-lg bg-ink px-3.5 py-2 text-[13px] font-medium text-white"
             >
               打开授权接入页
-            </a>
+            </button>
           )}
           {/* 选项按钮只是把选项文字作为一条用户消息发出 */}
           <Options options={m.options} disabled={!!pending || locked} />
