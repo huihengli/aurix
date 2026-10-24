@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from cryptography.fernet import Fernet
 from fastapi import FastAPI
 from pydantic import SecretStr
 
@@ -29,6 +30,9 @@ from fake_lantai_v1 import FakeLantaiV1
 
 ACCT = "6217000040003456"  # 张三的账号：用户直接说出号码时，历史里只应出现尾号
 BALANCE_TEXT = "活期账户可用余额 50800.00 元。"
+# 固定的加密密钥（测试用）：不配的话每次新建运行时都会换一把临时密钥，
+# 重启后旧历史就解不开——那正好是被测行为，不能混在别的用例里
+VAULT_KEY = SecretStr(Fernet.generate_key().decode())
 
 
 @asynccontextmanager
@@ -43,6 +47,7 @@ async def runtime_for(
             bank_base_url="http://bank",
             executor_url="http://executor",
             runtime_allowed_hosts=["runtime"],
+            ref_vault_key=VAULT_KEY,
         ),
         clock=h.clock,
         bank_transport=httpx.MockTransport(h.bank),
@@ -132,6 +137,33 @@ async def transfer(h: Harness, rt: httpx.AsyncClient, session: str = "s1") -> di
 # ---------------- 回看 ----------------
 
 
+async def test_history_and_audit_readable_right_after_restart(tmp_path: Path) -> None:
+    """重启运行时后（授权了但还没聊过天）：历史与审计照样读得到。
+
+    运行时是"首次对话才创建"的；如果回看接口直接读那个还空着的变量，就会把已有历史
+    报成空的——界面上看起来像是历史丢了。
+    """
+    async with harness(bank_factory=FakeLantaiV1) as h:
+        async with runtime_for(h, tmp_path, balance_script()) as (app, rt):
+            await authorize(app, h)
+            first = (
+                await rt.post("/chat", json={"session_id": "s1", "text": f"账户 {ACCT} 还有多少钱"})
+            ).json()
+        # 重启：同一个数据目录，新的进程
+        async with runtime_for(h, tmp_path, balance_script()) as (app, rt):
+            assert app.state.runtime is None  # 还没聊过天
+            await authorize(app, h)
+            convs = (await rt.get("/sessions")).json()
+            assert convs["authorized"] is True
+            assert [c["session_id"] for c in convs["conversations"]] == ["s1"]
+            body = (await rt.get("/sessions/s1/history")).json()
+            assert len(body["turns"]) == 1 and "50800.00" in body["turns"][0]["assistant"]
+            anchor = (await rt.get("/audit/anchor")).json()
+            assert anchor["runtime_size"] > 0 and anchor["runtime_head"]  # 审计链在磁盘上
+            trace = (await rt.get(f"/audit/trace/{first['trace_id']}")).json()
+            assert trace["records"]
+
+
 async def test_history_lists_conversations_and_turns(tmp_path: Path) -> None:
     async with harness(bank_factory=FakeLantaiV1) as h:
         async with runtime_for(h, tmp_path, plan_script()) as (app, rt):
@@ -212,14 +244,15 @@ async def test_history_needs_authorization(tmp_path: Path) -> None:
                 "authorized": False,
                 "conversations": [],
             }
-            # 运行时还没起来：历史为空，而不是报错
+            # 没授权就没有会话历史：两种情况都返回空，而不是报错
+            # （回看是只读页面，弹一个错误提示反而像"历史坏了"）
             r = await rt.get("/sessions/s1/history")
             assert r.status_code == 200 and r.json()["turns"] == []
 
             r = await rt.post("/chat", json={"session_id": "s1", "text": "嗨"})
             assert r.status_code == 409 and r.json()["code"] == "NOT_AUTHORIZED"
             r = await rt.get("/sessions/s1/history")
-            assert r.status_code == 409 and r.json()["code"] == "NOT_AUTHORIZED"
+            assert r.status_code == 200 and r.json()["turns"] == []
 
 
 async def test_history_only_for_local_clients(tmp_path: Path) -> None:

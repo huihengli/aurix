@@ -89,7 +89,10 @@ class AgentRuntime:
         if settings.ref_vault_key is not None:
             key = settings.ref_vault_key.get_secret_value().encode("ascii")
         else:
-            log.warning("未配置 REF_VAULT_KEY：使用临时密钥，重启后无法恢复会话与挂起的计划")
+            log.warning(
+                "未配置 REF_VAULT_KEY：本次启动使用临时加密密钥，重启后历史对话、"
+                "会话快照与断点恢复都读不出来（写进 .env 即可长期保留）"
+            )
             key = new_key()
         self.store = SessionStore(root / "sessions.sqlite3", key, clock)
         # 对话历史（回看用）与运行状态快照分开存：保留 3 天，只存渲染后的文字

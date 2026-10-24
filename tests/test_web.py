@@ -150,6 +150,8 @@ def test_status_without_authorization() -> None:
         body = c.get("/status").json()
         assert body["authorized"] is False and body["expires_at"] is None
         assert re.match(r"^\d{4}-\d{2}-\d{2}T", body["bank_time"])
+        # 没配 REF_VAULT_KEY：告诉聊天页本次用的是临时加密密钥，重启后历史读不出来
+        assert body["vault_key_ephemeral"] is True
 
 
 async def test_status_after_authorization() -> None:

@@ -169,7 +169,12 @@ class HistoryStore:
     # ==================================================================
 
     def conversations(self, user_id: str, limit: int = 10) -> list[dict[str, Any]]:
-        """该用户最近活跃的对话（新到旧）。摘要是这段对话里的第一句用户原话。"""
+        """该用户最近活跃的对话（新到旧）。摘要是这段对话里的第一句用户原话。
+
+        第一轮就解不开的对话（多半是换了 `REF_VAULT_KEY`，那把钥匙已经没了）不再列出来，
+        顺手删掉——留着只会显示成"有轮数、没内容"的空壳，用户看到的是"历史坏了"。
+        只有个别轮次损坏的对话仍然保留，`turns()` 跳过坏行。
+        """
         self.purge_expired()
         rows = self._db.execute(
             "SELECT c.base_id, c.created_bank, c.updated_bank, c.expires_at,"
@@ -179,17 +184,34 @@ class HistoryStore:
             " ORDER BY c.updated_at DESC LIMIT ?",
             (user_id, max(0, limit)),
         ).fetchall()
-        return [
-            {
-                "session_id": str(base),
-                "created_at": str(created),
-                "updated_at": str(updated),
-                "expires_at": str(expires),
-                "turns": int(turns),
-                "summary": self._summary(str(base), user_id),
-            }
-            for base, created, updated, expires, turns in rows
-        ]
+        out: list[dict[str, Any]] = []
+        unreadable: list[str] = []
+        for base, created, updated, expires, turns in rows:
+            first = self._db.execute(
+                "SELECT blob FROM turn_record"
+                " WHERE base_id = ? AND user_id = ? ORDER BY seq LIMIT 1",
+                (base, user_id),
+            ).fetchone()
+            summary = ""
+            if first is not None:
+                payload = self._decrypt(first[0])
+                if payload is None:
+                    unreadable.append(str(base))
+                    continue
+                summary = " ".join(str(payload.get("user") or "").split())[:SUMMARY_CHARS]
+            out.append(
+                {
+                    "session_id": str(base),
+                    "created_at": str(created),
+                    "updated_at": str(updated),
+                    "expires_at": str(expires),
+                    "turns": int(turns),
+                    "summary": summary,
+                }
+            )
+        for base in unreadable:
+            self.delete(base, user_id)
+        return out
 
     def turns(self, session_id: str, user_id: str, limit: int = MAX_TURNS) -> list[dict[str, Any]]:
         """一段对话的消息（旧到新）。解密不了的记录跳过，不把回看接口打挂。"""
@@ -225,22 +247,11 @@ class HistoryStore:
         ).fetchone()
         return int(row[0]) if row is not None else 0
 
-    def _summary(self, base: str, user_id: str) -> str:
-        row = self._db.execute(
-            "SELECT blob FROM turn_record WHERE base_id = ? AND user_id = ? ORDER BY seq LIMIT 1",
-            (base, user_id),
-        ).fetchone()
-        if row is None:
-            return ""
-        payload = self._decrypt(row[0])
-        text = str((payload or {}).get("user") or "").strip()
-        return " ".join(text.split())[:SUMMARY_CHARS]
-
     def _decrypt(self, blob: bytes) -> dict[str, Any] | None:
         try:
             payload = json.loads(self._fernet.decrypt(blob))
         except (InvalidToken, ValueError):
-            # 密钥换了（例如这次启动用的是新的临时密钥）或记录损坏：跳过，不删也不崩
+            # 密钥换了（例如这次启动用的是新的临时密钥）或记录损坏：跳过，不崩
             return None
         return payload if isinstance(payload, dict) else None
 
