@@ -334,13 +334,67 @@ export const useChat = create<State>((set, get) => ({
   refreshStatus: async () => {
     try {
       const status = await api.status();
+      const was = get().status?.authorized ?? false;
+      const warned = get().status?.vault_key_ephemeral ?? false;
       set({ status, statusAt: Date.now(), statusError: false });
+      // 之前已授权、现在不是了：多半是运行时重启后内存里的令牌丢了（执行器的授权记录还在，
+      // 但它从不保存 Agent 令牌，没法替你重送）。直接说清楚下一步该做什么
+      if (was && !status.authorized) {
+        set((st) => ({
+          messages: [
+            ...st.messages,
+            {
+              id: uid(),
+              role: "system",
+              kind: "auth",
+              text: "运行时重启过，内存里的令牌已经丢失（执行器那边仍显示有授权）。请重新打开授权接入弹窗，粘贴同一组令牌；授权编号不用改。",
+            },
+          ],
+        }));
+      }
+      // 临时加密密钥：重启后历史对话与断点恢复都读不出来。只在第一次发现时提醒一次
+      if (status.vault_key_ephemeral && !warned) {
+        set((st) => ({
+          messages: [
+            ...st.messages,
+            {
+              id: uid(),
+              role: "system",
+              kind: "error",
+              text: "本次启动用的是临时加密密钥（.env 里没有 REF_VAULT_KEY）：一旦重启运行时，历史对话、会话快照和断点恢复都会读不出来。把 REF_VAULT_KEY 填进 .env 就能长期保留。",
+            },
+          ],
+        }));
+      }
     } catch {
       set({ statusError: true });
     }
   },
 
   toggleConsole: () => set((s) => ({ consoleOpen: !s.consoleOpen })),
+  // 弹窗里只有执行器画的内容；这里能做的只有"打开/关闭"和记下待确认的数量。
+  // 每次打开都把上一条确认留下的结论清掉，"见过确认框"只认本次弹窗会话里执行器报的数量
+  openConfirmModal: (confirmModal) =>
+    set({
+      confirmModal,
+      dialogSeen: false,
+      confirmIdle: false,
+      confirmFinished: null,
+      authorizeFinished: null,
+      confirmCount: 0,
+    }),
+  closeConfirmModal: () => set({ confirmModal: null }),
+  setConfirmCount: (count) =>
+    set((s) => ({
+      confirmCount: count,
+      dialogSeen: s.dialogSeen || count > 0,
+      // 又冒出新的确认框：把"已经空闲"的结论撤掉，免得弹窗被误关
+      confirmIdle: count > 0 ? false : s.confirmIdle,
+    })),
+  setConfirmFrame: (confirmFrame) => set({ confirmFrame }),
+  setConfirmHeight: (confirmHeight) => set({ confirmHeight }),
+  setConfirmIdle: (confirmIdle) => set({ confirmIdle }),
+  setAuthorizeFinished: () => set({ authorizeFinished: Date.now() }),
   openReplay: (traceId) =>
     set((s) => ({ replay: { open: true, traceId: traceId ?? s.traces[0]?.traceId ?? null, focusNode: null } })),
   closeReplay: () => set((s) => ({ replay: { ...s.replay, open: false } })),
