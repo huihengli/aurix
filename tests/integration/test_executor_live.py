@@ -119,7 +119,16 @@ async def test_confirm_only_executes(env: tuple[BankClient, LiveApps]) -> None:
     op_id, exp, plan = await _prepare(bank)
     task = _start(bank, apps, op_id, exp, plan)
     d = await apps.dialog()
-    assert d["title"] == "【请确认】转账" and not d["requires_otp"]
+    if d["requires_otp"]:
+        # 夜间时段（0~6 点）或短时间内多笔转出时，澜台自己会要求验证码：这次演示不了
+        # "仅确认"路径，明确跳过并提示拨钟，而不是把环境问题算成失败（见 test_lantai_v1_live.py）。
+        codes = {r.get("code") for r in d["risks"]}
+        assert codes & {"NIGHT_TRANSACTION", "RAPID_REPEAT"}, d["risks"]
+        pytest.skip(
+            "银行时钟在夜间时段或近期转出较多，澜台自身已要求验证码；"
+            "请在澜台前端把银行时钟拨到白天后重跑"
+        )
+    assert d["title"] == "【请确认】转账"
     assert any(r["label"] == "操作后余额" for r in d["rows"])
     await apps.act(d, "confirm")
     out = await task

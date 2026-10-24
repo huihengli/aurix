@@ -783,7 +783,8 @@ class FakeLantaiV1(FakeLantai):
         if m := re.fullmatch(r"/mandates/(\w+)/cancel/prepare", sub):
             mandate = next(x for x in self.mandates if x["id"] == m.group(1))
             if mandate["status"] != "active":
-                return _fail(409, "MANDATE_STATE_INVALID", "代扣协议已取消"), None
+                # 与真实澜台一致（接口文档 §7.6 错误码表）：已取消的代扣返回 MANDATE_NOT_ACTIVE
+                return _fail(409, "MANDATE_NOT_ACTIVE", "代扣协议已取消"), None
             status, reasons = self._risk(
                 new_payee=False, step_up=step_up, reasons=[reason("MANDATE_CANCEL")]
             )
