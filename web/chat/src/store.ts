@@ -338,6 +338,8 @@ export const useChat = create<State>((set, get) => ({
       const was = get().status?.authorized ?? false;
       const warned = get().status?.vault_key_ephemeral ?? false;
       set({ status, statusAt: Date.now(), statusError: false });
+      // 刚刚变成"已授权"：不管 iframe 那边有没有报消息，都算授权完成（授权弹窗据此收起）
+      if (!was && status.authorized) set({ authorizeFinished: Date.now() });
       // 之前已授权、现在不是了：多半是运行时重启后内存里的令牌丢了（执行器的授权记录还在，
       // 但它从不保存 Agent 令牌，没法替你重送）。直接说清楚下一步该做什么
       if (was && !status.authorized) {

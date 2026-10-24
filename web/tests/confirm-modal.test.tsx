@@ -316,6 +316,40 @@ describe("确认结束后自动收起的两条独立信号", () => {
     expect(last && "text" in last ? last.text : "").toContain("运行时重启过");
     expect(useChat.getState().status?.authorized).toBe(false);
   });
+  it("状态从未授权变成已授权也算授权完成（不依赖 iframe 消息）", async () => {
+    useChat.setState({
+      messages: [],
+      status: { bank_time: "2026-10-24T13:00:00+08:00", authorized: false, grant_id: null, expires_at: null, vault_key_ephemeral: false },
+      authorizeFinished: null,
+    });
+    vi.spyOn(api, "status").mockResolvedValue({
+      bank_time: "2026-10-24T13:01:00+08:00",
+      authorized: true,
+      grant_id: "grt_x",
+      expires_at: null,
+      vault_key_ephemeral: false,
+    });
+    await useChat.getState().refreshStatus();
+    expect(useChat.getState().authorizeFinished).not.toBeNull();
+  });
+
+  it("打开弹窗时本来就已授权，不会因此自动关", async () => {
+    useChat.setState({
+      messages: [],
+      status: { bank_time: "2026-10-24T13:00:00+08:00", authorized: true, grant_id: "grt_x", expires_at: null, vault_key_ephemeral: false },
+      authorizeFinished: null,
+    });
+    vi.spyOn(api, "status").mockResolvedValue({
+      bank_time: "2026-10-24T13:01:00+08:00",
+      authorized: true,
+      grant_id: "grt_x",
+      expires_at: null,
+      vault_key_ephemeral: false,
+    });
+    await useChat.getState().refreshStatus();
+    expect(useChat.getState().authorizeFinished).toBeNull();
+  });
+
   it("临时加密密钥只提醒一次（历史对话重启后会读不出来）", async () => {
     useChat.setState({ messages: [], status: null });
     vi.spyOn(api, "status").mockResolvedValue({

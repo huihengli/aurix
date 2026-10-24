@@ -30,6 +30,8 @@ const AUTO_CLOSE_MS = 9000;
 const RESULT_READ_MS = 4500;
 // 授权成功后的停留时间（看授权编号与审计公钥指纹），然后自动收起
 const AUTH_CLOSE_MS = 4000;
+// 授权弹窗开着时自己盯 /status 的间隔
+const AUTH_POLL_MS = 2000;
 const OVERLAY_PAD = 24;
 const HEAD_H = 36;
 const FOOT_H = 32;
@@ -94,6 +96,14 @@ export function ConfirmModal({ mode, onClose }: { mode: ConfirmModalMode; onClos
     const t = setTimeout(onClose, IDLE_CLOSE_MS);
     return () => clearTimeout(t);
   }, [mode, seen, confirmIdle, onClose]);
+
+  // 授权弹窗开着时自己盯一下 /status（2 秒一次，本机接口）：一变成"已授权"就收起。
+  // 这条完全不经过 iframe 的 postMessage，消息万一没到也能关
+  useEffect(() => {
+    if (mode !== "authorize") return;
+    const t = setInterval(() => void useChat.getState().refreshStatus(), AUTH_POLL_MS);
+    return () => clearInterval(t);
+  }, [mode]);
 
   // 授权成功：留几秒看授权编号、有效期与审计公钥指纹，然后自动收起
   useEffect(() => {
@@ -207,7 +217,7 @@ export function ConfirmModal({ mode, onClose }: { mode: ConfirmModalMode; onClos
 
         <footer className="flex h-8 shrink-0 items-center gap-3 border-t border-line bg-surface px-3.5 text-[11px] text-ink-3">
           <span className="truncate">
-            {done || confirmIdle || confirmFinished
+            {done || confirmIdle || confirmFinished || authorizeFinished
               ? "已处理完，弹窗即将自动关闭。"
               : "关闭弹窗不会取消操作，可从「待你确认」再次打开。"}
           </span>
