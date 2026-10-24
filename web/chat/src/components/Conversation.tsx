@@ -35,7 +35,7 @@ function Composer() {
     <div className="border-t border-line bg-surface/80 px-6 pt-3 pb-4 backdrop-blur">
       <div
         className={`mx-auto flex max-w-[860px] items-end gap-2 rounded-2xl border bg-surface px-3 py-2 shadow-card transition-colors ${
-          disabled ? "border-line opacity-60" : "border-line-strong focus-within:border-brand/60"
+          disabled ? "border-line opacity-60" : "border-line-strong"
         }`}
       >
         <textarea

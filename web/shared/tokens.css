@@ -58,10 +58,15 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-/* 键盘焦点：品牌色外环，始终可见 */
+/* 键盘焦点：品牌色外环，始终可见。
+   文本输入用容器边框表达焦点，不再叠 outline 方框。 */
 :focus-visible {
   outline: 2px solid var(--color-brand);
   outline-offset: 2px;
+}
+textarea:focus-visible,
+input:focus-visible {
+  outline: none;
 }
 
 /* 隐藏滚动条但不影响滚动：避免滚动条占位把对话内容挤得横移 */
