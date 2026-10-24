@@ -54,19 +54,28 @@ export function PlainText({ text, animate = false }: { text: string; animate?: b
 
   let i = 0;
   const delay = () => (animate ? Math.round(i++ * laid.step) : null);
+  // 下一块的延迟（不占位）：列表序号与本行第一块一起淡入，不先于文字出现
+  const peek = () => (animate ? Math.round(i * laid.step) : null);
   const line = (us: Unit[]) => us.map((u, j) => <UnitView key={j} u={u} delay={delay()} />);
 
   return (
     <div className="space-y-1.5 leading-relaxed break-words">
       {laid.bs.map((b, k) => {
         if (b.t === "gap" || !("us" in b)) return <div key={k} className="h-1" />;
-        if (b.t === "li")
+        if (b.t === "li") {
+          const d = peek();
           return (
             <div key={k} className="flex gap-2 pl-1">
-              <span className="shrink-0 text-ink-3 tabular-nums">{b.mark}</span>
+              <span
+                className={`shrink-0 text-ink-3 tabular-nums ${d === null ? "" : "aurix-unit"}`}
+                style={d === null ? undefined : { animationDelay: `${d}ms` }}
+              >
+                {b.mark}
+              </span>
               <span className="whitespace-pre-wrap">{line(b.us)}</span>
             </div>
           );
+        }
         if (b.t === "h")
           return (
             <p key={k} className="m-0 pt-1 font-semibold whitespace-pre-wrap">

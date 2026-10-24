@@ -35,6 +35,20 @@ describe("PlainText", () => {
     expect(container.querySelectorAll("p > :not(.aurix-unit)").length).toBe(0);
   });
 
+  it("列表序号与本行第一块一起淡入，不先于文字出现", () => {
+    const { container } = render(<PlainText text={"本月支出：\n- 外卖 1,206.00 元\n- 会员 68 元"} animate />);
+    const rows = [...container.querySelectorAll<HTMLElement>("div.flex.gap-2")];
+    expect(rows.length).toBe(2);
+    for (const row of rows) {
+      const [mark, first] = row.querySelectorAll<HTMLElement>(".aurix-unit");
+      expect(mark?.textContent).toBe("•");
+      expect(mark?.style.animationDelay).toBe(first?.style.animationDelay);
+    }
+    // 第二行的序号晚于第一行的文字
+    const d = (el: Element | undefined) => parseInt((el as HTMLElement | undefined)?.style.animationDelay ?? "", 10);
+    expect(d(rows[1]?.querySelector(".aurix-unit") ?? undefined)).toBeGreaterThan(d(rows[0]?.querySelector(".aurix-unit") ?? undefined));
+  });
+
   it("淡入时 DOM 里已是完整文字", () => {
     const text = "已为你转账 200.00 元给张三。";
     const { container } = render(<PlainText text={text} animate />);
