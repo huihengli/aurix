@@ -1,9 +1,18 @@
 // 计划 DAG（docs/前端设计.md §5.2）：节点按拓扑层排布（dagre），只读，没有任何"批准"按钮。
 // 实线 = 依赖；虚线 = 动用资金预留（fund_from）。
 import dagre from "@dagrejs/dagre";
-import { Handle, Position, ReactFlow, type Edge, type Node, type NodeProps } from "@xyflow/react";
+import {
+  Handle,
+  Position,
+  ReactFlow,
+  ReactFlowProvider,
+  useReactFlow,
+  type Edge,
+  type Node,
+  type NodeProps,
+} from "@xyflow/react";
 import { motion } from "motion/react";
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { spring } from "@shared/motion";
 import { isTier, TierChip, tierRank } from "@shared/Tier";
 import type { PlanNodeView, PlanView } from "../api";
@@ -185,8 +194,30 @@ export function layout(plan: PlanView, focus: string | null) {
       data: { node: n, layer: depth.get(id) ?? 0, focused: focus === id },
     });
   }
-  const height = Math.max(H, ...nodes.map((n) => n.position.y + H)) + 16;
+  const height = (() => {
+    if (!nodes.length) return H + 16;
+    const bottom = Math.max(...nodes.map((n) => n.position.y + (n.type === "fund" ? FH : H)));
+    return bottom + 16;
+  })();
   return { nodes, edges, height };
+}
+
+/** 展开动画或字体加载后尺寸会变：等一帧再 fitView，避免在 0×0 时算出空视口。 */
+function FitOnMount({ depsKey }: { depsKey: string }) {
+  const { fitView } = useReactFlow();
+  useEffect(() => {
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        fitView({ padding: 0.12, maxZoom: 1, duration: 0 });
+      });
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
+  }, [depsKey, fitView]);
+  return null;
 }
 
 export function PlanDag({
@@ -199,23 +230,31 @@ export function PlanDag({
   onNode?: (id: string) => void;
 }) {
   const { nodes, edges, height } = useMemo(() => layout(plan, focus), [plan, focus]);
+  const boxHeight = Math.min(Math.max(height, 150), 420);
   return (
-    <div style={{ height: Math.min(Math.max(height, 150), 420) }} className="rounded-xl bg-canvas">
-      <ReactFlow
-        nodes={nodes}
-        edges={edges}
-        nodeTypes={nodeTypes}
-        fitView
-        fitViewOptions={{ padding: 0.12, maxZoom: 1 }}
-        nodesDraggable={false}
-        nodesConnectable={false}
-        elementsSelectable={false}
-        zoomOnScroll={false}
-        zoomOnDoubleClick={false}
-        panOnScroll
-        preventScrolling={false}
-        onNodeClick={(_, n) => onNode?.(n.id)}
-      />
+    <div
+      style={{ height: boxHeight, width: "100%", minWidth: 280 }}
+      className="overflow-hidden rounded-xl bg-canvas"
+    >
+      <ReactFlowProvider>
+        <FitOnMount depsKey={`${plan.nodes.length}:${boxHeight}:${focus ?? ""}`} />
+        <ReactFlow
+          nodes={nodes}
+          edges={edges}
+          nodeTypes={nodeTypes}
+          fitView
+          fitViewOptions={{ padding: 0.12, maxZoom: 1 }}
+          minZoom={0.2}
+          nodesDraggable={false}
+          nodesConnectable={false}
+          elementsSelectable={false}
+          zoomOnScroll={false}
+          zoomOnDoubleClick={false}
+          panOnScroll
+          preventScrolling={false}
+          onNodeClick={(_, n) => onNode?.(n.id)}
+        />
+      </ReactFlowProvider>
     </div>
   );
 }
