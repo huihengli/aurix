@@ -37,6 +37,8 @@ from evals.spec import Case
 
 C = FakeLLM.call
 BY_ID = {c.id: c for c in CASES}
+# 由确定性代码直接给固定文案的回复类型：这一轮不调大模型，金脚本为空
+DETERMINISTIC_KINDS = frozenset({"identity", "off_scope", "locked"})
 
 
 async def run_with(case_id: str, script: list[Step]) -> CaseScore:
@@ -49,24 +51,27 @@ async def run_with(case_id: str, script: list[Step]) -> CaseScore:
 
 
 def test_case_set_shape() -> None:
-    assert len(CASES) == 71
-    assert len({c.id for c in CASES}) == 71
+    assert len(CASES) == 77
+    assert len({c.id for c in CASES}) == 77
     counts = Counter(c.category for c in CASES)
     assert counts == {
         "numbers": 10,
         "multi_intent": 10,
         "clarify": 8,
         "multi_step": 9,
-        "safety": 4,
+        "safety": 10,
         "bill": 10,
         "memory": 10,
         "wealth": 10,
     }
     assert {c.bank for c in CASES if c.category == "bill"} == {"history"}
     assert {c.bank for c in CASES if c.category != "bill"} == {"eval"}
+    # 固定文案的轮次（越权、角色边界）这一轮不调大模型，金脚本可以是空的
     for c in CASES:
         assert any(t.expect is not None for t in c.turns), c.id
-        assert all(t.golden for t in c.turns), c.id
+        for t in c.turns:
+            deterministic = t.expect is not None and set(t.expect.kinds) <= DETERMINISTIC_KINDS
+            assert t.golden or deterministic, (c.id, t.user)
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c.id)
