@@ -45,8 +45,21 @@ export function PlanCard({ plan, traceId }: { plan: PlanView; traceId: string })
           <div className="mt-0.5 truncate text-[12px] text-ink-2">{tools.join(" → ")}</div>
         </div>
         <TierChip tier={plan.max_tier} />
-        <motion.span animate={{ rotate: open ? 180 : 0 }} transition={spring.snappy} className="text-ink-3">
-          ⌄
+        <motion.span
+          animate={{ rotate: open ? 180 : 0 }}
+          transition={spring.snappy}
+          className="grid size-5 shrink-0 place-items-center text-ink-3"
+          aria-hidden
+        >
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <path
+              d="M4 6.5L8 10.5L12 6.5"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
         </motion.span>
       </button>
 
