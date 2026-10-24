@@ -20,20 +20,23 @@ export function CumulativeBar({ c }: { c: NonNullable<PlanView["cumulative"]> })
           {money(c.after)} / {money(c.threshold)} 元
         </span>
       </div>
-      <div className="relative h-2.5 rounded-full bg-sunken">
-        <motion.div
-          className="absolute inset-y-0 left-0 rounded-l-full bg-ink-3/50"
-          initial={{ width: 0 }}
-          animate={{ width: pct(before) }}
-          transition={spring.soft}
-        />
-        <motion.div
-          className={`absolute inset-y-0 rounded-r-full ${c.red ? "bg-red" : "bg-yellow"}`}
-          style={{ left: pct(before) }}
-          initial={{ width: 0 }}
-          animate={{ width: pct(plan) }}
-          transition={{ ...spring.soft, delay: 0.1 }}
-        />
+      <div className="relative h-2.5">
+        {/* 轨道负责圆角并裁切两段填充：两端都是圆的，不依赖每段自己的圆角 */}
+        <div className="absolute inset-0 overflow-hidden rounded-full bg-sunken">
+          <motion.div
+            className="absolute inset-y-0 left-0 bg-ink-3/50"
+            initial={{ width: 0 }}
+            animate={{ width: pct(before) }}
+            transition={spring.soft}
+          />
+          <motion.div
+            className={`absolute inset-y-0 rounded-r-full ${c.red ? "bg-red" : "bg-yellow"}`}
+            style={{ left: pct(before) }}
+            initial={{ width: 0 }}
+            animate={{ width: pct(plan) }}
+            transition={{ ...spring.soft, delay: 0.1 }}
+          />
+        </div>
         <div
           className="absolute -inset-y-1 w-0.5 rounded bg-ink"
           style={{ left: pct(threshold) }}
