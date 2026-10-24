@@ -1,14 +1,16 @@
+/* 确认应用有意与聊天页区分：深色窗框 + 琥珀色强调，一眼能认出"这是确认窗口" */
 @import "tailwindcss";
 @import "../../shared/tokens.css";
 @source "../../shared";
 
-/* 确认应用有意与聊天页区分：深色窗框 + 琥珀色强调，一眼能认出"这是确认窗口" */
 @theme {
   --color-frame: #1b1a17;
   --color-frame-2: #2a2824;
   --color-amber: #e0a43a;
   --color-amber-soft: #fbf3e2;
+  --color-amber-ink: #8a6418;
   --color-paper: #fffdf8;
+  --radius-panel: 16px;
 }
 
 /* 被聊天页当弹窗嵌入时，本页不再是一个"页面"：高度随内容走、背景透明、不画滚动条，
@@ -42,3 +44,26 @@ html.aurix-embed {
 .aurix-fade { animation: aurix-fade-in 200ms ease-out both; }
 @keyframes aurix-unlock { from { transform: scaleX(1); } to { transform: scaleX(0); } }
 .aurix-unlock { animation-name: aurix-unlock; animation-timing-function: linear; animation-fill-mode: forwards; }
+
+/* 金额 hero 行：确认框里最重要的视觉锚点 */
+.aurix-amount-hero {
+  font-size: 28px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+  color: var(--color-ink);
+}
+.aurix-amount-hero.is-large {
+  font-size: 32px;
+}
+
+/* 顶部琥珀光条：升起时扫过一次（仅嵌入淡入场景；确认框风险区仍瞬时完整可见） */
+@keyframes aurix-amber-sweep {
+  from { transform: scaleX(0); opacity: 0.9; }
+  to { transform: scaleX(1); opacity: 1; }
+}
+.aurix-amber-sweep {
+  transform-origin: left center;
+  animation: aurix-amber-sweep 320ms var(--ease-out) both;
+}

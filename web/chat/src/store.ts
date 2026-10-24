@@ -8,6 +8,7 @@ import {
   type HistoryTurn,
   type PlanBrief,
   type PlanView,
+  type ProgressStep,
   type ReplyKind,
   type Status,
 } from "./api";
@@ -22,7 +23,7 @@ export type Msg =
       options: string[];
       notices: string[];
       plan: PlanView | null;
-      // 历史里的计划轮只有摘要（没有节点参数与日累计），据此显示一行状态
+      // 旧历史可能只有摘要（没有节点参数与日累计）；有 plan_view 时优先画完整计划卡
       planBrief?: PlanBrief | null;
       anchor: Anchor | null;
       traceId: string;
@@ -47,7 +48,15 @@ type State = {
   messages: Msg[];
   // awaiting：此刻有确认框在等用户；confirmed：本轮等过确认（之后进入执行）
   // autoOpened：这一轮已经自动把确认弹窗打开过一次（用户手动关掉后不再强开）
-  pending: { text: string; startedAt: number; awaiting: boolean; confirmed: boolean; autoOpened: boolean } | null;
+  pending: {
+    text: string;
+    startedAt: number;
+    awaiting: boolean;
+    confirmed: boolean;
+    autoOpened: boolean;
+    // 运行时返回的当前轮审计步骤摘要（细粒度 harness 文案）
+    progress: ProgressStep[];
+  } | null;
   locked: boolean;
   status: Status | null;
   statusAt: number; // 取到状态时的本地时刻，用于在两次轮询之间推进银行时间
@@ -168,7 +177,7 @@ function messagesFrom(turns: HistoryTurn[]): Msg[] {
       text: t.assistant,
       options: [],
       notices: [],
-      plan: null,
+      plan: t.plan_view ?? null,
       planBrief: t.plan,
       anchor: null,
       traceId: t.trace_id ?? "",
@@ -187,7 +196,7 @@ function tracesFrom(turns: HistoryTurn[]): TraceItem[] {
       at: Date.parse(t.at) || Date.now(),
       userText: t.user,
       kind: kindOf(t.kind),
-      plan: null,
+      plan: t.plan_view ?? null,
     }))
     .reverse();
 }
@@ -241,7 +250,14 @@ export const useChat = create<State>((set, get) => ({
     if (!text || s.pending || s.locked) return;
     set({
       messages: [...s.messages, { id: uid(), role: "user", text }],
-      pending: { text, startedAt: Date.now(), awaiting: false, confirmed: false, autoOpened: false },
+      pending: {
+        text,
+        startedAt: Date.now(),
+        awaiting: false,
+        confirmed: false,
+        autoOpened: false,
+        progress: [],
+      },
       draft: "",
     });
     try {
@@ -309,6 +325,7 @@ export const useChat = create<State>((set, get) => ({
                 ...s.pending,
                 awaiting: st.awaiting_confirmation,
                 confirmed: s.pending.confirmed || st.awaiting_confirmation,
+                progress: st.progress ?? s.pending.progress,
               },
             }
           : {},

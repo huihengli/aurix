@@ -1,40 +1,52 @@
-/* 设计令牌（docs/前端设计.md §7.1）：颜色、字号、圆角、动效时长。只做亮色主题。
+/* 设计令牌（docs/前端UIUX设计方案.md、docs/前端设计.md §7.1）：
+   颜色、字号、圆角、动效时长。只做亮色主题。
    两个应用共用这一份令牌；确认应用另有自己的配色覆盖（有意与聊天页区分）。 */
 @theme {
   --font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Mono", "Consolas", ui-monospace, monospace;
 
-  --color-canvas: #f6f7f9;
+  /* 画布偏冷纸面蓝灰，降低纯白 App 感 */
+  --color-canvas: #f2f4f8;
   --color-surface: #ffffff;
-  --color-sunken: #eef0f3;
-  --color-line: #e3e6eb;
-  --color-line-strong: #cfd4dc;
-  --color-ink: #16191f;
-  --color-ink-2: #4a515c;
-  --color-ink-3: #8a919c;
+  --color-sunken: #e8ecf2;
+  --color-line: #e0e5ed;
+  --color-line-strong: #c5ccd8;
+  --color-ink: #0f1420;
+  --color-ink-2: #3f4858;
+  --color-ink-3: #7b8494;
 
-  --color-brand: #3557d6;
-  --color-brand-soft: #e9eefc;
-  --color-brand-ink: #1f3aa3;
+  /* 品牌深空蓝：行动与可信 */
+  --color-brand: #2b4fd8;
+  --color-brand-soft: #e8eefc;
+  --color-brand-ink: #1a3aB5;
+  --color-brand-glow: #3d8bfd;
 
-  /* 风险三色：绿 = 自动执行，黄 = 用户确认，红 = 强验证 */
-  --color-green: #1f9d63;
-  --color-green-soft: #e4f5ec;
-  --color-yellow: #c98a0c;
+  /* 风险三色：绿 = 自动执行，黄 = 用户确认，红 = 强验证（机构感，去糖果） */
+  --color-green: #178a55;
+  --color-green-soft: #e4f4eb;
+  --color-yellow: #b87a0a;
   --color-yellow-soft: #fbf1db;
-  --color-red: #d23b3b;
-  --color-red-soft: #fbe6e6;
+  --color-red: #c93636;
+  --color-red-soft: #fbe8e8;
+
+  /* 柔光玻璃（澎湃式，仅浮层/控制台，不糊正文） */
+  --color-glass: rgb(255 255 255 / 0.72);
+  --color-glass-line: rgb(15 20 32 / 0.06);
 
   --radius-card: 14px;
+  --radius-panel: 16px;
   --radius-chip: 999px;
 
   --shadow-card: 0 1px 2px rgb(16 24 40 / 0.04), 0 4px 16px rgb(16 24 40 / 0.06);
   --shadow-pop: 0 8px 40px rgb(16 24 40 / 0.16);
+  --shadow-glow: 0 0 0 1px rgb(43 79 216 / 0.12), 0 4px 20px rgb(43 79 216 / 0.12);
 
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --dur-fast: 120ms;
   --dur-base: 220ms;
   --dur-slow: 360ms;
+  --dur-glow: 160ms;
+  --dur-rise: 280ms;
 }
 
 html, body, #root { height: 100%; }
@@ -45,6 +57,55 @@ body {
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
 }
+
+/* 键盘焦点：品牌色外环，始终可见。
+   文本输入用容器边框表达焦点，不再叠 outline 方框。 */
+:focus-visible {
+  outline: 2px solid var(--color-brand);
+  outline-offset: 2px;
+}
+textarea:focus-visible,
+input:focus-visible {
+  outline: none;
+}
+
+/* 隐藏滚动条但不影响滚动：避免滚动条占位把对话内容挤得横移 */
+.scrollbar-none {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.scrollbar-none::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  display: none;
+}
+
+/* 主按钮 / 磁贴的点按有光：短促高光扫过 */
+@keyframes aurix-glow-press {
+  0% { opacity: 0; transform: translateX(-30%) skewX(-18deg); }
+  40% { opacity: 0.55; }
+  100% { opacity: 0; transform: translateX(120%) skewX(-18deg); }
+}
+.aurix-glow-host { position: relative; overflow: hidden; }
+.aurix-glow-host::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 -20%;
+  width: 36%;
+  background: linear-gradient(90deg, transparent, rgb(255 255 255 / 0.55), transparent);
+  opacity: 0;
+  pointer-events: none;
+}
+.aurix-glow-host:active::after {
+  animation: aurix-glow-press var(--dur-glow) var(--ease-out) both;
+}
+
+/* 浮层 / 任务岛 / 面板入场 */
+@keyframes aurix-rise-in {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.aurix-rise { animation: aurix-rise-in var(--dur-rise) var(--ease-out) both; }
 
 /* 回复文字按语义块淡入（§7.2）：透明度 + 轻微模糊散开。块保持行内元素，不影响中文换行；
    文字已完整在 DOM 里，动画只改呈现 */
@@ -58,8 +119,18 @@ body {
 @keyframes aurix-breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
 .aurix-breathe { animation: aurix-breathe 1.6s ease-in-out infinite; }
 
+/* 阶段完成时的短促光晕 */
+@keyframes aurix-pulse-ring {
+  0% { box-shadow: 0 0 0 0 rgb(61 139 253 / 0.45); }
+  100% { box-shadow: 0 0 0 8px rgb(61 139 253 / 0); }
+}
+.aurix-pulse { animation: aurix-pulse-ring 700ms var(--ease-out) both; }
+
 @media (prefers-reduced-motion: reduce) {
   .aurix-unit { animation: none; opacity: 1; filter: none; }
   .aurix-breathe { animation: none; }
+  .aurix-rise { animation: none; }
+  .aurix-pulse { animation: none; }
+  .aurix-glow-host:active::after { animation: none; opacity: 0; }
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
 }

@@ -92,12 +92,16 @@ async def test_chat_endpoint_end_to_end(tmp_path: Path) -> None:
             d = await h.dialog()
             # 确认框打开期间：会话状态只报"有确认在等"与类型，不含任何内容
             st = (await rt.get("/sessions/s1/state")).json()
-            assert st == {"awaiting_confirmation": True, "kind": "bank"}
+            assert st["awaiting_confirmation"] is True and st["kind"] == "bank"
+            # 细粒度步骤摘要：harness 式步骤条用，只含事件名与脱敏短细节
+            assert isinstance(st.get("progress"), list) and st["progress"]
+            assert all("event" in p and "detail" in p for p in st["progress"])
+            assert "acc_001" not in str(st["progress"]) and "lt_a_" not in str(st["progress"])
             assert (await rt.get("/sessions/other/state")).json()["awaiting_confirmation"] is False
             assert (await h.act(d, "confirm")).status_code == 200
             body = (await task).json()
             st = (await rt.get("/sessions/s1/state")).json()
-            assert st == {"awaiting_confirmation": False, "kind": None}
+            assert st["awaiting_confirmation"] is False and st["kind"] is None
             assert body["kind"] == "plan" and "已执行" in body["reply"]
             assert body["anchor"]["executor_key_id"] == h.executor.audit.key_id
             # 计划预览（PlanView）：节点、依赖、分级与日累计；不含参数原文与大模型文字

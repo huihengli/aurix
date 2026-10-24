@@ -18,3 +18,5 @@ var/
 node_modules/
 src/aurix_agent/runtime/static/
 src/aurix_executor/static/
+
+.agents/

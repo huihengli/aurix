@@ -31,9 +31,20 @@ const SEVERITY: Record<string, string> = {
   中: "border-yellow/40 bg-yellow-soft text-[#8a5d00]",
   低: "border-line bg-sunken text-ink-2",
 };
+const SEVERITY_ICON: Record<string, string> = {
+  拦截: "!",
+  高: "!",
+  中: "!",
+  低: "i",
+};
 
-// 嵌入在聊天页弹窗里时用紧凑尺寸（compact）：同样一份内容要在一屏里放下，
-// 数据行、风险、验证码这些都不能被截掉
+/** 金额类行的标签（中英文）：抽成 hero 行，视觉权重最高 */
+function isAmountLabel(label: string): boolean {
+  return /金额|额度|合计|总计|amount|total/i.test(label);
+}
+
+/** 嵌入在聊天页弹窗里时用紧凑尺寸（compact）：同样一份内容要在一屏里放下，
+   数据行、风险、验证码这些都不能被截掉 */
 function Rows({ rows, compact = false }: { rows: Row[]; compact?: boolean }) {
   if (!rows.length) return null;
   const rowPad = compact ? "px-3.5 py-1.5" : "px-4 py-2.5";
@@ -172,17 +183,43 @@ export function DialogView({
       </header>
 
       <div className={embedded ? "space-y-2.5" : "space-y-3.5 px-6 py-5"}>
-        <Rows rows={dialog.rows} compact={embedded} />
+        {(() => {
+          const amountRow = dialog.rows.find((r) => !r.free_text && isAmountLabel(r.label));
+          const restRows = amountRow ? dialog.rows.filter((r) => r !== amountRow) : dialog.rows;
+          return (
+            <>
+              {amountRow && (
+                <div
+                  className={`rounded-card border border-line bg-surface text-center ${embedded ? "px-4 py-3" : "px-6 py-5"}`}
+                >
+                  <div className="text-[11px] font-medium tracking-wide text-ink-3">{amountRow.label}</div>
+                  <div className={`aurix-amount-hero mt-1 ${embedded ? "" : "is-large"}`}>{amountRow.value}</div>
+                </div>
+              )}
+              <Rows rows={restRows} compact={embedded} />
+            </>
+          );
+        })()}
 
         {dialog.risks.length > 0 && (
           <ul className="space-y-2">
             {dialog.risks.map((r, i) => (
               <li
                 key={i}
-                className={`rounded-xl border leading-relaxed ${embedded ? "px-3 py-2 text-[12.5px]" : "px-4 py-3 text-[14px]"} ${SEVERITY[r.severity] ?? SEVERITY["中"]}`}
+                className={`flex gap-2.5 rounded-xl border leading-relaxed ${embedded ? "px-3 py-2 text-[12.5px]" : "px-4 py-3 text-[14px]"} ${SEVERITY[r.severity] ?? SEVERITY["中"]}`}
               >
-                <span className="mr-2 rounded bg-white/70 px-1.5 py-px text-[11px] font-semibold">风险 · {r.severity}</span>
-                {r.message}
+                <span
+                  className={`mt-0.5 grid size-5 shrink-0 place-items-center rounded-full bg-white/70 text-[11px] font-bold ${
+                    r.severity === "低" ? "text-ink-2" : "text-current"
+                  }`}
+                  aria-hidden
+                >
+                  {SEVERITY_ICON[r.severity] ?? "!"}
+                </span>
+                <div>
+                  <span className="mr-2 rounded bg-white/70 px-1.5 py-px text-[11px] font-semibold">风险 · {r.severity}</span>
+                  {r.message}
+                </div>
               </li>
             ))}
           </ul>

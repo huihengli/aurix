@@ -1,9 +1,18 @@
 // 计划 DAG（docs/前端设计.md §5.2）：节点按拓扑层排布（dagre），只读，没有任何"批准"按钮。
 // 实线 = 依赖；虚线 = 动用资金预留（fund_from）。
 import dagre from "@dagrejs/dagre";
-import { Handle, Position, ReactFlow, type Edge, type Node, type NodeProps } from "@xyflow/react";
+import {
+  Handle,
+  Position,
+  ReactFlow,
+  ReactFlowProvider,
+  useReactFlow,
+  type Edge,
+  type Node,
+  type NodeProps,
+} from "@xyflow/react";
 import { motion } from "motion/react";
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { spring } from "@shared/motion";
 import { isTier, TierChip, tierRank } from "@shared/Tier";
 import type { PlanNodeView, PlanView } from "../api";
@@ -24,6 +33,21 @@ const TONE: Record<string, string> = {
   bad: "text-red",
   wait: "text-yellow",
 };
+const DOT: Record<string, string> = {
+  muted: "bg-line-strong",
+  run: "bg-brand aurix-breathe",
+  ok: "bg-green",
+  bad: "bg-red",
+  wait: "bg-yellow",
+};
+/** 节点边框随执行状态轻变，完成态有确定性收束 */
+const NODE_EDGE: Record<string, string> = {
+  muted: "border-line",
+  run: "border-brand/45",
+  ok: "border-green/35",
+  bad: "border-red/40",
+  wait: "border-yellow/45",
+};
 
 /** 分级来源：最终分级 = max(澜台 required_action, Aurix 分级)，标明谁更严。 */
 export function tierSource(n: PlanNodeView): string | null {
@@ -40,6 +64,7 @@ function StepNode({ data }: NodeProps<Node<StepData>>) {
   const statuses = n.runs.length
     ? n.runs.map((r) => NODE_STATUS[r.status] ?? { label: r.status, tone: "muted" as const })
     : [NODE_STATUS.PENDING ?? { label: "待执行", tone: "muted" as const }];
+  const primary = statuses[0] ?? { label: "待执行", tone: "muted" as const };
   const facts = Object.entries(n.runs[0]?.display ?? {}).slice(0, 2);
   const source = tierSource(n);
   return (
@@ -48,7 +73,7 @@ function StepNode({ data }: NodeProps<Node<StepData>>) {
       animate={{ opacity: 1, scale: 1, y: 0 }}
       transition={{ ...spring.soft, delay: data.layer * 0.08 }}
       className={`rounded-xl border bg-surface px-3 py-2.5 shadow-card transition-colors ${
-        data.focused ? "border-brand ring-2 ring-brand/25" : "border-line"
+        data.focused ? "border-brand ring-2 ring-brand/25" : NODE_EDGE[primary.tone] ?? "border-line"
       }`}
       style={{ width: W }}
     >
@@ -73,7 +98,8 @@ function StepNode({ data }: NodeProps<Node<StepData>>) {
       )}
       <div className="mt-1.5 flex flex-wrap items-center gap-x-2 text-[11px]">
         {statuses.map((st, i) => (
-          <span key={i} className={TONE[st.tone]}>
+          <span key={i} className={`inline-flex items-center gap-1 ${TONE[st.tone]}`}>
+            <span className={`size-1.5 rounded-full ${DOT[st.tone] ?? "bg-line-strong"}`} />
             {st.label}
           </span>
         ))}
@@ -168,8 +194,32 @@ export function layout(plan: PlanView, focus: string | null) {
       data: { node: n, layer: depth.get(id) ?? 0, focused: focus === id },
     });
   }
-  const height = Math.max(H, ...nodes.map((n) => n.position.y + H)) + 16;
+  const height = (() => {
+    if (!nodes.length) return H + 16;
+    const bottom = Math.max(...nodes.map((n) => n.position.y + (n.type === "fund" ? FH : H)));
+    return bottom + 16;
+  })();
   return { nodes, edges, height };
+}
+
+/** 展开动画或字体加载后尺寸会变：等一帧再 fitView，避免在 0×0 时算出空视口。 */
+function FitOnMount({ depsKey }: { depsKey: string }) {
+  const { fitView } = useReactFlow();
+  useEffect(() => {
+    const fit = () => fitView({ padding: 0.12, maxZoom: 1, duration: 0 });
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(fit);
+    });
+    // 父级展开高度动画结束后再校正一次，避免中途测到被裁剪的尺寸
+    const timer = window.setTimeout(fit, 320);
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+      window.clearTimeout(timer);
+    };
+  }, [depsKey, fitView]);
+  return null;
 }
 
 export function PlanDag({
@@ -182,23 +232,31 @@ export function PlanDag({
   onNode?: (id: string) => void;
 }) {
   const { nodes, edges, height } = useMemo(() => layout(plan, focus), [plan, focus]);
+  const boxHeight = Math.min(Math.max(height, 150), 420);
   return (
-    <div style={{ height: Math.min(Math.max(height, 150), 420) }} className="rounded-xl bg-canvas">
-      <ReactFlow
-        nodes={nodes}
-        edges={edges}
-        nodeTypes={nodeTypes}
-        fitView
-        fitViewOptions={{ padding: 0.12, maxZoom: 1 }}
-        nodesDraggable={false}
-        nodesConnectable={false}
-        elementsSelectable={false}
-        zoomOnScroll={false}
-        zoomOnDoubleClick={false}
-        panOnScroll
-        preventScrolling={false}
-        onNodeClick={(_, n) => onNode?.(n.id)}
-      />
+    <div
+      style={{ height: boxHeight, width: "100%", minWidth: 280 }}
+      className="overflow-hidden rounded-xl bg-canvas"
+    >
+      <ReactFlowProvider>
+        <FitOnMount depsKey={`${plan.nodes.length}:${boxHeight}:${focus ?? ""}`} />
+        <ReactFlow
+          nodes={nodes}
+          edges={edges}
+          nodeTypes={nodeTypes}
+          fitView
+          fitViewOptions={{ padding: 0.12, maxZoom: 1 }}
+          minZoom={0.2}
+          nodesDraggable={false}
+          nodesConnectable={false}
+          elementsSelectable={false}
+          zoomOnScroll={false}
+          zoomOnDoubleClick={false}
+          panOnScroll
+          preventScrolling={false}
+          onNodeClick={(_, n) => onNode?.(n.id)}
+        />
+      </ReactFlowProvider>
     </div>
   );
 }

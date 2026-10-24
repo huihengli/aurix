@@ -55,8 +55,11 @@ export function SecurityConsole() {
           className="h-full shrink-0 overflow-hidden border-l border-line bg-surface"
         >
           <div className="h-full w-[332px] overflow-y-auto">
-            <div className="px-5 pt-5 pb-1">
-              <div className="text-[13px] font-semibold">安全控制台</div>
+            <div className="sticky top-0 z-10 border-b border-glass-line bg-glass px-5 pt-5 pb-3 backdrop-blur-md">
+              <div className="flex items-center gap-2 text-[13px] font-semibold tracking-[-0.01em]">
+                安全控制台
+                <span className="rounded-chip bg-brand-soft px-1.5 py-0.5 text-[10px] font-medium text-brand-ink">确定性判定</span>
+              </div>
               <div className="mt-0.5 text-[11px] text-ink-3">判定全部由确定性代码完成，大模型不参与放行</div>
             </div>
 
@@ -86,11 +89,11 @@ export function SecurityConsole() {
                   </div>
                   <div className="grid grid-cols-3 gap-2 text-center">
                     {(["green", "yellow", "red"] as const).map((t) => (
-                      <div key={t} className="rounded-lg bg-canvas py-2">
-                        <div className={`text-[16px] font-semibold ${t === "green" ? "text-green" : t === "yellow" ? "text-yellow" : "text-red"}`}>
+                      <div key={t} className="rounded-lg border border-line bg-canvas py-2">
+                        <div className={`text-[20px] font-semibold tabular-nums tracking-[-0.02em] ${t === "green" ? "text-green" : t === "yellow" ? "text-yellow" : "text-red"}`}>
                           <RollingNumber value={counts[t]} />
                         </div>
-                        <div className="text-[10px] text-ink-3">{t === "green" ? "绿色步骤" : t === "yellow" ? "黄色步骤" : "红色步骤"}</div>
+                        <div className="mt-0.5 text-[10px] text-ink-3">{t === "green" ? "绿色步骤" : t === "yellow" ? "黄色步骤" : "红色步骤"}</div>
                       </div>
                     ))}
                   </div>

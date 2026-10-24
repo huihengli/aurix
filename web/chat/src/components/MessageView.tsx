@@ -166,7 +166,7 @@ export function MessageView({ m }: { m: Msg }) {
           )}
         </div>
         {m.plan && <PlanCard plan={m.plan} traceId={m.traceId} />}
-        {/* 历史里的计划轮只有摘要（没有节点参数与日累计），显示一行状态就够了 */}
+        {/* 旧历史没有 plan_view 时只显示一行状态；有完整预览时走上面的 PlanCard */}
         {!m.plan && m.planBrief && (
           <div className="mt-2 inline-flex items-center gap-2 rounded-lg border border-line bg-sunken px-3 py-1.5 text-[11px] text-ink-2">
             <TierChip tier={m.planBrief.max_tier} short />

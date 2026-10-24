@@ -319,14 +319,25 @@ def create_app(
 
     @app.get("/sessions/{session_id}/state")
     async def session_state(session_id: str, request: Request) -> JSONResponse:
-        """聊天页的阶段条用：本会话是否有确认在等用户。只有类型，不含金额、对方与 nonce，
-        聊天页据此显示"去确认窗口"的固定提示（`docs/前端设计.md` §3.3）。"""
+        """聊天页的阶段条用：本会话是否有确认在等用户 + 当前轮的审计步骤摘要。
+
+        `progress` 只含事件名与脱敏短细节（harness 式步骤条），不含金额、对方与 nonce。
+        聊天页据此显示"去确认窗口"的固定提示（`docs/前端设计.md` §3.3）。
+        """
         if not _is_loopback(request):
             return JSONResponse({"code": "FORBIDDEN", "message": "只接受本机连接"}, 403)
         if not _SESSION_ID.fullmatch(session_id):
             return JSONResponse({"code": "REQUEST_INVALID", "message": "会话编号不合法"}, 422)
-        kind = runtime.awaiting_confirmation(session_id) if runtime is not None else None
-        return JSONResponse({"awaiting_confirmation": kind is not None, "kind": kind})
+        if runtime is None:
+            return JSONResponse({"awaiting_confirmation": False, "kind": None, "progress": []})
+        kind = runtime.awaiting_confirmation(session_id)
+        return JSONResponse(
+            {
+                "awaiting_confirmation": kind is not None,
+                "kind": kind,
+                "progress": runtime.turn_progress(session_id),
+            }
+        )
 
     # ---------------- 对话历史（只读回看） ----------------
 

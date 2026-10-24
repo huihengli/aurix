@@ -107,8 +107,12 @@ class HistoryStore:
         kind: str | None = None,
         options: list[str] | None = None,
         plan: dict[str, Any] | None = None,
+        plan_view: dict[str, Any] | None = None,
     ) -> None:
-        """记一轮对话。`user` 与 `assistant` 必须已经渲染过（尾号、通知），不接受号码原文。"""
+        """记一轮对话。`user` 与 `assistant` 必须已经渲染过（尾号、通知），不接受号码原文。
+
+        `plan_view` 是给回看画计划卡的脱敏预览（节点、分级、日累计），刷新后仍能展开 DAG。
+        """
         now = self._clock.now()
         base = base_id_of(session_id)
         payload = {
@@ -118,6 +122,7 @@ class HistoryStore:
             "kind": kind,
             "options": list(options or []),
             "plan": plan,
+            "plan_view": plan_view,
         }
         blob = self._fernet.encrypt(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         row = self._db.execute(
@@ -236,6 +241,7 @@ class HistoryStore:
                     "kind": payload.get("kind"),
                     "options": [str(o) for o in (payload.get("options") or [])],
                     "plan": payload.get("plan"),
+                    "plan_view": payload.get("plan_view"),
                 }
             )
         return out
