@@ -99,7 +99,7 @@ export function Conversation() {
           const el = e.currentTarget;
           setFollow(el.scrollHeight - el.scrollTop - el.clientHeight < 48);
         }}
-        className="flex-1 overflow-y-auto"
+        className="scrollbar-none flex-1 overflow-y-auto"
       >
         <div className="mx-auto max-w-[860px] space-y-5 px-6 py-6">
           {messages.length === 0 && !pending ? <EmptyState /> : messages.map((m) => <MessageView key={m.id} m={m} />)}

@@ -64,6 +64,17 @@ body {
   outline-offset: 2px;
 }
 
+/* 隐藏滚动条但不影响滚动：避免滚动条占位把对话内容挤得横移 */
+.scrollbar-none {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.scrollbar-none::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  display: none;
+}
+
 /* 主按钮 / 磁贴的点按有光：短促高光扫过 */
 @keyframes aurix-glow-press {
   0% { opacity: 0; transform: translateX(-30%) skewX(-18deg); }
