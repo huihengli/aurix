@@ -311,7 +311,8 @@ class Session:
             if claims or echo or defers or made_up:
                 # 没调用 submit_plan 却声称已提交、照抄系统记录、原样重复之前的回复、没查任何数据
                 # 就写数字、承诺稍后再告诉：只改文字救不回来（重写阶段不能查数据，用户要办的事也
-                # 仍没办），带着校验意见、给全部工具重跑一次本轮
+                # 仍没办），带着校验意见、给全部工具重跑一次本轮；没查数据就写数字的，第一步只给
+                # 查询工具
                 why = (
                     [i.describe() for i in (*claims, *defers)]
                     + (["与之前的回复完全相同"] if echo else [])
@@ -326,10 +327,20 @@ class Session:
                 )
                 evidence = self._evidence(ing.text)
                 result = await self.loop.run(
-                    ing.text, allow_write=allow_write, evidence=evidence, note=note
+                    ing.text,
+                    allow_write=allow_write,
+                    evidence=evidence,
+                    note=note,
+                    read_first=made_up,
                 )
-                if result.kind in ("reply", "ask") and self._echo(result.text):
+                texty = result.kind in ("reply", "ask")
+                if texty and self._echo(result.text):
                     self.audit.append(AuditEvent.REPLY, {"grounding_retry": "ECHO"})
+                    return await self._finish(ing.text, self._fallback(), trace, "reply", notices)
+                if texty and not result.read_ok and _unsourced(result):
+                    # 重跑仍没查数据就写数字：重写阶段同样查不了，实测会写成"之前回复里的数字都
+                    # 不可靠，请忽略"（用户根本没看到过那些数字），直接用兜底文案
+                    self.audit.append(AuditEvent.REPLY, {"grounding_retry": "NO_DATA"})
                     return await self._finish(ing.text, self._fallback(), trace, "reply", notices)
             if result.kind == "plan" and result.validated is not None:
                 run = PlanRun(result.validated, trace_id=trace, turn=st.turn, user_text=ing.text)

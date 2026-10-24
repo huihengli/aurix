@@ -95,6 +95,9 @@ export function AuditReplay() {
   const [error, setError] = useState<string | null>(null);
   const [shown, setShown] = useState<number>(Infinity);
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
+  const scroller = useRef<HTMLDivElement>(null);
+  const [follow, setFollow] = useState(true);
+  const lastTop = useRef(0);
   const timer = useRef<ReturnType<typeof setInterval>>();
   const trace = traces.find((t) => t.traceId === replay.traceId) ?? null;
 
@@ -105,6 +108,8 @@ export function AuditReplay() {
     setError(null);
     setShown(Infinity);
     setExpanded(new Set());
+    setFollow(true);
+    lastTop.current = 0;
     Promise.all([api.trace(replay.traceId), api.anchor().catch(() => null)])
       .then(([t, a]) => {
         if (!alive) return;
@@ -126,9 +131,17 @@ export function AuditReplay() {
 
   const gs = useMemo(() => groups(records ?? []), [records]);
 
+  // 播放中新节点长到窗口外时跟随到最后一条；用户自己往上翻就停止跟随
+  useEffect(() => {
+    if (!follow || !Number.isFinite(shown)) return;
+    const el = scroller.current;
+    el?.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  }, [shown, follow]);
+
   const play = useCallback(() => {
     clearInterval(timer.current);
     setShown(0);
+    setFollow(true);
     let i = 0;
     timer.current = setInterval(() => {
       i += 1;
@@ -216,7 +229,18 @@ export function AuditReplay() {
               )}
 
               <div className="flex min-h-0 flex-1">
-                <div className="min-w-0 flex-1 overflow-y-auto px-6 py-5">
+                <div
+                  ref={scroller}
+                  onScroll={(e) => {
+                    const el = e.currentTarget;
+                    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 32;
+                    // 只有用户主动向上翻才取消跟随；自动滚动的中间位置不会误判
+                    if (atBottom) setFollow(true);
+                    else if (el.scrollTop < lastTop.current - 2) setFollow(false);
+                    lastTop.current = el.scrollTop;
+                  }}
+                  className="min-w-0 flex-1 overflow-y-auto px-6 py-5"
+                >
                   {error && <div className="rounded-lg bg-red-soft px-3 py-2 text-[12px] text-red">{error}</div>}
                   {!records && !error && <div className="text-[12px] text-ink-3">读取中…</div>}
                   {records && records.length === 0 && <div className="text-[12px] text-ink-3">这一轮没有审计记录。</div>}

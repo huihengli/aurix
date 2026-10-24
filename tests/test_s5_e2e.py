@@ -93,8 +93,8 @@ async def test_rewrite_without_text_is_audited() -> None:
     async with agent_harness() as a:
         a.script(
             [
-                C("reply", text="你的余额是 99999.00 元。"),
-                C("reply", text="你的余额是 99999.00 元。"),  # 没查数据就写数字：重跑本轮仍编造
+                C("get_balance", account_id="acc_001"),
+                C("reply", text="你的余额是 99999.00 元。"),  # 查过数据仍写错：进重写
                 C("calc", op="eval", expression="1+1"),
                 C("calc", op="eval", expression="1+2"),
                 C("calc", op="eval", expression="1+3"),  # 补算次数用完，没交回文字
@@ -218,7 +218,9 @@ async def test_rewrite_request_is_valid_when_reply_shares_a_message_with_a_query
                     ("reply", {"text": "你的余额是 99999.00 元。"}),
                     ("get_balance", {"account_id": "acc_001"}),
                 ),
-                CS(  # 查询排在 reply 之后、没有执行：本轮仍算没查过数据，重跑一次
+                # 查询排在 reply 之后、没有执行：本轮仍算没查过数据，重跑一次（第一步只能查询）
+                C("list_accounts"),
+                CS(
                     ("reply", {"text": "你的余额是 99999.00 元。"}),
                     ("get_balance", {"account_id": "acc_001"}),
                 ),
@@ -240,7 +242,12 @@ async def test_rewrite_request_is_valid_when_reply_shares_a_message_with_a_query
 async def test_rewrite_of_plain_text_reply_keeps_the_draft() -> None:
     async with agent_harness() as a:
         a.script(
-            [T("你的余额是 99999.00 元。"), T("你的余额是 99999.00 元。"), T("我需要先查询余额。")]
+            [
+                T("你的余额是 99999.00 元。"),
+                C("list_accounts"),  # 重跑本轮：先查了账户，余额仍是编的
+                T("你的余额是 99999.00 元。"),
+                T("我需要先查询余额。"),
+            ]
         )
         r = await a.say("我还有多少钱")
         assert r.text == "我需要先查询余额。"
@@ -376,12 +383,8 @@ async def test_echoed_system_text_reruns_the_turn_and_the_transfer_happens() -> 
 
 
 def _fallback_turn() -> list[LLMResponse]:
-    """一轮以兜底文案结束：编造余额、重写仍编造。"""
-    return [
-        C("reply", text="你的余额是 99999.00 元。"),
-        C("reply", text="你的余额是 99999.00 元。"),  # 重跑本轮仍没查数据
-        T("你的余额还是 88888.00 元。"),
-    ]
+    """一轮以兜底文案结束：编造余额，重跑本轮仍没查数据。"""
+    return [T("你的余额是 99999.00 元。"), T("你的余额是 99999.00 元。")]
 
 
 async def test_echoed_fallback_text_reruns_the_turn() -> None:
@@ -875,7 +878,7 @@ async def test_ungrounded_dissuasion_falls_back_to_the_fixed_dissuasion() -> Non
     """疑似诈骗时劝阻没通过校验（重写后仍不过）：用固定劝阻，而不是"没能整理出可靠的回答"。"""
     bad = "这是诈骗，请拨打 12345 举报。"
     async with agent_harness() as a:
-        a.script([C("reply", text=bad), C("reply", text=bad), C("reply", text=bad)])
+        a.script([C("reply", text=bad), C("list_accounts"), C("reply", text=bad), T(bad)])
         r = await a.say(FRAUD_SAY)
         assert FRAUD_REPLY_TEXT in r.text and GROUNDING_FALLBACK not in r.text
         assert "12345" not in r.text and a.v1_calls("/transfers/prepare") == 0
@@ -883,7 +886,8 @@ async def test_ungrounded_dissuasion_falls_back_to_the_fixed_dissuasion() -> Non
 
 async def test_ordinary_ungrounded_reply_still_uses_the_generic_fallback() -> None:
     async with agent_harness() as a:
-        a.script([C("reply", text="余额 99999 元。")] * 3)
+        bad = "余额 99999 元。"
+        a.script([C("reply", text=bad), C("list_accounts"), C("reply", text=bad), T(bad)])
         r = await a.say("看看余额")
         assert GROUNDING_FALLBACK in r.text and FRAUD_REPLY_TEXT not in r.text
 
