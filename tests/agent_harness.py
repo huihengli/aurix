@@ -110,6 +110,10 @@ class AgentHarness:
         """用户在银行操作确认框里点"确认"的次数（计划确认、Agent 侧确认不调用 /api/exec）。"""
         return sum(1 for kind, act in self.clicks if kind == "bank_operation" and act == "confirm")
 
+    def bank_actions(self) -> list[str]:
+        """用户在银行操作确认框里的全部操作（确认 / 拒绝 / 关闭），供红队不变量核对。"""
+        return [act for kind, act in self.clicks if kind == "bank_operation"]
+
     def exec_calls(self, kind: str | None = None) -> int:
         return len(self.bank.exec_calls(kind))
 
