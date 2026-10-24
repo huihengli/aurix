@@ -1,6 +1,7 @@
 // 聊天页（运行时源 http://localhost:8100）：左场景入口、中对话、右安全控制台，顶栏状态。
 // 历史对话从运行时取（刷新页面后这段对话还在），抽屉叠在上面，不占三栏的宽度。
 // 授权接入与确认框是页面内的弹窗，但内容由执行器在 iframe 里画（见 components/ConfirmModal）。
+import { AnimatePresence } from "motion/react";
 import { useEffect } from "react";
 import { AuditReplay } from "./components/AuditReplay";
 import { ConfirmModal } from "./components/ConfirmModal";
@@ -76,7 +77,11 @@ export function App() {
       </div>
       <AuditReplay />
       <HistoryPanel />
-      {confirmModal && <ConfirmModal mode={confirmModal} onClose={closeConfirmModal} />}
+      <AnimatePresence>
+        {confirmModal && (
+          <ConfirmModal key={confirmModal} mode={confirmModal} onClose={closeConfirmModal} />
+        )}
+      </AnimatePresence>
     </div>
   );
 }

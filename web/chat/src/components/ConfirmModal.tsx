@@ -8,7 +8,7 @@
 // （postMessage），弹窗按这个高度长到刚好；只有内容比屏幕还高时才由弹窗滚动。
 import { useEffect, useRef, useState } from "react";
 import { motion } from "motion/react";
-import { ease, spring } from "@shared/motion";
+import { ease } from "@shared/motion";
 import { EXECUTOR_URL } from "../api";
 import { EXECUTOR_ORIGIN } from "../iframeMessages";
 import { useChat, type ConfirmModalMode } from "../store";
@@ -137,6 +137,7 @@ export function ConfirmModal({ mode, onClose }: { mode: ConfirmModalMode; onClos
       className="fixed inset-0 z-50 flex items-center justify-center bg-ink/40 p-3 backdrop-blur-[2px]"
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
       transition={{ duration: 0.16, ease: ease.out }}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
@@ -148,9 +149,10 @@ export function ConfirmModal({ mode, onClose }: { mode: ConfirmModalMode; onClos
         role="dialog"
         aria-modal="true"
         aria-label={`${title} · 确认执行器`}
-        initial={{ opacity: 0, y: 10, scale: 0.985 }}
+        initial={{ opacity: 0, y: 12, scale: 0.985 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
-        transition={spring.soft}
+        exit={{ opacity: 0, y: 10, scale: 0.985 }}
+        transition={{ type: "spring", stiffness: 280, damping: 30, mass: 0.75 }}
         className={`flex max-h-[calc(100vh-32px)] ${width} flex-col overflow-hidden rounded-[18px] bg-paper shadow-[0_28px_80px_-20px_rgba(16,24,40,0.45)] ring-1 ring-black/10 outline-none`}
       >
         <header className="flex h-9 shrink-0 items-center gap-2 border-b border-line bg-surface px-3.5">
@@ -188,7 +190,7 @@ export function ConfirmModal({ mode, onClose }: { mode: ConfirmModalMode; onClos
             title={`${title} · 确认执行器`}
             scrolling="no"
             style={{ height: frameH }}
-            className="block w-full border-0 transition-[height] duration-150 ease-out"
+            className="block w-full border-0 transition-[height] duration-[220ms] ease-out"
           />
           {unreachable && (
             <div
