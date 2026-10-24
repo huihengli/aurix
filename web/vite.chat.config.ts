@@ -25,7 +25,7 @@ export default defineConfig({
   // 开发期：主机名与演示一致（localhost），只代理运行时自己的接口
   server: {
     host: "localhost",
-    port: 5173,
+    port: 5280,
     strictPort: true,
     proxy: Object.fromEntries(
       ["/chat", "/outbox", "/sessions", "/audit", "/status"].map((p) => [

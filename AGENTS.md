@@ -146,7 +146,7 @@ cp .env.example .env                               # 填写 LLM_BASE_URL / LLM_A
 | `.venv/Scripts/python -m aurix_agent` | 启动运行时（默认 127.0.0.1:8100） |
 | `.venv/Scripts/python -m aurix_executor` | 启动确认执行器（默认 127.0.0.1:8200） |
 | `./scripts/build_web.ps1 [-Check]` | 构建前端（聊天页 → 运行时 `static/`，确认应用 → 执行器 `static/`）；`-Check` 先跑 tsc 与 Vitest |
-| `cd web; npm run dev:chat` / `npm run dev:confirm` | 前端开发服务器（`localhost:5173` / `127.0.0.1:5174`，各自只代理自己的服务） |
+| `cd web; npm run dev:chat` / `npm run dev:confirm` | 前端开发服务器（`localhost:5280` / `127.0.0.1:5174`，各自只代理自己的服务） |
 
 依赖服务：澜台模拟银行默认在 `http://localhost:8001`（`BANK_BASE_URL`）。
 
