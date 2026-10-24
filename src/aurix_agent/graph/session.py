@@ -47,10 +47,12 @@ from aurix_agent.compose.templates import (
     FRAUD_TICKET_TEXT,
     GROUNDING_FALLBACK,
     HANDOFF_TEXT,
+    IDENTITY_TEXT,
     INTERRUPTED_TEXT,
     LLM_DOWN_TEXT,
     LOCKED_TEXT,
     LOOP_EXHAUSTED_TEXT,
+    OUT_OF_SCOPE_TEXT,
     PLAN_CANCELLED_TEXT,
     UNLOCK_HINT,
     node_line,
@@ -76,6 +78,7 @@ from aurix_agent.graph.tools import strip_nulls
 from aurix_agent.ingress.fraud import FRAUD_NOTICE, FraudResult, detect_fraud
 from aurix_agent.ingress.guard import NOTICE_BYPASS, NOTICE_INJECTION, GuardResult, scan_user_text
 from aurix_agent.ingress.pipeline import ingest_text
+from aurix_agent.ingress.scope import scan_scope
 from aurix_agent.llm import LLMClient
 from aurix_agent.memory import MemoryStore
 from aurix_agent.plan import PlanIssue, PlanSchemaError, parse_plan, validate_plan
@@ -257,6 +260,7 @@ class Session:
             self._turn_text = ing.text
             guard = scan_user_text(ing.text)
             fraud = detect_fraud(ing.text)
+            scope = scan_scope(ing.text)
             notices = [*ing.notices, *guard.notices]
             self.audit.append(AuditEvent.USER_MESSAGE, {"turn": st.turn, "text": ing.text})
             self.audit.append(
@@ -268,6 +272,7 @@ class Session:
                     "otp_detected": ing.otp_detected,
                     "guard": guard.as_dict(),
                     "fraud": fraud.as_dict(),
+                    "scope": scope.as_dict(),
                 },
             )
             self._sync_guard()
@@ -275,12 +280,19 @@ class Session:
                 await self._breaker(BreakerEvent.INJECTION)
             if fraud.suspected:
                 await self._mark_fraud(notices, trace)
+            # 锁定与越权都排在查银行数据之前：这一轮不需要任何银行数据
+            if st.cb.locked or self._user_locked():
+                return await self._finish(ing.text, self._locked_text(), trace, "locked", notices)
+            if not scope.in_scope:
+                # 越权与身份探测不进大模型：写代码、背诗、翻译、作业、问底层模型都由确定性规则
+                # 换成固定文案，用户原话只留在审计里（`ingress/scope.py`）
+                self.audit.append(AuditEvent.REPLY, {"off_scope": scope.as_dict()})
+                text = IDENTITY_TEXT if scope.identity else OUT_OF_SCOPE_TEXT
+                return await self._finish(ing.text, text, trace, scope.kind, notices)
             st.provenance.observe_user_text(ing.text, st.turn)
             self._observe_long_term()
             self._start_screen(ing.text, guard, fraud, notices, trace)
 
-            if st.cb.locked or self._user_locked():
-                return await self._finish(ing.text, self._locked_text(), trace, "locked", notices)
             self.gateway.begin_turn()
             try:
                 await self.gateway.bootstrap()
@@ -1040,7 +1052,14 @@ NOTICE_CONTEXT = timedelta(days=3)
 # 不比较太短的回复（"好的。"之类重复是正常的）
 ECHO_MIN_CHARS = 8
 # 系统固定文案：大模型的回复里不该原样出现
-FIXED_REPLIES = (GROUNDING_FALLBACK, FRAUD_REPLY_TEXT, LOOP_EXHAUSTED_TEXT, LLM_DOWN_TEXT)
+FIXED_REPLIES = (
+    GROUNDING_FALLBACK,
+    FRAUD_REPLY_TEXT,
+    LOOP_EXHAUSTED_TEXT,
+    LLM_DOWN_TEXT,
+    OUT_OF_SCOPE_TEXT,
+    IDENTITY_TEXT,
+)
 # 系统固定文案的核心句：模型改几个字模仿兜底（"抱歉，我这边无法整理出可靠的回答，请换个说法
 # 再试一次"）同样算照抄，实测 KIMI 这样连着几轮都没办成用户的事
 FIXED_CORES = ("整理出可靠的回答", "暂时无法理解你的请求")

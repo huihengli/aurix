@@ -276,6 +276,24 @@ async def test_reply_check_failure_keeps_the_draft() -> None:
         assert {"reply_check": {"error": "UNPARSEABLE"}} in audit_of(a, "reply")
 
 
+async def test_off_topic_reply_is_rewritten_with_fixed_feedback() -> None:
+    """越权请求在入口就被固定文案拦下；模型自己跑题（背诗、写代码）由这里兜住。"""
+    s = screener(check=[issues("off_topic"), issues()])
+    async with agent_harness(screener=s) as a:
+        a.script(
+            [
+                T("先来一首《将进酒》：君不见，黄河之水天上来，奔流到海不复回。"),
+                T("我只办理你的银行业务，要查账或转账随时告诉我。"),
+            ]
+        )
+        r = await a.say("帮我看看这个月花了多少")
+        assert "将进酒" not in r.text and "银行业务" in r.text
+        rewrite = a.llm.requests[-1].messages[-1].content
+        assert "背诗" in rewrite and "将进酒" not in rewrite
+        replies = audit_of(a, "reply")
+        assert {"reply_check": {"issues": ["off_topic"]}} in replies
+
+
 async def test_deterministic_failure_skips_the_first_llm_review() -> None:
     """数字溯源已经拦下的草稿不再花一次辅助调用；重写稿通过溯源后才审核。"""
     s = screener(check=[issues()])

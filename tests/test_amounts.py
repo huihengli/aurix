@@ -118,6 +118,10 @@ def test_parse_amount_always_two_places() -> None:
         ("10:30 给李四转200", ["200"]),
         ("明天 9：05 转 500", ["500"]),
         ("20:05", []),
+        # 量词后面的数字是数量，不是金额（"会须一饮三百杯"这类文学句子曾被当成 300 元拦下）
+        ("会须一饮三百杯", []),
+        ("一共三笔消费", []),
+        ("看了两遍账单", []),
     ],
 )
 def test_extract_amounts(text: str, expected: list[str]) -> None:
