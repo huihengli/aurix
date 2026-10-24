@@ -77,16 +77,16 @@ export function StageBar() {
         <span className={`absolute size-2 rounded-full ${dotClass} aurix-pulse`} />
       </span>
 
-      {/* 步骤文案整段替换：旧文案上移淡出，新文案从下方进入 */}
+      {/* 步骤文案像纵向滚轮：旧文案整行上移滚出，新文案同时从下方滚入（默认 sync，不停顿） */}
       <div className="relative h-5 min-w-0 flex-1 overflow-hidden">
-        <AnimatePresence mode="wait" initial={false}>
+        <AnimatePresence initial={false}>
           <motion.div
             key={shown.key}
-            initial={{ opacity: 0, y: 10 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -10 }}
-            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-            className={`flex h-5 items-center gap-2 truncate font-medium ${toneClass}`}
+            initial={{ y: 22, opacity: 0, filter: "blur(2px)" }}
+            animate={{ y: 0, opacity: 1, filter: "blur(0px)" }}
+            exit={{ y: -22, opacity: 0, filter: "blur(2px)" }}
+            transition={{ duration: 0.32, ease: [0.22, 1, 0.36, 1] }}
+            className={`absolute inset-x-0 top-0 flex h-5 items-center gap-2 truncate font-medium ${toneClass}`}
           >
             <span className="truncate">{shown.label}</span>
           </motion.div>
