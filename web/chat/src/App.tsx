@@ -16,6 +16,7 @@ export function App() {
   const refreshStatus = useChat((s) => s.refreshStatus);
   const pollOutbox = useChat((s) => s.pollOutbox);
   const hydrate = useChat((s) => s.hydrate);
+  const authorized = useChat((s) => s.status?.authorized ?? false);
 
   useEffect(() => {
     void refreshStatus();
@@ -31,10 +32,10 @@ export function App() {
     };
   }, [refreshStatus, pollOutbox]);
 
-  // 刷新页面后把这一段对话补回来（没有授权或没有历史时保持空白输入页）
+  // 完成授权接入后把这一段对话补回来（没有授权时读不到历史，先显示空白输入页）
   useEffect(() => {
-    void hydrate();
-  }, [hydrate]);
+    if (authorized) void hydrate();
+  }, [authorized, hydrate]);
 
   return (
     <div className="flex h-full min-w-[1100px] flex-col">
