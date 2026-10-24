@@ -24,6 +24,7 @@ from cryptography.fernet import Fernet, InvalidToken
 
 from aurix_agent.bank.models import RequiredAction
 from aurix_agent.confirm_client import Expected
+from aurix_agent.graph.history import base_id_of
 from aurix_agent.graph.state import (
     NodeRun,
     NodeStatus,
@@ -412,6 +413,18 @@ class SessionStore:
             (user_id, _utc(self._clock.now())),
         ).fetchall()
         return [str(r[0]) for r in rows]
+
+    def has_state(self, user_id: str, base_id: str) -> bool:
+        """这段对话的运行状态是否还在（决定聊天页能不能"接着聊"，见 `graph/history.py`）。
+
+        只读检查，不顺手删过期行：历史保留 3 天，快照只保留 24 小时，超过后者就只能回看，
+        但那不影响历史本身。会话编号可能带 `-g{代数}`，按 `base_id_of` 归一后再比。
+        """
+        rows = self._db.execute(
+            "SELECT session_id FROM session_state WHERE user_id = ? AND expires_at > ?",
+            (user_id, _utc(self._clock.now())),
+        ).fetchall()
+        return any(base_id_of(str(sid)) == base_id for (sid,) in rows)
 
     def delete(self, session_id: str) -> None:
         self._db.execute("DELETE FROM session_state WHERE session_id = ?", (session_id,))

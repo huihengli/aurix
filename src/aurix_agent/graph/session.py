@@ -59,6 +59,7 @@ from aurix_agent.compose.templates import (
 from aurix_agent.confirm_client import ConfirmClient
 from aurix_agent.graph.context import RECENT_TURNS, active_reservations
 from aurix_agent.graph.gateway import ToolGateway, audit_repairs
+from aurix_agent.graph.history import HistoryStore
 from aurix_agent.graph.loop import AgentLoop, LoopResult, PlanCheck
 from aurix_agent.graph.persist import SessionStore, restore_session
 from aurix_agent.graph.router import Route, asks_query, classify, reasserts
@@ -151,6 +152,7 @@ class Session:
         clock_sync: Callable[[], Awaitable[Any]] | None = None,
         on_handoff: HandoffSink | None = None,
         store: SessionStore | None = None,
+        history: HistoryStore | None = None,
         guard: UserGuardStore | None = None,
         grant_id: Callable[[], str | None] | None = None,
         screener: Screener | None = None,
@@ -177,6 +179,7 @@ class Session:
         self._clock_sync = clock_sync
         self._on_handoff = on_handoff
         self._store = store
+        self._history = history
         self._guard = guard
         self._grant_id = grant_id or (lambda: None)
         self.screener = screener or Screener()
@@ -842,7 +845,10 @@ class Session:
         # 提问的选项按钮也写进历史：用户常只回"1""2"，没有选项模型只能猜编号指的是什么。
         # 只放在助手消息里，不并进用户原话（选项里的余额等数字不能变成"用户说过的金额"）
         history = text + _options_note(options) if options else text
-        self.state.history.append(Turn(user=user_text, assistant=history, plan=plan))
+        self.state.history.append(
+            Turn(user=user_text, assistant=history, plan=plan, trace_id=trace)
+        )
+        self._record(user_text, body, trace, kind, options)
         self.audit.append(
             AuditEvent.REPLY,
             {
@@ -853,6 +859,48 @@ class Session:
             trace_id=trace,
         )
         return Reply(body, trace, kind, options or [], list(dict.fromkeys(notices)))
+
+    def _record(
+        self,
+        user_text: str,
+        reply: str,
+        trace: str,
+        kind: str,
+        options: list[str] | None,
+    ) -> None:
+        """把这一轮写进对话历史（聊天页回看用，`graph/history.py`）。
+
+        存的是用户当时看到的文字：用户原话也先渲染成尾号，助手一侧直接取 `body`
+        （通知 + 渲染后的正文），不取写进上下文的 `history`（那里带引用编号与选项附注）。
+        落盘失败只记日志：回看不出内容不该打断用户这一轮。
+        """
+        if self._history is None:
+            return
+        st = self.state
+        try:
+            self._history.append(
+                session_id=st.session_id,
+                user_id=st.user_id,
+                user=render_text(user_text, st.vault).text,
+                assistant=reply,
+                trace_id=trace,
+                kind=kind,
+                options=options,
+                plan=self._plan_brief(trace),
+            )
+        except Exception:  # 历史是只读回看用的，任何失败都不能影响对话本身
+            log.exception("对话历史保存失败")
+
+    def _plan_brief(self, trace: str) -> dict[str, Any] | None:
+        """历史卡片用的计划摘要：只有编号、状态与最高分级，不含节点参数与号码。"""
+        for run in (self.state.active_run, self.state.last_run):
+            if run is not None and run.trace_id == trace:
+                return {
+                    "plan_id": run.plan_id,
+                    "status": run.status.value,
+                    "max_tier": run.validated.max_tier.value,
+                }
+        return None
 
     async def _witness(self) -> None:
         """每轮结束请执行器见证审计链头；执行器不可用时下次再补。"""

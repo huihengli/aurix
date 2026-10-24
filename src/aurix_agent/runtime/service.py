@@ -13,6 +13,8 @@
 - 长期记忆 `DATA_DIR/memory.sqlite3`、定时提醒与 AA 跟踪 `DATA_DIR/triggers.sqlite3`：按用户，
   跨会话共享（S7）。事件轮询时同时跑一轮提醒引擎（`triggers/engine.py`），新的主动消息进入
   用户级出口 `outbox`（`GET /outbox` 取走）。引擎只调用只读接口：到点只提醒，不办理。
+- 对话历史（回看用）在 `DATA_DIR/history.sqlite3`（`graph/history.py`）：只存用户当时看到的
+  文字，保留 3 天；与快照分开，所以快照过期不会让历史一起消失，历史也不会把号码原文留更久。
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ from aurix_agent.audit.witness import AuditWitness
 from aurix_agent.bank import BankClient, RetryPolicy
 from aurix_agent.confirm_client import ConfirmClient
 from aurix_agent.graph import Session
+from aurix_agent.graph.history import MAX_TURNS, HistoryStore
 from aurix_agent.graph.persist import SessionStore
 from aurix_agent.llm import LLMClient, LLMError, create_guard_client, create_llm_client
 from aurix_agent.memory import MemoryStore
@@ -89,6 +92,8 @@ class AgentRuntime:
             log.warning("未配置 REF_VAULT_KEY：使用临时密钥，重启后无法恢复会话与挂起的计划")
             key = new_key()
         self.store = SessionStore(root / "sessions.sqlite3", key, clock)
+        # 对话历史（回看用）与运行状态快照分开存：保留 3 天，只存渲染后的文字
+        self.history = HistoryStore(root / "history.sqlite3", key, clock)
         # 用户级安全状态与工单：与会话快照分开存，换用户时也不删
         self.guard = UserGuardStore(root / "guard.sqlite3", clock)
         self.memory = MemoryStore(clock, str(root / "memory.sqlite3"))
@@ -119,6 +124,7 @@ class AgentRuntime:
         self.memory.close()
         self.triggers.close()
         self.store.close()
+        self.history.close()
         self.guard.close()
 
     def llm(self) -> LLMClient:
@@ -167,6 +173,7 @@ class AgentRuntime:
             # 主动消息出口清空；长期记忆与提醒按用户保存，不删（换回来时还在）
             self.sessions.clear()
             self.store.delete_other_users(cred.user_id)
+            self.history.delete_other_users(cred.user_id)
             self.outbox.clear()
             self._engine = None
             self._user_id = cred.user_id
@@ -193,6 +200,7 @@ class AgentRuntime:
             return []
         self._switch_user(cred)
         self.store.purge_expired()
+        self.history.purge_expired()
         restored: list[str] = []
         for sid in self.store.resumable(cred.user_id):
             if sid in self.sessions or len(self.sessions) >= MAX_SESSIONS:
@@ -236,6 +244,7 @@ class AgentRuntime:
             on_handoff=self.handoffs.append,
             vault=vault,
             store=self.store,
+            history=self.history,
             guard=self.guard,
             grant_id=self._current_grant,
             memory=self.memory,
@@ -317,6 +326,34 @@ class AgentRuntime:
     def take_outbox(self) -> list[dict[str, Any]]:
         out, self.outbox = self.outbox, []
         return out
+
+    # ---------------- 对话历史（只读回看） ----------------
+
+    def conversations(self, limit: int = 10) -> list[dict[str, Any]]:
+        """最近几段对话（聊天页历史面板）：编号、时间、轮数、第一句话、能否接着聊。
+
+        没有有效授权时返回空列表：历史按用户保存，不知道是谁就不能给（`docs/前端设计.md` §3）。
+        """
+        cred = self.credentials.current()
+        if cred is None:
+            return []
+        self._switch_user(cred)
+        return [
+            {**c, "can_continue": self.store.has_state(cred.user_id, str(c["session_id"]))}
+            for c in self.history.conversations(cred.user_id, limit)
+        ]
+
+    def conversation_turns(self, session_id: str, limit: int = MAX_TURNS) -> dict[str, Any]:
+        """一段对话的消息（用户当时看到的文字，旧到新）。只有当前授权用户自己的。"""
+        cred = self.credentials.current()
+        if cred is None:
+            raise RuntimeNotReady("NOT_AUTHORIZED", "尚未完成授权接入，或授权已过期")
+        self._switch_user(cred)
+        return {
+            "session_id": session_id,
+            "turns": self.history.turns(session_id, cred.user_id, limit),
+            "can_continue": self.store.has_state(cred.user_id, session_id),
+        }
 
     def anchor(self) -> dict[str, Any]:
         return {
