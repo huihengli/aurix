@@ -4,7 +4,20 @@ import { bankNow, useChat } from "../store";
 import { useNow } from "../useNow";
 
 export function TopBar() {
-  const { status, statusAt, statusError, sessionId, openReplay, toggleConsole, consoleOpen, traces } = useChat();
+  const {
+    status,
+    statusAt,
+    statusError,
+    sessionId,
+    openReplay,
+    toggleConsole,
+    consoleOpen,
+    traces,
+    pending,
+    historyOpen,
+    toggleHistory,
+    newConversation,
+  } = useChat();
   const now = useNow();
   const bank = bankNow(status, statusAt, now);
   const bankIso = status ? shiftIso(status.bank_time, now - statusAt) : null;
@@ -50,6 +63,21 @@ export function TopBar() {
 
       <div className="ml-auto flex items-center gap-2">
         <span className="font-mono text-[11px] text-ink-3" title="会话编号">会话 {sessionId}</span>
+        <button
+          type="button"
+          onClick={toggleHistory}
+          className={`rounded-lg border px-3 py-1.5 text-[12px] ${historyOpen ? "border-brand/30 bg-brand-soft text-brand-ink" : "border-line hover:bg-canvas"}`}
+        >
+          历史对话
+        </button>
+        <button
+          type="button"
+          onClick={() => void newConversation()}
+          disabled={!!pending}
+          className="rounded-lg border border-line px-3 py-1.5 text-[12px] hover:bg-canvas disabled:opacity-40"
+        >
+          新对话
+        </button>
         <button
           type="button"
           onClick={() => openReplay()}

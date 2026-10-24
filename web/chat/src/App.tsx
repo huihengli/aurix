@@ -1,7 +1,9 @@
 // 聊天页（运行时源 http://localhost:8100）：左场景入口、中对话、右安全控制台，顶栏状态。
+// 历史对话从运行时取（刷新页面后这段对话还在），抽屉叠在上面，不占三栏的宽度。
 import { useEffect } from "react";
 import { AuditReplay } from "./components/AuditReplay";
 import { Conversation } from "./components/Conversation";
+import { HistoryPanel } from "./components/HistoryPanel";
 import { Scenarios } from "./components/Scenarios";
 import { SecurityConsole } from "./components/SecurityConsole";
 import { TopBar } from "./components/TopBar";
@@ -13,6 +15,7 @@ const OUTBOX_EVERY_MS = 4_000;
 export function App() {
   const refreshStatus = useChat((s) => s.refreshStatus);
   const pollOutbox = useChat((s) => s.pollOutbox);
+  const hydrate = useChat((s) => s.hydrate);
 
   useEffect(() => {
     void refreshStatus();
@@ -28,6 +31,11 @@ export function App() {
     };
   }, [refreshStatus, pollOutbox]);
 
+  // 刷新页面后把这一段对话补回来（没有授权或没有历史时保持空白输入页）
+  useEffect(() => {
+    void hydrate();
+  }, [hydrate]);
+
   return (
     <div className="flex h-full min-w-[1100px] flex-col">
       <TopBar />
@@ -37,6 +45,7 @@ export function App() {
         <SecurityConsole />
       </div>
       <AuditReplay />
+      <HistoryPanel />
     </div>
   );
 }
