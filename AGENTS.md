@@ -150,11 +150,13 @@ cp .env.example .env                               # 填写 LLM_BASE_URL / LLM_A
 | `.venv/Scripts/python -m aurix_agent` | 启动运行时（默认 127.0.0.1:8100） |
 | `.venv/Scripts/python -m aurix_executor` | 启动确认执行器（默认 127.0.0.1:8200） |
 | `./scripts/build_web.ps1 [-Check]` | 构建前端（聊天页 → 运行时 `static/`，确认应用 → 执行器 `static/`）；`-Check` 先跑 tsc 与 Vitest |
-| `cd web; npm run dev:chat` / `npm run dev:confirm` | 前端开发服务器（`localhost:5280` / `127.0.0.1:5174`，各自只代理自己的服务） |
+| `cd web; npm run watch:chat` / `npm run watch:confirm` | 改前端时用：`vite build --watch` 持续重建到两个服务的 `static/`，刷新浏览器即可（没有独立开发服务器，见下） |
 
 依赖服务：澜台模拟银行默认在 `http://localhost:8001`（`BANK_BASE_URL`）。
 
 前端：聊天页 `http://localhost:8100/`，确认窗口 `http://127.0.0.1:8200/`。两个主机名必须不同（`CHAT_HOST` / `EXECUTOR_UI_HOST`），见 `docs/前端设计.md` §3.2；Node 依赖在 `web/`，锁文件入库，`node_modules/` 与构建产物不入库。
+
+**前端只有一个入口**：产物直接构建进各自服务的 `static/`，由服务自己提供，**没有独立的 Vite 开发服务器**。这样开发时与演示时是同源、同 CSP、同 `frame-ancestors`，不会出现"开发能开、演示嵌不进来"的错配（`docs/前端设计.md` §3.2）。改代码用 `npm run watch:chat` / `watch:confirm` 持续重建，刷新浏览器即可。
 
 配置项见 `.env.example`。`.env` 不入库，里面有 LLM 密钥。
 
