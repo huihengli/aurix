@@ -3,7 +3,7 @@ import { render } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { cents, money } from "../shared/format";
 import { PlainText } from "../shared/PlainText";
-import { blocks, chunks, inlines } from "../shared/text";
+import { blocks, inlines, units, type Unit } from "../shared/text";
 import { layers } from "../chat/src/components/PlanDag";
 import { contentKey, type Dialog } from "../confirm/src/api";
 
@@ -19,6 +19,20 @@ describe("PlainText", () => {
   it("链接不可点", () => {
     const { container } = render(<PlainText text="点这里 https://evil.example/x 领取" />);
     expect(container.querySelector("a")).toBeNull();
+  });
+
+  it("加粗渲染为 strong，尾号标签与前面的文字依次淡入，不抢先出现", () => {
+    const { container } = render(<PlainText text="给 **李四** 转 200.00 元，卡尾号1002 已冻结" animate />);
+    expect(container.querySelector("strong")?.textContent).toBe("李四");
+    const delays = [...container.querySelectorAll<HTMLElement>(".aurix-unit")].map((e) => ({
+      text: e.textContent ?? "",
+      delay: parseInt(e.style.animationDelay, 10),
+    }));
+    const chip = delays.find((d) => d.text.includes("1002"));
+    const before = delays.find((d) => d.text.includes("200.00 元"));
+    expect(chip && before && chip.delay > before.delay).toBe(true);
+    // 每一块都在动画里，没有游离在外、先显示出来的元素
+    expect(container.querySelectorAll("p > :not(.aurix-unit)").length).toBe(0);
   });
 
   it("淡入时 DOM 里已是完整文字", () => {
@@ -44,9 +58,41 @@ describe("文本切分", () => {
     expect(inlines("卡号 ****8821 与尾号 1234")).toContainEqual({ t: "tail", v: "1234" });
   });
 
-  it("分块拼回去与原文相同", () => {
-    const s = "今日累计 1,800.00 元，超过 1000 元 threshold，需要验证码。";
-    expect(chunks(s).join("")).toBe(s);
+  it("识别加粗、行内代码与小标题；掩码尾号不当作加粗", () => {
+    expect(inlines("**注意**：`OTP`")).toEqual([
+      { t: "strong", v: [{ t: "text", v: "注意" }] },
+      { t: "text", v: "：" },
+      { t: "code", v: "OTP" },
+    ]);
+    expect(inlines("卡 ****8821")).toEqual([{ t: "text", v: "卡 " }, { t: "tail", v: "8821" }]);
+    expect(blocks("### 本月账单\n正文").map((b) => b.t)).toEqual(["h", "p"]);
+  });
+});
+
+const show = (u: Unit) => u.map((p) => (p.t === "text" ? p.v : `<${p.v}>`)).join("");
+const unitsOf = (s: string) => {
+  const b = blocks(s)[0];
+  return b && b.t !== "gap" ? units(b.inl).map(show) : [];
+};
+
+describe("语义分块", () => {
+  it("拼回去与原文的文字相同", () => {
+    const s = "活期账户可用余额 50,800.00 元，本月已支出 3,215.50 元。Netflix 会员 15 号扣费。";
+    expect(unitsOf(s).join("")).toBe(s);
+  });
+
+  it("金额连同单位是一块，中文按词合并成块", () => {
+    const us = unitsOf("活期账户可用余额 50,800.00 元，需要验证码。");
+    expect(us[0]).toBe("活期账户");
+    expect(us.some((u) => u.includes("50,800.00 元"))).toBe(true);
+    expect(us).toContain("需要验证码。");
+  });
+
+  it("短引导词并入后面的语义块；尾号标签按原文顺序出现", () => {
+    const us = unitsOf("给 **李四** 转 1500.00 元（尾号4321）");
+    expect(us[0]).toBe("给 李四 ");
+    expect(us).toContain("转 1500.00 元");
+    expect(us.indexOf("（<4321>）")).toBeGreaterThan(us.indexOf("转 1500.00 元"));
   });
 });
 

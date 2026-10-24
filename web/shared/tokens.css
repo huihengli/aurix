@@ -46,15 +46,20 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-/* 回复文字分块淡入（§7.2）：文字已完整在 DOM 里，动画只改透明度 */
-@keyframes aurix-chunk-in { from { opacity: 0; } to { opacity: 1; } }
-.aurix-chunk { opacity: 0; animation: aurix-chunk-in 160ms var(--ease-out) forwards; }
+/* 回复文字按语义块淡入（§7.2）：透明度 + 轻微模糊散开。块保持行内元素，不影响中文换行；
+   文字已完整在 DOM 里，动画只改呈现 */
+@keyframes aurix-unit-in {
+  from { opacity: 0; filter: blur(3px); }
+  60% { filter: blur(0); }
+  to { opacity: 1; filter: blur(0); }
+}
+.aurix-unit { opacity: 0; animation: aurix-unit-in 380ms var(--ease-out) forwards; }
 
 @keyframes aurix-breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
 .aurix-breathe { animation: aurix-breathe 1.6s ease-in-out infinite; }
 
 @media (prefers-reduced-motion: reduce) {
-  .aurix-chunk { animation: none; opacity: 1; }
+  .aurix-unit { animation: none; opacity: 1; filter: none; }
   .aurix-breathe { animation: none; }
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
 }
