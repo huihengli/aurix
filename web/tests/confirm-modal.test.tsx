@@ -375,10 +375,15 @@ describe("确认弹窗的自动打开", () => {
     awaiting: false,
     confirmed: false,
     autoOpened: false,
+    progress: [] as { event: string; detail: string; seq?: number | null }[],
   };
 
   it("确认框在等用户时自动打开一次；用户关掉后不再强开", async () => {
-    vi.spyOn(api, "sessionState").mockResolvedValue({ awaiting_confirmation: true, kind: "bank" });
+    vi.spyOn(api, "sessionState").mockResolvedValue({
+      awaiting_confirmation: true,
+      kind: "bank",
+      progress: [{ event: "confirmation", detail: "bank · awaiting", seq: 1 }],
+    });
     useChat.setState({ sessionId: "web_test", pending, confirmModal: null, dialogSeen: false });
 
     await useChat.getState().pollPending();
@@ -391,7 +396,11 @@ describe("确认弹窗的自动打开", () => {
   });
 
   it("没有确认在等时不开弹窗", async () => {
-    vi.spyOn(api, "sessionState").mockResolvedValue({ awaiting_confirmation: false, kind: null });
+    vi.spyOn(api, "sessionState").mockResolvedValue({
+      awaiting_confirmation: false,
+      kind: null,
+      progress: [],
+    });
     useChat.setState({ sessionId: "web_test", pending, confirmModal: null, dialogSeen: false });
 
     await useChat.getState().pollPending();

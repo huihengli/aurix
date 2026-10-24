@@ -8,6 +8,7 @@ import {
   type HistoryTurn,
   type PlanBrief,
   type PlanView,
+  type ProgressStep,
   type ReplyKind,
   type Status,
 } from "./api";
@@ -47,7 +48,15 @@ type State = {
   messages: Msg[];
   // awaiting：此刻有确认框在等用户；confirmed：本轮等过确认（之后进入执行）
   // autoOpened：这一轮已经自动把确认弹窗打开过一次（用户手动关掉后不再强开）
-  pending: { text: string; startedAt: number; awaiting: boolean; confirmed: boolean; autoOpened: boolean } | null;
+  pending: {
+    text: string;
+    startedAt: number;
+    awaiting: boolean;
+    confirmed: boolean;
+    autoOpened: boolean;
+    // 运行时返回的当前轮审计步骤摘要（细粒度 harness 文案）
+    progress: ProgressStep[];
+  } | null;
   locked: boolean;
   status: Status | null;
   statusAt: number; // 取到状态时的本地时刻，用于在两次轮询之间推进银行时间
@@ -241,7 +250,14 @@ export const useChat = create<State>((set, get) => ({
     if (!text || s.pending || s.locked) return;
     set({
       messages: [...s.messages, { id: uid(), role: "user", text }],
-      pending: { text, startedAt: Date.now(), awaiting: false, confirmed: false, autoOpened: false },
+      pending: {
+        text,
+        startedAt: Date.now(),
+        awaiting: false,
+        confirmed: false,
+        autoOpened: false,
+        progress: [],
+      },
       draft: "",
     });
     try {
@@ -309,6 +325,7 @@ export const useChat = create<State>((set, get) => ({
                 ...s.pending,
                 awaiting: st.awaiting_confirmation,
                 confirmed: s.pending.confirmed || st.awaiting_confirmation,
+                progress: st.progress ?? s.pending.progress,
               },
             }
           : {},

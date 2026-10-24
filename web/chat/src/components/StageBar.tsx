@@ -1,20 +1,55 @@
 // 运行中的步骤文案（harness 式）：只在处理中显示，始终只有「当前一步」；
-// 下一步到来时用位移+淡入淡出整段替换，不做多节点并排链。
-// 当前状态徽章在 TaskIsland；确认弹窗入口也在 TaskIsland / 待确认卡片。
-// 细粒度阶段事件（SSE，缺口 #1）尚未提供，这里按 pending 标志推进粗粒度步骤。
+// 下一步到来时用滚轮式替换。细粒度来自运行时 /state 的 progress（审计事件摘要），
+// 没有 progress 时回退到粗粒度定时步骤。当前状态徽章在 TaskIsland。
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import { duration } from "@shared/format";
+import type { ProgressStep } from "../api";
 import { useChat } from "../store";
 import { useNow } from "../useNow";
 
 const POLL_MS = 1000;
-/** 无 SSE 时用短定时把「已发送 → 理解与规划 → 校验」演完，观感接近 harness */
+/** 无 progress 时用短定时演完「已发送 → 理解 → 校验」 */
 const EARLY_MS = [450, 1100] as const;
 
 type Step = { key: string; label: string; tone: "brand" | "yellow" | "ink" };
 
-function currentStep(
+const EVENT_LABEL: Record<string, string> = {
+  user_message: "原话",
+  ingress: "注入 / 反诈检测",
+  llm_call: "大模型推理",
+  tool_call: "调用工具",
+  plan_submitted: "提交计划",
+  plan_validated: "计划校验通过",
+  plan_rejected: "计划校验未通过",
+  policy_decision: "策略判定",
+  confirmation: "确认",
+  operation: "执行操作",
+  reply: "整理回复",
+  reservation: "资金预留",
+  memory: "写入记忆",
+  trigger: "定时任务",
+  notice: "主动消息",
+  breaker: "熔断",
+  retry_ban: "重试禁令",
+  handoff: "人工接管",
+  ref_repaired: "引用修正",
+};
+
+function stepFromProgress(p: ProgressStep): Step {
+  const name = EVENT_LABEL[p.event] ?? p.event;
+  const detail = p.detail?.trim();
+  const label = detail ? `${name} · ${detail}` : name;
+  const tone: Step["tone"] =
+    p.event === "confirmation" || p.event === "breaker" || p.event === "handoff"
+      ? "yellow"
+      : p.event === "user_message"
+        ? "ink"
+        : "brand";
+  return { key: `${p.seq ?? "s"}-${p.event}`, label, tone };
+}
+
+function fallbackStep(
   pending: { awaiting: boolean; confirmed: boolean; startedAt: number },
   elapsedMs: number,
 ): Step {
@@ -39,10 +74,9 @@ export function StageBar() {
   }, [active, pollPending]);
 
   const elapsed = pending ? now - pending.startedAt : 0;
-  const step = pending ? currentStep(pending, elapsed) : null;
-  const stepKey = step?.key ?? "";
+  const last = pending?.progress?.length ? pending.progress[pending.progress.length - 1] : null;
+  const step = pending ? (last ? stepFromProgress(last) : fallbackStep(pending, elapsed)) : null;
 
-  // 防止步骤抖动：同一 key 不重挂
   const lastKey = useRef("");
   const [shown, setShown] = useState<Step | null>(null);
   useEffect(() => {
@@ -55,7 +89,7 @@ export function StageBar() {
       lastKey.current = step.key;
       setShown(step);
     }
-  }, [step, stepKey]);
+  }, [step]);
 
   if (!pending || !shown) return null;
 
@@ -77,7 +111,7 @@ export function StageBar() {
         <span className={`absolute size-2 rounded-full ${dotClass} aurix-pulse`} />
       </span>
 
-      {/* 步骤文案像纵向滚轮：旧文案整行上移滚出，新文案同时从下方滚入（默认 sync，不停顿） */}
+      {/* 步骤文案像纵向滚轮：旧文案整行上移滚出，新文案同时从下方滚入 */}
       <div className="relative h-5 min-w-0 flex-1 overflow-hidden">
         <AnimatePresence initial={false}>
           <motion.div
@@ -93,9 +127,7 @@ export function StageBar() {
         </AnimatePresence>
       </div>
 
-      <span className="shrink-0 font-mono tabular-nums text-ink-3">
-        {duration(elapsed / 1000)}
-      </span>
+      <span className="shrink-0 font-mono tabular-nums text-ink-3">{duration(elapsed / 1000)}</span>
     </motion.div>
   );
 }

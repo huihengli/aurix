@@ -86,9 +86,18 @@ const UserOutboxSchema = z.object({
 });
 const SessionOutboxSchema = z.object({ messages: z.array(z.string()) });
 // 只有"是否在等确认"与类型，不含金额、对方、nonce
+export const ProgressStepSchema = z.object({
+  seq: z.number().nullable().optional(),
+  event: z.string(),
+  detail: z.string(),
+});
+export type ProgressStep = z.infer<typeof ProgressStepSchema>;
+
 const SessionStateSchema = z.object({
   awaiting_confirmation: z.boolean(),
   kind: z.enum(["bank", "agent"]).nullable(),
+  // 当前/最近一轮的审计步骤摘要（harness 式步骤条），可缺省兼容旧运行时
+  progress: z.array(ProgressStepSchema).optional().default([]),
 });
 
 // 对话历史（只读回看）：后端返回的都是用户当时看到的文字，已脱敏、已渲染成尾号

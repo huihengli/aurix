@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -326,6 +326,33 @@ class AgentRuntime:
                 return run.open_confirmation[0]
         return None
 
+    def turn_progress(self, session_id: str, limit: int = 12) -> list[dict[str, Any]]:
+        """当前（或最近）一轮的审计步骤摘要：聊天页 harness 式步骤条用。
+
+        只含事件名与脱敏后的短细节，不含金额原文、号码、nonce。按写入顺序返回，便于前端
+        取最后一条当作「当前步骤」，并按序号判断是否切换文案。
+        """
+        alias = re.compile(rf"{re.escape(session_id)}-g\d+")
+        trace: str | None = None
+        for sid, s in self.sessions.items():
+            if sid != session_id and not alias.fullmatch(sid):
+                continue
+            run = s.state.active_run or s.state.last_run
+            if run is not None:
+                trace = run.trace_id
+                break
+        if not trace:
+            return []
+        records = self.audit.trace(trace)[-max(1, limit) :]
+        return [
+            {
+                "seq": r.get("seq"),
+                "event": str(r.get("event") or ""),
+                "detail": _progress_detail(str(r.get("event") or ""), r.get("data") or {}),
+            }
+            for r in records
+        ]
+
     def take_outbox(self) -> list[dict[str, Any]]:
         out, self.outbox = self.outbox, []
         return out
@@ -364,6 +391,59 @@ class AgentRuntime:
             "runtime_head": self.audit.head,
             "runtime_size": self.audit.size,
         }
+
+
+def _short(value: Any, n: int = 24) -> str:
+    s = value if isinstance(value, str) else ("" if value is None else str(value))
+    s = s.strip()
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def _progress_detail(event: str, data: Mapping[str, Any]) -> str:
+    """把审计 data 压成步骤条上的一行短细节（脱敏后的展示值，不含号码原文）。"""
+    if not isinstance(data, Mapping):
+        return ""
+    if event == "user_message":
+        return _short(data.get("text"), 20) or "收到消息"
+    if event == "ingress":
+        screen = data.get("screen")
+        if isinstance(screen, Mapping):
+            for k in ("fraud", "injection", "risk", "verdict", "action", "error"):
+                if screen.get(k):
+                    return _short(screen.get(k))
+        return "筛查完成"
+    if event in ("plan_submitted", "plan_validated"):
+        return _short(data.get("plan_id") or data.get("plan_hash"), 18) or "计划"
+    if event == "plan_rejected":
+        return _short(data.get("code") or data.get("issue") or data.get("message"), 18) or "未通过"
+    if event == "policy_decision":
+        d = data.get("decision")
+        if isinstance(d, Mapping):
+            tool = d.get("tool") or data.get("node")
+            tier = d.get("tier") or d.get("required")
+            return " · ".join(_short(x) for x in (tool, tier) if x) or "分级判定"
+        return _short(data.get("node") or data.get("tool"), 18) or "分级判定"
+    if event == "confirmation":
+        kind = data.get("kind") or data.get("type")
+        st = data.get("status") or data.get("action") or data.get("result")
+        return " · ".join(_short(x) for x in (kind, st) if x) or "确认"
+    if event == "operation":
+        val = data.get("status") or data.get("error") or data.get("node") or data.get("plan")
+        return _short(val, 18) or "执行结果"
+    if event == "reply":
+        return "已回复" if data.get("kind") else _short(data.get("kind") or "已回复", 12)
+    if event == "llm_call":
+        return _short(data.get("tool") or data.get("error") or "模型推理", 18)
+    if event == "tool_call":
+        tool = data.get("tool")
+        err = data.get("error") or data.get("refused")
+        return " · ".join(_short(x) for x in (tool, err) if x) or "只读工具"
+    if event == "breaker":
+        return " · ".join(_short(x) for x in (data.get("event"), data.get("level")) if x) or "熔断"
+    for k in ("status", "kind", "node", "tool", "code", "op"):
+        if data.get(k):
+            return _short(data.get(k), 18)
+    return ""
 
 
 def _screener_from(settings: RuntimeSettings) -> Screener:
