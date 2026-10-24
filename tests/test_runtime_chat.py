@@ -94,6 +94,14 @@ async def test_chat_endpoint_end_to_end(tmp_path: Path) -> None:
             body = (await task).json()
             assert body["kind"] == "plan" and "已执行" in body["reply"]
             assert body["anchor"]["executor_key_id"] == h.executor.audit.key_id
+            # 计划预览（PlanView）：节点、依赖、分级与日累计；不含参数原文与大模型文字
+            view = body["plan_view"]
+            assert view["order"] == ["n1"] and view["max_tier"] == "yellow"
+            node = view["nodes"][0]
+            assert node["tool"] == "prepare_transfer" and node["depends_on"] == []
+            assert node["tier"] == "yellow" and node["runs"][0]["status"] == "DONE"
+            assert view["cumulative"]["plan"] == "200.00" and view["cumulative"]["threshold"]
+            assert "args" not in node and "goal" not in view and "acc_001" not in str(view)
 
             trace = (await rt.get(f"/audit/trace/{body['trace_id']}")).json()["records"]
             assert {x["event"] for x in trace} >= {"user_message", "confirmation", "reply"}

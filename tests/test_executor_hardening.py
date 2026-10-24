@@ -125,7 +125,10 @@ async def test_reported_bank_time_is_clamped_to_operation_window() -> None:
     clock = BackendSyncedClock(PLUS1)
     app = create_executor(
         ExecutorSettings(  # type: ignore[call-arg]
-            _env_file=None, bank_base_url="http://bank", executor_allowed_hosts=["ex"]
+            _env_file=None,
+            bank_base_url="http://bank",
+            executor_allowed_hosts=["ex"],
+            executor_ui_host="ex",
         ),
         clock=clock,
         exec_transport=httpx.MockTransport(bank),

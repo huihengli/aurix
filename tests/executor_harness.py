@@ -144,7 +144,10 @@ async def harness(
     )
     executor_app = create_executor(
         ExecutorSettings(  # type: ignore[call-arg]
-            _env_file=None, bank_base_url="http://bank", executor_allowed_hosts=["executor"]
+            _env_file=None,
+            bank_base_url="http://bank",
+            executor_allowed_hosts=["executor"],
+            executor_ui_host="executor",
         ),
         clock=clock,
         exec_transport=bank_transport,
