@@ -2,7 +2,6 @@
 // 只读：计划批准是确认窗口里的 plan_approval，这里没有"批准"按钮。
 import { AnimatePresence, motion } from "motion/react";
 import { useState } from "react";
-import { spring } from "@shared/motion";
 import { TIER_LABEL, TierChip } from "@shared/Tier";
 import type { PlanView } from "../api";
 import { useChat } from "../store";
@@ -16,6 +15,12 @@ const EDGE: Record<string, string> = {
   red: "before:bg-red",
 };
 
+/** 高度用阻尼更大的弹簧，收放一体、不来回晃；透明度稍快，避免内容长时间发灰 */
+const BODY_TRANSITION = {
+  height: { type: "spring" as const, stiffness: 340, damping: 38, mass: 0.7 },
+  opacity: { duration: 0.18, ease: "easeOut" as const },
+};
+
 export function PlanCard({ plan, traceId }: { plan: PlanView; traceId: string }) {
   const [open, setOpen] = useState(false);
   const openReplay = useChat((s) => s.openReplay);
@@ -26,9 +31,7 @@ export function PlanCard({ plan, traceId }: { plan: PlanView; traceId: string })
     .map(toolLabel);
 
   return (
-    <motion.div
-      layout
-      transition={spring.soft}
+    <div
       className={`relative mt-3 overflow-hidden rounded-card border border-line bg-surface shadow-card before:absolute before:inset-y-0 before:left-0 before:w-1 before:transition-colors before:duration-500 ${EDGE[plan.max_tier]}`}
     >
       <button
@@ -47,7 +50,7 @@ export function PlanCard({ plan, traceId }: { plan: PlanView; traceId: string })
         <TierChip tier={plan.max_tier} />
         <motion.span
           animate={{ rotate: open ? 180 : 0 }}
-          transition={spring.snappy}
+          transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
           className="grid size-5 shrink-0 place-items-center text-ink-3"
           aria-hidden
         >
@@ -67,10 +70,11 @@ export function PlanCard({ plan, traceId }: { plan: PlanView; traceId: string })
         {open && (
           <motion.div
             key="body"
-            initial={{ opacity: 0, y: -6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -6 }}
-            transition={spring.soft}
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: "auto", opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={BODY_TRANSITION}
+            style={{ overflow: "hidden" }}
           >
             <div className="space-y-4 border-t border-line px-5 pt-4 pb-4">
               <PlanDag plan={plan} />
@@ -91,6 +95,6 @@ export function PlanCard({ plan, traceId }: { plan: PlanView; traceId: string })
           </motion.div>
         )}
       </AnimatePresence>
-    </motion.div>
+    </div>
   );
 }

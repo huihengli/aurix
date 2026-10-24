@@ -206,15 +206,17 @@ export function layout(plan: PlanView, focus: string | null) {
 function FitOnMount({ depsKey }: { depsKey: string }) {
   const { fitView } = useReactFlow();
   useEffect(() => {
+    const fit = () => fitView({ padding: 0.12, maxZoom: 1, duration: 0 });
     let raf2 = 0;
     const raf1 = requestAnimationFrame(() => {
-      raf2 = requestAnimationFrame(() => {
-        fitView({ padding: 0.12, maxZoom: 1, duration: 0 });
-      });
+      raf2 = requestAnimationFrame(fit);
     });
+    // 父级展开高度动画结束后再校正一次，避免中途测到被裁剪的尺寸
+    const timer = window.setTimeout(fit, 320);
     return () => {
       cancelAnimationFrame(raf1);
       cancelAnimationFrame(raf2);
+      window.clearTimeout(timer);
     };
   }, [depsKey, fitView]);
   return null;
