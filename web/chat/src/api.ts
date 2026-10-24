@@ -83,6 +83,11 @@ const UserOutboxSchema = z.object({
   ),
 });
 const SessionOutboxSchema = z.object({ messages: z.array(z.string()) });
+// 只有"是否在等确认"与类型，不含金额、对方、nonce
+const SessionStateSchema = z.object({
+  awaiting_confirmation: z.boolean(),
+  kind: z.enum(["bank", "agent"]).nullable(),
+});
 
 export const AuditRecordSchema = z.object({
   seq: z.number(),
@@ -133,6 +138,7 @@ export const api = {
     }),
   status: () => call(StatusSchema, "/status"),
   userOutbox: () => call(UserOutboxSchema, "/outbox"),
+  sessionState: (sid: string) => call(SessionStateSchema, `/sessions/${encodeURIComponent(sid)}/state`),
   sessionOutbox: (sid: string) => call(SessionOutboxSchema, `/sessions/${encodeURIComponent(sid)}/outbox`),
   anchor: () => call(AnchorSchema, "/audit/anchor"),
   trace: (id: string) =>

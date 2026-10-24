@@ -7,6 +7,7 @@
 - 审计回放的只读接口：`GET /audit/anchor`（外部锚定：执行器公钥指纹与最新检查点）、
   `GET /audit/trace/{trace_id}`（按 trace 回放一轮的决策链路）；
 - 状态 `GET /status`（银行时间、授权有效期），聊天页顶栏与安全控制台用；
+  `GET /sessions/{id}/state`（是否有确认在等用户，只有类型），聊天页阶段条用；
 - 聊天页静态文件（`static/`，由 `web/chat` 构建），只在 `CHAT_HOST`（默认 `localhost`）下提供。
 确认框不在这里：确认只能在执行器的确认 UI 里由用户本人完成。
 """
@@ -16,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ipaddress
+import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime
@@ -57,6 +59,9 @@ class CredentialHandoff(BaseModel):
     expected_user_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
     issued_at: datetime
     expires_at: datetime
+
+
+_SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,40}")
 
 
 class ChatRequest(BaseModel):
@@ -267,6 +272,17 @@ def create_app(
                 "expires_at": cred.expires_at.isoformat() if cred else None,
             }
         )
+
+    @app.get("/sessions/{session_id}/state")
+    async def session_state(session_id: str, request: Request) -> JSONResponse:
+        """聊天页的阶段条用：本会话是否有确认在等用户。只有类型，不含金额、对方与 nonce，
+        聊天页据此显示"去确认窗口"的固定提示（`docs/前端设计.md` §3.3）。"""
+        if not _is_loopback(request):
+            return JSONResponse({"code": "FORBIDDEN", "message": "只接受本机连接"}, 403)
+        if not _SESSION_ID.fullmatch(session_id):
+            return JSONResponse({"code": "REQUEST_INVALID", "message": "会话编号不合法"}, 422)
+        kind = runtime.awaiting_confirmation(session_id) if runtime is not None else None
+        return JSONResponse({"awaiting_confirmation": kind is not None, "kind": kind})
 
     @app.get("/sessions/{session_id}/outbox")
     async def outbox(session_id: str, request: Request) -> JSONResponse:

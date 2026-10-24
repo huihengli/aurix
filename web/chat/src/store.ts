@@ -30,7 +30,8 @@ export type TraceItem = {
 type State = {
   sessionId: string;
   messages: Msg[];
-  pending: { text: string; startedAt: number } | null;
+  // awaiting：此刻有确认框在等用户；confirmed：本轮等过确认（之后进入执行）
+  pending: { text: string; startedAt: number; awaiting: boolean; confirmed: boolean } | null;
   locked: boolean;
   status: Status | null;
   statusAt: number; // 取到状态时的本地时刻，用于在两次轮询之间推进银行时间
@@ -43,6 +44,7 @@ type State = {
   send: (text: string) => Promise<void>;
   setDraft: (s: string) => void;
   pollOutbox: () => Promise<void>;
+  pollPending: () => Promise<void>;
   refreshStatus: () => Promise<void>;
   toggleConsole: () => void;
   openReplay: (traceId?: string | null) => void;
@@ -104,7 +106,7 @@ export const useChat = create<State>((set, get) => ({
     if (!text || s.pending || s.locked) return;
     set({
       messages: [...s.messages, { id: uid(), role: "user", text }],
-      pending: { text, startedAt: Date.now() },
+      pending: { text, startedAt: Date.now(), awaiting: false, confirmed: false },
       draft: "",
     });
     try {
@@ -154,6 +156,20 @@ export const useChat = create<State>((set, get) => ({
       for (const t of session.value.messages)
         add.push({ id: uid(), role: "notice", tag: "计划进展", text: t, options: [], fresh: true });
     if (add.length) set((st) => ({ messages: [...st.messages, ...add] }));
+  },
+
+  pollPending: async () => {
+    if (!get().pending) return;
+    try {
+      const st = await api.sessionState(get().sessionId);
+      set((s) =>
+        s.pending
+          ? { pending: { ...s.pending, awaiting: st.awaiting_confirmation, confirmed: s.pending.confirmed || st.awaiting_confirmation } }
+          : {},
+      );
+    } catch {
+      // 查不到就当没有确认在等：宁可不提示，也不误导
+    }
   },
 
   refreshStatus: async () => {
