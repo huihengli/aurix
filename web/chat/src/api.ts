@@ -1,0 +1,143 @@
+// 聊天页的全部网络请求：只连运行时（同源）。没有令牌、验证码、UI 会话，也不连执行器。
+// 每个响应先过 zod：结构变了立即报错，不静默显示错的内容。
+import { z } from "zod";
+
+const Tier = z.enum(["green", "yellow", "red"]);
+
+export const PlanViewSchema = z.object({
+  plan_id: z.string(),
+  status: z.string(),
+  max_tier: Tier,
+  needs_plan_approval: z.boolean(),
+  order: z.array(z.string()),
+  nodes: z.array(
+    z.object({
+      id: z.string(),
+      tool: z.string(),
+      depends_on: z.array(z.string()),
+      fund_from: z.string().nullable(),
+      for_each: z.boolean(),
+      tier: Tier.nullable(),
+      required: z.string().nullable(),
+      step_up: z.string().nullable(),
+      confirm: z.string().nullable(),
+      irreversible: z.boolean(),
+      runs: z.array(
+        z.object({ key: z.string(), status: z.string(), display: z.record(z.string(), z.string()) }),
+      ),
+    }),
+  ),
+  cumulative: z
+    .object({
+      before: z.string(),
+      plan: z.string(),
+      after: z.string(),
+      threshold: z.string(),
+      red: z.boolean(),
+    })
+    .nullable(),
+});
+export type PlanView = z.infer<typeof PlanViewSchema>;
+export type PlanNodeView = PlanView["nodes"][number];
+
+export const AnchorSchema = z
+  .object({
+    runtime_seq: z.number().nullable().optional(),
+    executor_key_id: z.string().nullable().optional(),
+    checkpoint_seq: z.number().nullable().optional(),
+    checkpoint_hash: z.string().nullable().optional(),
+    runtime_head: z.string().optional(),
+    runtime_size: z.number().optional(),
+  })
+  .passthrough();
+export type Anchor = z.infer<typeof AnchorSchema>;
+
+export const ReplyKind = z.enum(["reply", "ask", "plan", "final", "locked", "auth", "handoff", "error"]);
+export type ReplyKind = z.infer<typeof ReplyKind>;
+
+const ChatSchema = z.object({
+  session_id: z.string(),
+  trace_id: z.string(),
+  kind: ReplyKind,
+  reply: z.string(),
+  options: z.array(z.string()),
+  notices: z.array(z.string()),
+  plan_view: PlanViewSchema.nullable().optional(),
+  anchor: AnchorSchema.nullable().optional(),
+});
+export type ChatReply = z.infer<typeof ChatSchema>;
+
+const ErrorSchema = z.object({ code: z.string(), message: z.string() });
+
+const StatusSchema = z.object({
+  bank_time: z.string(),
+  authorized: z.boolean(),
+  grant_id: z.string().nullable(),
+  expires_at: z.string().nullable(),
+});
+export type Status = z.infer<typeof StatusSchema>;
+
+const UserOutboxSchema = z.object({
+  messages: z.array(
+    z.object({ kind: z.string(), text: z.string(), options: z.array(z.string()).default([]) }),
+  ),
+});
+const SessionOutboxSchema = z.object({ messages: z.array(z.string()) });
+
+export const AuditRecordSchema = z.object({
+  seq: z.number(),
+  ts: z.string(),
+  trace_id: z.string().nullable(),
+  event: z.string(),
+  data: z.record(z.string(), z.unknown()),
+  prev: z.string().optional(),
+  hash: z.string().optional(),
+  source: z.string().optional(), // 运行时 / 执行器（缺口 #6 合并后才有）
+});
+export type AuditRecord = z.infer<typeof AuditRecordSchema>;
+
+export class ApiError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
+
+async function call<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, path: string, init?: RequestInit): Promise<T> {
+  let r: Response;
+  try {
+    r = await fetch(path, { credentials: "same-origin", cache: "no-store", ...init });
+  } catch {
+    throw new ApiError("NETWORK", "连不上 Aurix 运行时，请确认它已启动", 0);
+  }
+  const body: unknown = await r.json().catch(() => null);
+  if (!r.ok) {
+    const e = ErrorSchema.safeParse(body);
+    throw new ApiError(e.success ? e.data.code : "HTTP_" + r.status, e.success ? e.data.message : "请求失败", r.status);
+  }
+  const parsed = schema.safeParse(body);
+  if (!parsed.success) throw new ApiError("BAD_RESPONSE", "运行时返回的结构与前端约定不符", r.status);
+  return parsed.data;
+}
+
+export const api = {
+  chat: (session_id: string, text: string, signal?: AbortSignal) =>
+    call(ChatSchema, "/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id, text }),
+      signal,
+    }),
+  status: () => call(StatusSchema, "/status"),
+  userOutbox: () => call(UserOutboxSchema, "/outbox"),
+  sessionOutbox: (sid: string) => call(SessionOutboxSchema, `/sessions/${encodeURIComponent(sid)}/outbox`),
+  anchor: () => call(AnchorSchema, "/audit/anchor"),
+  trace: (id: string) =>
+    call(z.object({ records: z.array(AuditRecordSchema) }), `/audit/trace/${encodeURIComponent(id)}`),
+};
+
+/** 执行器根地址（执行器把它重定向到确认页）。聊天页只能"链接"过去，不能请求它。 */
+export const EXECUTOR_URL: string = __EXECUTOR_URL__;
