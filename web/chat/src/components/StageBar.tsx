@@ -1,25 +1,36 @@
-// 阶段条（docs/前端设计.md §7.3、docs/前端UIUX设计方案.md §5.5）。
-// 阶段事件（SSE，缺口 #1）尚未提供：处理中每秒问一次运行时"是否有确认在等你"
-// （GET /sessions/{id}/state，只有类型），只有真的在等确认时才显示确认阶段与「待你确认」入口。
-// 入口只打开弹窗，不带金额、对方、nonce——那些内容只有执行器的确认框里才有。
+// 运行中的步骤文案（harness 式）：只在处理中显示，始终只有「当前一步」；
+// 下一步到来时用位移+淡入淡出整段替换，不做多节点并排链。
+// 当前状态徽章在 TaskIsland；确认弹窗入口也在 TaskIsland / 待确认卡片。
+// 细粒度阶段事件（SSE，缺口 #1）尚未提供，这里按 pending 标志推进粗粒度步骤。
 import { AnimatePresence, motion } from "motion/react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { duration } from "@shared/format";
-import { spring } from "@shared/motion";
 import { useChat } from "../store";
 import { useNow } from "../useNow";
 
 const POLL_MS = 1000;
+/** 无 SSE 时用短定时把「已发送 → 理解与规划 → 校验」演完，观感接近 harness */
+const EARLY_MS = [450, 1100] as const;
 
-type Stage = { key: string; label: string; state: "done" | "active" | "todo" };
+type Step = { key: string; label: string; tone: "brand" | "yellow" | "ink" };
+
+function currentStep(
+  pending: { awaiting: boolean; confirmed: boolean; startedAt: number },
+  elapsedMs: number,
+): Step {
+  const { awaiting, confirmed } = pending;
+  if (awaiting) return { key: "wait", label: "等待你确认 · 请在确认窗口核对", tone: "yellow" };
+  if (confirmed) return { key: "exec", label: "执行中 · 调用银行接口", tone: "brand" };
+  if (elapsedMs < EARLY_MS[0]) return { key: "sent", label: "已发送 · 正在接收需求", tone: "ink" };
+  if (elapsedMs < EARLY_MS[1]) return { key: "plan", label: "理解与规划 · 拆解任务", tone: "brand" };
+  return { key: "check", label: "校验中 · 分级与参数溯源", tone: "brand" };
+}
 
 export function StageBar() {
   const pending = useChat((s) => s.pending);
   const pollPending = useChat((s) => s.pollPending);
-  const openConfirmModal = useChat((s) => s.openConfirmModal);
-  const now = useNow(500);
+  const now = useNow(250);
   const active = !!pending;
-  const [pulseKey, setPulseKey] = useState(0);
 
   useEffect(() => {
     if (!active) return;
@@ -27,88 +38,64 @@ export function StageBar() {
     return () => clearInterval(t);
   }, [active, pollPending]);
 
-  // 状态切换时给当前节点一次短促光晕
-  const stageSig = pending ? `${pending.awaiting}-${pending.confirmed}` : "";
+  const elapsed = pending ? now - pending.startedAt : 0;
+  const step = pending ? currentStep(pending, elapsed) : null;
+  const stepKey = step?.key ?? "";
+
+  // 防止步骤抖动：同一 key 不重挂
+  const lastKey = useRef("");
+  const [shown, setShown] = useState<Step | null>(null);
   useEffect(() => {
-    if (stageSig) setPulseKey((k) => k + 1);
-  }, [stageSig]);
+    if (!step) {
+      setShown(null);
+      lastKey.current = "";
+      return;
+    }
+    if (step.key !== lastKey.current) {
+      lastKey.current = step.key;
+      setShown(step);
+    }
+  }, [step, stepKey]);
 
-  if (!pending) return null;
-  const { awaiting, confirmed } = pending;
+  if (!pending || !shown) return null;
 
-  const stages: Stage[] = [
-    { key: "sent", label: "已发送", state: "done" },
-    { key: "work", label: "理解与规划 · 校验", state: confirmed ? "done" : "active" },
-  ];
-  if (confirmed) {
-    stages.push({ key: "wait", label: "等待你确认", state: awaiting ? "active" : "done" });
-    stages.push({ key: "exec", label: "执行", state: awaiting ? "todo" : "active" });
-  }
-  stages.push({ key: "done", label: "完成", state: "todo" });
+  const toneClass =
+    shown.tone === "yellow" ? "text-yellow" : shown.tone === "brand" ? "text-brand-ink" : "text-ink-2";
+  const dotClass =
+    shown.tone === "yellow" ? "bg-yellow" : shown.tone === "brand" ? "bg-brand" : "bg-ink-3";
 
   return (
-    <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={spring.soft} className="space-y-2.5">
-      <div className="flex items-center gap-2 text-[12px] text-ink-3">
-        {stages.map((s, i) => {
-          const isActive = s.state === "active";
-          const isWait = s.key === "wait";
-          return (
-            <motion.div key={s.key} layout transition={spring.soft} className="flex items-center gap-2">
-              {i > 0 && (
-                <span
-                  className={`h-px w-6 transition-colors duration-300 ${
-                    s.state === "todo" ? "bg-line-strong" : isWait ? "bg-yellow/50" : "bg-brand/40"
-                  }`}
-                />
-              )}
-              <span
-                className={`flex items-center gap-1.5 ${
-                  isActive ? (isWait ? "text-yellow" : "text-brand-ink") : s.state === "done" ? "text-ink-2" : ""
-                }`}
-              >
-                <span
-                  key={isActive ? `active-${pulseKey}` : s.key}
-                  className={`size-2 rounded-full ${
-                    isActive
-                      ? `aurix-breathe ${isWait ? "bg-yellow" : "bg-brand aurix-pulse"}`
-                      : s.state === "done"
-                        ? "bg-ink-3"
-                        : "border border-line-strong"
-                  }`}
-                />
-                {s.label}
-              </span>
-            </motion.div>
-          );
-        })}
-        <span className="ml-2 font-mono tabular-nums">{duration((now - pending.startedAt) / 1000)}</span>
+    <motion.div
+      initial={{ opacity: 0, y: 4 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, y: -4 }}
+      transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+      className="flex items-center gap-2.5 text-[12px]"
+    >
+      <span className="relative flex h-4 w-4 shrink-0 items-center justify-center">
+        <span className={`absolute size-2 rounded-full ${dotClass} aurix-breathe`} />
+        <span className={`absolute size-2 rounded-full ${dotClass} aurix-pulse`} />
+      </span>
+
+      {/* 步骤文案整段替换：旧文案上移淡出，新文案从下方进入 */}
+      <div className="relative h-5 min-w-0 flex-1 overflow-hidden">
+        <AnimatePresence mode="wait" initial={false}>
+          <motion.div
+            key={shown.key}
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -10 }}
+            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+            className={`flex h-5 items-center gap-2 truncate font-medium ${toneClass}`}
+          >
+            <span className="truncate">{shown.label}</span>
+          </motion.div>
+        </AnimatePresence>
       </div>
 
-      <AnimatePresence>
-        {awaiting && (
-          <motion.div
-            key="confirm-hint"
-            initial={{ opacity: 0, scale: 0.98 }}
-            animate={{ opacity: 1, scale: 1 }}
-            exit={{ opacity: 0, scale: 0.98 }}
-            transition={spring.soft}
-            className="flex items-center gap-4 rounded-card border border-yellow/30 bg-yellow-soft/60 px-4 py-3"
-          >
-            <div className="grid size-9 shrink-0 place-items-center rounded-full bg-yellow/15 text-yellow">!</div>
-            <div className="flex-1 text-[13px] leading-relaxed text-ink-2">
-              <div className="font-medium text-ink">有一个操作在等你确认</div>
-              请在确认弹窗里核对并确认或拒绝；聊天里没有确认按钮，也收不到验证码。
-            </div>
-            <button
-              type="button"
-              onClick={() => openConfirmModal("dialog")}
-              className="aurix-glow-host shrink-0 rounded-lg bg-ink px-3.5 py-2 text-[13px] font-medium text-white hover:bg-ink/85"
-            >
-              打开确认弹窗
-            </button>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      <span className="shrink-0 font-mono tabular-nums text-ink-3">
+        {duration(elapsed / 1000)}
+      </span>
     </motion.div>
   );
 }
