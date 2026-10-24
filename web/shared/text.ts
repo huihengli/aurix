@@ -1,5 +1,5 @@
 // 回复文本的切分规则（docs/前端设计.md §5.1、§7.2）。一律纯文本：只识别换行、简单列表、
-// 小标题、**加粗**、`行内代码`，以及引用编号与尾号标签。这里只产出数据结构，渲染交给 React
+// 小标题、表格（GitHub 风格的竖线表格）、**加粗**、`行内代码`，以及引用编号与尾号标签。这里只产出数据结构，渲染交给 React
 // （不拼 HTML，不引入通用 Markdown 渲染器）。
 
 export type Inline =
@@ -9,10 +9,13 @@ export type Inline =
   | { t: "ref"; v: string } // sec_* / ext_*：引用编号，不尝试还原
   | { t: "tail"; v: string }; // 尾号 1234 / ****1234，v 只存四位数字
 
+export type Align = "left" | "center" | "right";
+
 export type Block =
   | { t: "p"; inl: Inline[] }
   | { t: "h"; inl: Inline[] }
   | { t: "li"; inl: Inline[]; mark: string }
+  | { t: "table"; head: Inline[][]; rows: Inline[][][]; align: Align[] }
   | { t: "gap" };
 
 // 同一位置按顺序优先：掩码尾号（****1234）要先于 **加粗** 识别
@@ -41,12 +44,72 @@ const LIST = /^\s*([-•·*]|\d{1,2}[.、)）])\s+/;
 const HEADING = /^\s*#{1,4}\s+/;
 const RULE = /^\s*([-*_])\1{2,}\s*$/;
 
+// 表头下的分隔行：| --- | :---: | ---: |（首尾竖线可省）
+const TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+const MAX_TABLE_COLS = 12;
+// 没写对齐方式时，整列都是金额 / 数字的右对齐，便于对位比较
+const NUMERIC = /^[-+]?[¥￥]?\d[\d,]*(\.\d+)?\s?(元|块|笔|次|%|％)?$/;
+
+/** 一行表格切成单元格：去掉首尾竖线；`\|` 是单元格里的竖线本身。 */
+export function cells(row: string): string[] {
+  const body = row.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "");
+  return body.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
+}
+
+function alignOf(sep: string): Align {
+  const c = sep.trim();
+  if (c.startsWith(":") && c.endsWith(":")) return "center";
+  return c.endsWith(":") ? "right" : "left";
+}
+
+/** lines[i] 是表头、lines[i+1] 是分隔行时解析出表格，返回表格与下一行的下标；否则 null。 */
+function table(lines: string[], i: number): [Block, number] | null {
+  const raw = lines[i] ?? "";
+  const sep = lines[i + 1];
+  if (!raw.includes("|") || sep === undefined || !TABLE_SEP.test(sep)) return null;
+  const head = cells(raw);
+  const seps = cells(sep);
+  if (head.length < 2 || head.length > MAX_TABLE_COLS || seps.length !== head.length) return null;
+  const body: string[][] = [];
+  let j = i + 2;
+  for (; j < lines.length; j++) {
+    const line = lines[j] ?? "";
+    if (!line.trim() || !line.includes("|")) break;
+    // 单元格数与表头对齐：少的补空，多的并入最后一格，不丢内容
+    const c = cells(line);
+    if (c.length > head.length) c.splice(head.length - 1, c.length, c.slice(head.length - 1).join(" | "));
+    while (c.length < head.length) c.push("");
+    body.push(c);
+  }
+  const explicit = sep.includes(":");
+  const align = seps.map((x, k): Align => {
+    if (explicit) return alignOf(x);
+    const col = body.map((r) => r[k] ?? "").filter(Boolean);
+    return col.length > 0 && col.every((v) => NUMERIC.test(v)) ? "right" : "left";
+  });
+  const block: Block = {
+    t: "table",
+    head: head.map((c) => inlines(c)),
+    rows: body.map((r) => r.map((c) => inlines(c))),
+    align,
+  };
+  return [block, j];
+}
+
 export function blocks(text: string): Block[] {
   const out: Block[] = [];
   const gap = () => {
     if (out.length && out[out.length - 1]?.t !== "gap") out.push({ t: "gap" });
   };
-  for (const raw of text.replace(/\r\n?/g, "\n").split("\n")) {
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const tb = table(lines, i);
+    if (tb) {
+      out.push(tb[0]);
+      i = tb[1] - 1;
+      continue;
+    }
+    const raw = lines[i] ?? "";
     if (!raw.trim() || RULE.test(raw)) {
       gap();
       continue;

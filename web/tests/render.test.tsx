@@ -86,8 +86,60 @@ describe("文本切分", () => {
 const show = (u: Unit) => u.map((p) => (p.t === "text" ? p.v : `<${p.v}>`)).join("");
 const unitsOf = (s: string) => {
   const b = blocks(s)[0];
-  return b && b.t !== "gap" ? units(b.inl).map(show) : [];
+  return b && "inl" in b ? units(b.inl).map(show) : [];
 };
+
+describe("表格", () => {
+  const md = [
+    "本月支出如下：",
+    "| 类别 | 金额 | 备注 |",
+    "| --- | --- | --- |",
+    "| 外卖 | 1,206.00 元 | **最高** |",
+    "| 会员 | 68.00 元 | 尾号1002 扣费 |",
+    "| 含竖线 | 1 元 | a \\| b |",
+    "之后的正文",
+  ].join("\n");
+
+  it("解析表头、行与对齐；表格前后的正文不受影响", () => {
+    const bs = blocks(md);
+    expect(bs.map((b) => b.t)).toEqual(["p", "table", "p"]);
+    const t = bs[1];
+    if (t?.t !== "table") throw new Error("not a table");
+    expect(t.head.length).toBe(3);
+    expect(t.rows.length).toBe(3);
+    expect(t.align).toEqual(["left", "right", "left"]); // 金额列全是数字：右对齐
+    expect(t.rows[2]?.[2]).toEqual([{ t: "text", v: "a | b" }]); // \| 是单元格里的竖线
+    expect(t.rows[0]?.[2]).toEqual([{ t: "strong", v: [{ t: "text", v: "最高" }] }]);
+  });
+
+  it("分隔行里的冒号决定对齐；列数不一致时补空或并入最后一格，不丢内容", () => {
+    const t = blocks("|a|b|\n|:-:|--:|\n|1|\n|x|y|z|")[0];
+    if (t?.t !== "table") throw new Error("not a table");
+    expect(t.align).toEqual(["center", "right"]);
+    expect(t.rows[0]?.[1]).toEqual([]);
+    expect(t.rows[1]?.[1]).toEqual([{ t: "text", v: "y | z" }]);
+  });
+
+  it("没有分隔行的竖线文字不当作表格", () => {
+    expect(blocks("A | B\n下一行").map((b) => b.t)).toEqual(["p", "p"]);
+  });
+
+  it("渲染为 table，单元格仍是纯文本，按行依次淡入", () => {
+    const { container } = render(<PlainText text={md + "\n<img src=x onerror=alert(1)>"} animate />);
+    expect(container.querySelectorAll("table th").length).toBe(3);
+    expect(container.querySelectorAll("table tbody tr").length).toBe(3);
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelector("td strong")?.textContent).toBe("最高");
+    const rowDelay = (tr: Element | undefined) =>
+      parseInt((tr?.querySelector(".aurix-unit") as HTMLElement | null)?.style.animationDelay ?? "", 10);
+    const trs = [...container.querySelectorAll("table tr")];
+    // 表头 < 第一行 < 第二行；同一行的单元格共用一个延迟
+    expect(rowDelay(trs[0])).toBeLessThan(rowDelay(trs[1]));
+    expect(rowDelay(trs[1])).toBeLessThan(rowDelay(trs[2]));
+    const sameRow = [...(trs[1]?.querySelectorAll<HTMLElement>(".aurix-unit") ?? [])].map((e) => e.style.animationDelay);
+    expect(new Set(sameRow).size).toBe(1);
+  });
+});
 
 describe("语义分块", () => {
   it("拼回去与原文的文字相同", () => {
