@@ -44,7 +44,13 @@ from aurix_common.clock import BackendSyncedClock, Clock
 from aurix_common.config import RuntimeSettings
 from aurix_common.http_guard import install_local_guards
 from aurix_common.link import LinkVerifier, WallClock
-from aurix_common.web import PAGE_CSP, install_security_headers, mount_static
+from aurix_common.web import (
+    PagePolicy,
+    chat_csp,
+    install_security_headers,
+    mount_static,
+    origin_of,
+)
 
 STATIC_DIR = Path(__file__).parent / "static"
 _API_PREFIXES = (
@@ -166,7 +172,15 @@ def create_app(
     )
     app.state.credentials = credentials
     app.state.runtime = None
-    install_security_headers(app, PAGE_CSP, no_store=False)
+    # 聊天页可以把执行器的确认应用当弹窗嵌进 iframe，所以 frame-src 只放行执行器那一个源；
+    # connect-src 仍是 'self'：聊天页的脚本依旧连不到执行器，只能"显示"它。
+    # no-cache：改完前端刷新就能看到，不用手动清缓存
+    install_security_headers(
+        app,
+        PagePolicy(chat_csp(origin_of(settings.executor_url))),
+        no_store=False,
+        cache_control="no-cache",
+    )
 
     @app.middleware("http")
     async def chat_host_only(
@@ -285,7 +299,11 @@ def create_app(
 
     @app.get("/status")
     async def status(request: Request) -> JSONResponse:
-        """银行时间与授权状态（`docs/前端设计.md` §6 缺口 #7）。不含令牌与通道密钥。"""
+        """银行时间与授权状态（`docs/前端设计.md` §6 缺口 #7）。不含令牌与通道密钥。
+
+        `vault_key_ephemeral`：本次启动用的是临时加密密钥（`.env` 没配 `REF_VAULT_KEY`），
+        重启后历史对话与断点恢复都读不出来——聊天页据此提醒用户，免得以为"历史莫名其妙没了"。
+        """
         if not _is_loopback(request):
             return JSONResponse({"code": "FORBIDDEN", "message": "只接受本机连接"}, 403)
         cred = credentials.current()
@@ -295,6 +313,7 @@ def create_app(
                 "authorized": cred is not None,
                 "grant_id": cred.grant_id if cred else None,
                 "expires_at": cred.expires_at.isoformat() if cred else None,
+                "vault_key_ephemeral": settings.ref_vault_key is None,
             }
         )
 
@@ -316,13 +335,15 @@ def create_app(
         """最近的几段对话（聊天页历史面板）：编号、时间、轮数、第一句话与能否接着聊。
 
         历史按用户保存，没有有效授权时返回空列表——宁可显示"先授权"，也不猜是谁的历史。
+        有授权时要 `get_runtime()`：运行时是"首次对话才创建"的，重启后如果还没说过话，
+        这里直接读那个空变量就会把历史报成空的（界面上看起来像历史丢了）。
         """
         if not _is_loopback(request):
             return JSONResponse({"code": "FORBIDDEN", "message": "只接受本机连接"}, 403)
         authorized = credentials.current() is not None
         items = (
-            runtime.conversations(_limit(request, _HISTORY_LIMIT, _HISTORY_LIMIT))
-            if runtime is not None and authorized
+            get_runtime().conversations(_limit(request, _HISTORY_LIMIT, _HISTORY_LIMIT))
+            if authorized
             else []
         )
         return JSONResponse({"authorized": authorized, "conversations": items})
@@ -338,10 +359,12 @@ def create_app(
             return JSONResponse({"code": "FORBIDDEN", "message": "只接受本机连接"}, 403)
         if not _SESSION_ID.fullmatch(session_id):
             return JSONResponse({"code": "REQUEST_INVALID", "message": "会话编号不合法"}, 422)
-        if runtime is None:
+        if credentials.current() is None:
+            # 未授权时不知道这是谁的历史：返回空，而不是报错（与 /sessions 一致）
             return JSONResponse({"session_id": session_id, "turns": [], "can_continue": False})
         try:
-            body = runtime.conversation_turns(
+            # 同上：运行时是懒创建的，回看历史不该要求"这一轮先聊过天"
+            body = get_runtime().conversation_turns(
                 session_id, _limit(request, _HISTORY_TURNS, _HISTORY_TURNS)
             )
         except RuntimeNotReady as e:
@@ -372,18 +395,15 @@ def create_app(
     async def audit_anchor(request: Request) -> JSONResponse:
         if not _is_loopback(request):
             return JSONResponse({"code": "FORBIDDEN", "message": "只接受本机连接"}, 403)
-        if runtime is None:
-            return JSONResponse({"code": "NOT_STARTED", "message": "还没有对话"}, 404)
-        return JSONResponse(runtime.anchor())
+        # 审计链在磁盘上，重启后照样能给出锚点：不要求"这一轮先聊过天"
+        return JSONResponse(get_runtime().anchor())
 
     @app.get("/audit/trace/{trace_id}")
     async def audit_trace(trace_id: str, request: Request) -> JSONResponse:
         """一轮对话的完整决策链路（已脱敏；引用编号不还原明文）。"""
         if not _is_loopback(request):
             return JSONResponse({"code": "FORBIDDEN", "message": "只接受本机连接"}, 403)
-        if runtime is None:
-            return JSONResponse({"records": []})
-        return JSONResponse({"records": runtime.audit.trace(trace_id)})
+        return JSONResponse({"records": get_runtime().audit.trace(trace_id)})
 
     mount_static(app, "/", STATIC_DIR)
     return app

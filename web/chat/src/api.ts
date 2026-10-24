@@ -74,6 +74,8 @@ const StatusSchema = z.object({
   authorized: z.boolean(),
   grant_id: z.string().nullable(),
   expires_at: z.string().nullable(),
+  // 本次启动用的是临时加密密钥（没有 REF_VAULT_KEY）：重启后历史与断点都读不出来
+  vault_key_ephemeral: z.boolean().default(false),
 });
 export type Status = z.infer<typeof StatusSchema>;
 

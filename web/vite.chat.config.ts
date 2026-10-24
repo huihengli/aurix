@@ -1,11 +1,13 @@
 // 聊天应用：由运行时（http://localhost:8100）提供。只连运行时，不连执行器。
+//
+// 只有这一个入口：前端产物直接构建进运行时的 `static/`，没有第二个源（不再有 Vite 开发服务器）。
+// 改代码后 `npm run watch:chat`（持续重建）或 `npm run build:chat`，再刷新浏览器即可。
 import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig } from "vite";
 
 const here = (p: string) => fileURLToPath(new URL(p, import.meta.url));
-const RUNTIME = process.env.AURIX_RUNTIME_URL ?? "http://127.0.0.1:8100";
 
 export default defineConfig({
   root: here("./chat"),
@@ -21,17 +23,5 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: false,
     chunkSizeWarningLimit: 800, // 本机服务提供，不走公网，不必为体积拆包
-  },
-  // 开发期：主机名与演示一致（localhost），只代理运行时自己的接口
-  server: {
-    host: "localhost",
-    port: 5280,
-    strictPort: true,
-    proxy: Object.fromEntries(
-      ["/chat", "/outbox", "/sessions", "/audit", "/status"].map((p) => [
-        p,
-        { target: RUNTIME, changeOrigin: true },
-      ]),
-    ),
   },
 });

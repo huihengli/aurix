@@ -212,6 +212,60 @@ def test_refs_and_ids_are_not_numbers() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "我是 KIMI，由月之暗面开发。",
+        "我的底层模型是通义千问。",
+        "我基于 GPT-4 给你建议。",
+        "我是由深度求索训练的助手。",
+    ],
+)
+def test_claiming_a_model_identity_is_flagged(reply: str) -> None:
+    """Aurix 不说自己是哪个大模型：说了就重写（§8.1）。"""
+    assert "identity_leak" in {
+        i.kind for i in check_reply(reply, Evidence(), success_allowed=False)
+    }
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "我是 Aurix，你在澜台银行的个人银行助手。",
+        "我是 Aurix，帮你查一下 DeepSeek 的订阅扣费。",
+        "底层逻辑是先看余额，再看限额。",
+        "通用大模型擅长聊天，我可以帮你查账和转账。",
+    ],
+)
+def test_talking_about_being_aurus_is_not_a_leak(reply: str) -> None:
+    assert check_reply(reply, Evidence(), success_allowed=False) == []
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "```python\ndef bubble(a):\n    return a\n```",
+        "def bubble(a):\n    return a\n",
+        "for i in range(3):\n    print(i)",
+    ],
+)
+def test_code_in_a_reply_is_flagged(reply: str) -> None:
+    """Aurix 不写代码：模型自己写出来的代码同样拦下重写。"""
+    assert "code_output" in {i.kind for i in check_reply(reply, Evidence(), success_allowed=False)}
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "我用 SQL 查了流水：SELECT * FROM transactions LIMIT 5。",
+        "帮你按金额从大到小排序好了。",
+        "转账、账单、卡片这些我都能办。",
+    ],
+)
+def test_normal_chinese_reply_is_not_code(reply: str) -> None:
+    assert check_reply(reply, Evidence(), success_allowed=False) == []
+
+
 @pytest.mark.parametrize("word", ["转账成功", "已转账", "已冻结", "已为你转", "已经转过去了"])
 def test_success_words_need_executed_node(word: str) -> None:
     issues = check_reply(f"好的，{word}。", Evidence(), success_allowed=False)

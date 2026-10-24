@@ -39,11 +39,15 @@ export type TraceItem = {
   plan: PlanView | null;
 };
 
+/** 聊天页里能打开的两个弹窗：授权接入（表单）与确认框。内容都由执行器在 iframe 里画。 */
+export type ConfirmModalMode = "authorize" | "dialog";
+
 type State = {
   sessionId: string;
   messages: Msg[];
   // awaiting：此刻有确认框在等用户；confirmed：本轮等过确认（之后进入执行）
-  pending: { text: string; startedAt: number; awaiting: boolean; confirmed: boolean } | null;
+  // autoOpened：这一轮已经自动把确认弹窗打开过一次（用户手动关掉后不再强开）
+  pending: { text: string; startedAt: number; awaiting: boolean; confirmed: boolean; autoOpened: boolean } | null;
   locked: boolean;
   status: Status | null;
   statusAt: number; // 取到状态时的本地时刻，用于在两次轮询之间推进银行时间
@@ -53,6 +57,20 @@ type State = {
   draft: string;
   consoleOpen: boolean;
   replay: { open: boolean; traceId: string | null; focusNode: string | null };
+  // 确认/授权弹窗。confirmCount 与 dialogSeen 只来自执行器发来的固定消息（数量，不含内容）；
+  // confirmFrame 表示 iframe 里的执行器有没有报"我起来了"（没报就是浏览器没连上它）
+  confirmModal: ConfirmModalMode | null;
+  confirmCount: number;
+  dialogSeen: boolean;
+  confirmFrame: "loading" | "ready";
+  // iframe 报上来的内容高度：弹窗据此长到刚好，里面就不会出现第二条滚动条
+  confirmHeight: number | null;
+  // 执行器报"一条都不剩了"：确认弹窗据此自动收起
+  confirmIdle: boolean;
+  // 等待确认的那一轮 /chat 已经返回（时间戳）：确认弹窗的第二条自动收起信号
+  confirmFinished: number | null;
+  // 用户刚在授权弹窗里提交令牌成功（时间戳）：授权弹窗据此自动收起
+  authorizeFinished: number | null;
   // 历史对话（只读回看）：后端是唯一的真相源，浏览器里不另存一份对话
   historyOpen: boolean;
   conversations: Conversation[];
@@ -64,6 +82,13 @@ type State = {
   pollPending: () => Promise<void>;
   refreshStatus: () => Promise<void>;
   toggleConsole: () => void;
+  openConfirmModal: (mode: ConfirmModalMode) => void;
+  closeConfirmModal: () => void;
+  setConfirmCount: (count: number) => void;
+  setConfirmFrame: (state: "loading" | "ready") => void;
+  setConfirmHeight: (px: number | null) => void;
+  setConfirmIdle: (idle: boolean) => void;
+  setAuthorizeFinished: () => void;
   openReplay: (traceId?: string | null) => void;
   closeReplay: () => void;
   focusNode: (node: string | null) => void;
@@ -71,6 +96,7 @@ type State = {
   hydrate: () => Promise<void>;
   refreshConversations: () => Promise<void>;
   toggleHistory: () => void;
+  closeHistory: () => void;
   newConversation: () => Promise<void>;
   openConversation: (sid: string) => Promise<void>;
 };
@@ -194,6 +220,14 @@ export const useChat = create<State>((set, get) => ({
   draft: "",
   consoleOpen: true,
   replay: { open: false, traceId: null, focusNode: null },
+  confirmModal: null,
+  confirmCount: 0,
+  dialogSeen: false,
+  confirmFrame: "loading",
+  confirmHeight: null,
+  confirmIdle: false,
+  confirmFinished: null,
+  authorizeFinished: null,
   historyOpen: false,
   conversations: [],
   conversationsError: false,
@@ -207,7 +241,7 @@ export const useChat = create<State>((set, get) => ({
     if (!text || s.pending || s.locked) return;
     set({
       messages: [...s.messages, { id: uid(), role: "user", text }],
-      pending: { text, startedAt: Date.now(), awaiting: false, confirmed: false },
+      pending: { text, startedAt: Date.now(), awaiting: false, confirmed: false, autoOpened: false },
       draft: "",
     });
     try {
@@ -241,7 +275,10 @@ export const useChat = create<State>((set, get) => ({
       const kind = err.code === "NOT_AUTHORIZED" ? "auth" : err.code === "NETWORK" ? "unreachable" : "error";
       set((st) => ({ messages: [...st.messages, { id: uid(), role: "system", kind, text: err.message }] }));
     } finally {
-      set({ pending: null });
+      // 这一轮如果在等确认，等它结束（/chat 返回）也是"确认已经处理完"的独立信号：
+      // 不依赖 iframe 那条 idle 消息，弹窗照样能自己收起
+      const confirmed = get().pending?.confirmed ?? false;
+      set(confirmed ? { pending: null, confirmFinished: Date.now() } : { pending: null });
       void get().refreshStatus();
       // 历史面板开着时顺手刷新一下（这段对话刚多了两轮）
       if (get().historyOpen) void get().refreshConversations();
@@ -267,9 +304,29 @@ export const useChat = create<State>((set, get) => ({
       const st = await api.sessionState(get().sessionId);
       set((s) =>
         s.pending
-          ? { pending: { ...s.pending, awaiting: st.awaiting_confirmation, confirmed: s.pending.confirmed || st.awaiting_confirmation } }
+          ? {
+              pending: {
+                ...s.pending,
+                awaiting: st.awaiting_confirmation,
+                confirmed: s.pending.confirmed || st.awaiting_confirmation,
+              },
+            }
           : {},
       );
+      // 确认框真的在等用户：自动把确认弹窗打开一次。之后用户自己关掉就不再强开，
+      // 聊天里那个「待你确认」入口随时可以再打开
+      const p = get().pending;
+      if (p?.awaiting && !p.autoOpened) {
+        set({
+          pending: { ...p, autoOpened: true },
+          confirmModal: "dialog",
+          dialogSeen: false,
+          confirmIdle: false,
+          confirmFinished: null,
+          authorizeFinished: null,
+          confirmCount: 0,
+        });
+      }
     } catch {
       // 查不到就当没有确认在等：宁可不提示，也不误导
     }
@@ -278,13 +335,69 @@ export const useChat = create<State>((set, get) => ({
   refreshStatus: async () => {
     try {
       const status = await api.status();
+      const was = get().status?.authorized ?? false;
+      const warned = get().status?.vault_key_ephemeral ?? false;
       set({ status, statusAt: Date.now(), statusError: false });
+      // 刚刚变成"已授权"：不管 iframe 那边有没有报消息，都算授权完成（授权弹窗据此收起）
+      if (!was && status.authorized) set({ authorizeFinished: Date.now() });
+      // 之前已授权、现在不是了：多半是运行时重启后内存里的令牌丢了（执行器的授权记录还在，
+      // 但它从不保存 Agent 令牌，没法替你重送）。直接说清楚下一步该做什么
+      if (was && !status.authorized) {
+        set((st) => ({
+          messages: [
+            ...st.messages,
+            {
+              id: uid(),
+              role: "system",
+              kind: "auth",
+              text: "运行时重启过，内存里的令牌已经丢失（执行器那边仍显示有授权）。请重新打开授权接入弹窗，粘贴同一组令牌；授权编号不用改。",
+            },
+          ],
+        }));
+      }
+      // 临时加密密钥：重启后历史对话与断点恢复都读不出来。只在第一次发现时提醒一次
+      if (status.vault_key_ephemeral && !warned) {
+        set((st) => ({
+          messages: [
+            ...st.messages,
+            {
+              id: uid(),
+              role: "system",
+              kind: "error",
+              text: "本次启动用的是临时加密密钥（.env 里没有 REF_VAULT_KEY）：一旦重启运行时，历史对话、会话快照和断点恢复都会读不出来。把 REF_VAULT_KEY 填进 .env 就能长期保留。",
+            },
+          ],
+        }));
+      }
     } catch {
       set({ statusError: true });
     }
   },
 
   toggleConsole: () => set((s) => ({ consoleOpen: !s.consoleOpen })),
+  // 弹窗里只有执行器画的内容；这里能做的只有"打开/关闭"和记下待确认的数量。
+  // 每次打开都把上一条确认留下的结论清掉，"见过确认框"只认本次弹窗会话里执行器报的数量
+  openConfirmModal: (confirmModal) =>
+    set({
+      confirmModal,
+      dialogSeen: false,
+      confirmIdle: false,
+      confirmFinished: null,
+      authorizeFinished: null,
+      confirmCount: 0,
+    }),
+  closeConfirmModal: () => set({ confirmModal: null }),
+  setConfirmCount: (count) =>
+    set((s) => ({
+      confirmCount: count,
+      dialogSeen: s.dialogSeen || count > 0,
+      // 又冒出新的确认框：把"已经空闲"的结论撤掉，免得弹窗被误关
+      confirmIdle: count > 0 ? false : s.confirmIdle,
+    })),
+  setConfirmFrame: (confirmFrame) => set({ confirmFrame }),
+  setConfirmHeight: (confirmHeight) => set({ confirmHeight }),
+  setConfirmIdle: (confirmIdle) => set({ confirmIdle }),
+  setAuthorizeFinished: () => set({ authorizeFinished: Date.now() }),
   openReplay: (traceId) =>
     set((s) => ({ replay: { open: true, traceId: traceId ?? s.traces[0]?.traceId ?? null, focusNode: null } })),
   closeReplay: () => set((s) => ({ replay: { ...s.replay, open: false } })),
@@ -326,6 +439,10 @@ export const useChat = create<State>((set, get) => ({
     if (open) void get().refreshConversations();
   },
 
+  // 只关不开：点遮罩、点关闭按钮都走这里。用"切换"的话，关门动画期间再点一下
+  // （遮罩此时还在）会把它又打开
+  closeHistory: () => set({ historyOpen: false }),
+
   newConversation: async () => {
     if (get().pending) return; // 这一轮还没回来（可能在等确认框）：先不切换
     const sid = newSessionId();
@@ -338,6 +455,9 @@ export const useChat = create<State>((set, get) => ({
       locked: false,
       draft: "",
       historyOpen: false,
+      confirmModal: null,
+      confirmCount: 0,
+      dialogSeen: false,
     });
   },
 
@@ -355,6 +475,9 @@ export const useChat = create<State>((set, get) => ({
       locked: false,
       draft: "",
       historyOpen: false,
+      confirmModal: null,
+      confirmCount: 0,
+      dialogSeen: false,
     });
     await get().hydrate();
     const h = get().conversations.find((c) => c.session_id === sid);

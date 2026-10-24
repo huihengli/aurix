@@ -142,9 +142,44 @@ class ExecutorSettings(CommonSettings):
     # 确认 UI（授权接入页、确认窗口与 /ui/* 接口）只在这个主机名下提供：必须与聊天页不同，
     # 否则 UI 会话 Cookie 会随聊天页的请求一起发出
     executor_ui_host: str = "127.0.0.1"
+    # 与运行时同名，好让同一份 .env 决定"聊天页在哪"——父页白名单由它们推出来
+    chat_host: str = "localhost"
+    runtime_port: int = 8100
+    # 允许把确认应用嵌进 iframe 的父页源（精确源，必须写 scheme://host[:port]）。
+    # 不填就按 CHAT_HOST + RUNTIME_PORT 推出聊天页那两个写法（localhost / 127.0.0.1 同端口）
+    executor_frame_ancestors: list[str] | None = None
     # 授权接入后把 Agent 令牌转交给运行时的地址（运行时的内部接口，只接受本机连接）
     runtime_url: str = "http://127.0.0.1:8100"
     # /api/exec 请求超时
     exec_timeout_seconds: float = 10.0
     # 执行器本地数据目录：确认会话（不含令牌与验证码）、审计链
     executor_data_dir: str = "var/executor"
+
+    @property
+    def frame_ancestors(self) -> list[str]:
+        """允许框定确认应用的父页源。
+
+        没显式配置时按聊天页的地址推：`CHAT_HOST` + `RUNTIME_PORT` 的两种主机写法。这样改端口
+        或改主机名不会出现"聊天页能开、弹窗却嵌不进来"的错配（前端产物里的 iframe 地址是构建时
+        写死的，白名单再写死一处就对不上了）。
+        """
+        if self.executor_frame_ancestors:
+            return list(self.executor_frame_ancestors)
+        return [
+            f"http://{self.chat_host}:{self.runtime_port}",
+            f"http://127.0.0.1:{self.runtime_port}",
+        ]
+
+    @field_validator("executor_frame_ancestors")
+    @classmethod
+    def _check_frame_ancestors(cls, v: list[str] | None) -> list[str] | None:
+        """只接受精确源：`*`、路径、`scheme:` 之类会让白名单失去意义的写法一律拒绝。"""
+        if v is None:
+            return None
+        origin = re.compile(r"^https?://[A-Za-z0-9.\-]+(:\d{1,5})?$")
+        for item in v:
+            if not origin.match(item):
+                raise ValueError(
+                    "EXECUTOR_FRAME_ANCESTORS 每一项都必须是精确源，例如 http://localhost:8100"
+                )
+        return v

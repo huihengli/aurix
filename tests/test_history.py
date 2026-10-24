@@ -134,18 +134,39 @@ def test_nothing_readable_on_disk(tmp_path: Path, clock: FixedClock) -> None:
         db.close()
 
 
-def test_unreadable_records_are_skipped(tmp_path: Path, clock: FixedClock) -> None:
+def test_unreadable_conversations_are_pruned(tmp_path: Path, clock: FixedClock) -> None:
+    """整段都解不开（例如换了 REF_VAULT_KEY、旧钥匙已经没了）：不崩，但清掉这种空壳。
+
+    否则界面上会出现"有轮数、标题空白、点开没内容"的对话，看起来像历史坏了。
+    """
     first = make(tmp_path, clock)
     first.append(session_id="web_1", user_id=USER, user="上一把钥匙写的", assistant="好")
+    first.append(session_id="web_2", user_id=USER, user="上一把钥匙写的二", assistant="好")
     first.close()
-    # 换了钥匙（例如这次启动用的是新的临时密钥）：历史读不出来，但不能把接口打挂
-    second = make(tmp_path, clock)
+    second = make(tmp_path, clock)  # 换了钥匙
     try:
         assert second.turns("web_1", USER) == []
-        convs = second.conversations(USER)
-        assert len(convs) == 1 and convs[0]["summary"] == ""
+        assert second.conversations(USER) == []
+        assert second.count("web_1", USER) == 0
     finally:
         second.close()
+
+
+def test_partially_damaged_conversation_is_kept(tmp_path: Path, clock: FixedClock) -> None:
+    """只有个别轮次损坏的对话要留下：不能因为一行坏数据就把整段历史删掉。"""
+    store = make(tmp_path, clock)
+    try:
+        turn(store)  # 第一轮正常，能解出摘要
+        store._db.execute(
+            "INSERT INTO turn_record (base_id, user_id, at, blob) VALUES (?, ?, ?, ?)",
+            ("web_1", USER, clock.now().isoformat(), b"not-a-fernet-blob"),
+        )
+        store._db.commit()
+        convs = store.conversations(USER)
+        assert len(convs) == 1 and convs[0]["summary"] == "给李四转 200 元"
+        assert len(store.turns("web_1", USER)) == 1  # 坏的那行被跳过
+    finally:
+        store.close()
 
 
 # ---------------- 生命周期 ----------------

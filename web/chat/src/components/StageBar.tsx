@@ -1,12 +1,11 @@
 // 阶段条（docs/前端设计.md §7.3）。
 // 阶段事件（SSE，缺口 #1）尚未提供：处理中每秒问一次运行时"是否有确认在等你"
-// （GET /sessions/{id}/state，只有类型），只有真的在等确认时才显示确认阶段与"打开确认窗口"，
-// 不需要确认的轮次不出现这个提示。提示只给链接，不带金额、对方、nonce。
+// （GET /sessions/{id}/state，只有类型），只有真的在等确认时才显示确认阶段与「待你确认」入口。
+// 入口只打开弹窗，不带金额、对方、nonce——那些内容只有执行器的确认框里才有。
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect } from "react";
 import { duration } from "@shared/format";
 import { spring } from "@shared/motion";
-import { EXECUTOR_URL } from "../api";
 import { useChat } from "../store";
 import { useNow } from "../useNow";
 
@@ -17,6 +16,7 @@ type Stage = { key: string; label: string; state: "done" | "active" | "todo" };
 export function StageBar() {
   const pending = useChat((s) => s.pending);
   const pollPending = useChat((s) => s.pollPending);
+  const openConfirmModal = useChat((s) => s.openConfirmModal);
   const now = useNow(500);
   const active = !!pending;
 
@@ -80,16 +80,15 @@ export function StageBar() {
             <div className="grid size-9 shrink-0 place-items-center rounded-full bg-yellow/15 text-yellow">!</div>
             <div className="flex-1 text-[13px] leading-relaxed text-ink-2">
               <div className="font-medium text-ink">有一个操作在等你确认</div>
-              请在独立的确认窗口里核对并确认或拒绝；聊天页里没有确认按钮。
+              请在确认弹窗里核对并确认或拒绝；聊天里没有确认按钮，也收不到验证码。
             </div>
-            <a
-              href={EXECUTOR_URL}
-              target="aurix-confirm"
-              rel="noopener noreferrer"
+            <button
+              type="button"
+              onClick={() => openConfirmModal("dialog")}
               className="shrink-0 rounded-lg bg-ink px-3.5 py-2 text-[13px] font-medium text-white hover:bg-ink/85"
             >
-              打开确认窗口
-            </a>
+              打开确认弹窗
+            </button>
           </motion.div>
         )}
       </AnimatePresence>

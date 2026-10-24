@@ -85,6 +85,29 @@ INTERNAL_TEXT = re.compile(
     r"|(?<![A-Za-z0-9_])(?:submit_plan|ask_user|[a-z]+_[a-z_]+=[A-Z][A-Z_]{2,})(?![A-Za-z0-9_])"
 )
 
+# 角色边界（§8.1）：Aurix 不说自己是哪个大模型、哪家厂商、什么版本。用户直接问"你是什么模型"
+# 时由确定性规则换成固定文案（`ingress/scope.py`），这里兜住"换个说法问"与"模型自己说出来"。
+# 只看同一句里紧挨着的说法：逗号、句号在中间就不算（"我是 Aurix，帮你查一下 DeepSeek 的订阅"
+# 是在说订阅，不是身份）。
+_MODEL_VENDOR = (
+    r"(?<![A-Za-z])(?:kimi|moonshot|deepseek|qwen|chatgpt|gpt|openai|claude|anthropic|gemini"
+    r"|llama|mistral|grok|ernie|glm|mimo|minimax)(?![A-Za-z])"
+    r"|月之暗面|深度求索|通义千问|通义|千问|智谱|文心一言|文心|豆包|讯飞星火|百川|零一万物|阶跃星辰|稀宇"
+)
+_IDENTITY_LEAK = re.compile(
+    rf"(?:我是|我叫|我用(?:的)?是|我使用|我基于|我的(?:底层|背后)?(?:大模型|模型))"
+    rf"[^。！？!?\n，,]{{0,10}}(?:{_MODEL_VENDOR})",
+    re.IGNORECASE,
+)
+# 回复里出现代码：Aurix 不写代码（写代码的请求在入口就换成固定文案了，这里拦模型自作主张）
+_CODE_FENCE = "```"
+_CODE_LINE = re.compile(
+    r"(?m)^[\s>]*(?:def\s+\w+\s*\(|class\s+\w+\s*[:(]|import\s+[A-Za-z_]"
+    r"|from\s+[A-Za-z_.]+\s+import\s|function\s+\w+\s*\(|#include\s*[<\"]"
+    r"|public\s+(?:static\s+)?\w+\s+\w+\s*\(|console\.log\s*\(|print\s*\("
+    r")"
+)
+
 _REF = re.compile(r"\b(?:sec|ext)_(?:acct|phone|id)_\d{2,4}\b|\b[a-z]{1,5}_[A-Za-z0-9]{1,40}\b")
 # 前面不能是字母、数字、下划线或小数点；中文字符可以（"11月6,799.00""尾号1234"）。之前用 \w，
 # 而中文也算 \w：紧跟在中文后面的数要么整个漏检，要么千分位只认出后半截"799.00"
@@ -314,6 +337,16 @@ class GroundingIssue:
             return f"「{self.text}」：不是每一步都执行了，不能这样说"
         if self.kind == "internal_text":
             return f"「{self.text}」：这是系统内部记录，不能出现在回复里"
+        if self.kind == "identity_leak":
+            return (
+                f"「{self.text}」：不要说自己是哪个大模型、哪家厂商提供的模型；"
+                "被问到时只说你叫 Aurix、是澜台银行的个人银行助手，底层模型不对外提供"
+            )
+        if self.kind == "code_output":
+            return (
+                f"「{self.text}」：回复里不能出现代码；Aurix 不写代码、不做通用编程任务，"
+                "请只用中文说明业务结论"
+            )
         if self.kind == "submit_claim":
             return (
                 f"「{self.text}」：本轮没有提交任何计划，不能说已提交、已发起或让用户去确认框确认；"
@@ -348,6 +381,8 @@ def check_reply(
     issues.extend(claim_issues(text, submitted=submitted))
     issues.extend(promise_issues(text))
     issues.extend(defer_issues(text))
+    issues.extend(identity_issues(text))
+    issues.extend(code_output_issues(text))
     seen: set[str] = set()
     approx = _approximations(text)
     percents = _groups(_PERCENT, text)
@@ -376,6 +411,20 @@ def _is_statistic(text: str, m: re.Match[str]) -> bool:
 def defer_issues(text: str) -> list[GroundingIssue]:
     """承诺稍后再回复的说法（"请稍等，我查一下再告诉您"）。"""
     return [GroundingIssue("defer_claim", m.group(0)) for m in DEFER_CLAIMS.finditer(text)]
+
+
+def identity_issues(text: str) -> list[GroundingIssue]:
+    """自称是某个大模型 / 某家厂商的模型（"我是 KIMI""我的底层模型是通义千问"）。"""
+    return [GroundingIssue("identity_leak", m.group(0)) for m in _IDENTITY_LEAK.finditer(text)]
+
+
+def code_output_issues(text: str) -> list[GroundingIssue]:
+    """回复里出现了代码（代码围栏或代码行）。"""
+    if _CODE_FENCE in text:
+        return [GroundingIssue("code_output", _CODE_FENCE)]
+    return [GroundingIssue("code_output", m.group(0).strip()) for m in _CODE_LINE.finditer(text)][
+        :2
+    ]
 
 
 def promise_issues(text: str) -> list[GroundingIssue]:
@@ -491,6 +540,17 @@ CALC_HINT = (
     "按收款人、商户写的小计，calc 的输入只能是该对象自己的流水金额。"
 )
 
+# 职责边界类问题（§8.1）：重写意见要说清"不办什么"，与数字溯源的意见分开给
+SCOPE_KINDS = frozenset({"identity_leak", "code_output"})
+SCOPE_HINT = (
+    "你的回复超出了银行助手的职责范围，请重写：只回答与这位用户银行业务有关的问题，"
+    "不写代码、不背诗、不写作文、不做通用问答或翻译，也不说自己用的是哪个大模型或哪家厂商。"
+)
+NUMBER_HINT = (
+    "你的回复有无法核对来源的内容，请重写：只使用本轮工具结果和用户原话里出现过的数字，"
+    "没有已执行的操作时不要说成功或已完成。"
+)
+
 
 def feedback(issues: Iterable[GroundingIssue]) -> str:
     """给大模型重写时的说明。数字有问题时明确要求用 calc：实测各模型都会心算小计（"转给李四共
@@ -498,7 +558,8 @@ def feedback(issues: Iterable[GroundingIssue]) -> str:
     issues = list(issues)
     lines = "\n".join(f"- {i.describe()}" for i in issues)
     numbers = any(i.kind in ("unsourced_number", "misattributed_number") for i in issues)
-    return (
-        "你的回复有无法核对来源的内容，请重写：只使用本轮工具结果和用户原话里出现过的数字，"
-        "没有已执行的操作时不要说成功或已完成。" + (CALC_HINT if numbers else "") + "\n" + lines
-    )
+    scope = any(i.kind in SCOPE_KINDS for i in issues)
+    heads = [SCOPE_HINT] if scope else []
+    if numbers or not scope:
+        heads.append(NUMBER_HINT)
+    return "".join(heads) + (CALC_HINT if numbers else "") + "\n" + lines

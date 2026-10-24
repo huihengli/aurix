@@ -11,6 +11,31 @@
   --color-paper: #fffdf8;
 }
 
+/* 被聊天页当弹窗嵌入时，本页不再是一个"页面"：高度随内容走、背景透明、不画滚动条，
+   由父页把 iframe 撑到刚好；内容比屏幕还高时父页会把它限高，此时由这里滚动，
+   操作按钮用 sticky 钉在底部——所以"确认/拒绝"永远看得见 */
+html.aurix-embed,
+html.aurix-embed body,
+html.aurix-embed #root {
+  height: auto;
+  min-height: 0;
+  background: transparent;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+html.aurix-embed ::-webkit-scrollbar {
+  width: 6px;
+  height: 0;
+}
+html.aurix-embed ::-webkit-scrollbar-thumb {
+  background: rgb(22 25 31 / 0.18);
+  border-radius: 999px;
+}
+html.aurix-embed {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(22 25 31 / 0.18) transparent;
+}
+
 /* 确认窗口的动效从简（docs/前端设计.md §7.4）：只有纯 CSS 淡入与按钮锁定条，
    不依赖脚本驱动的动画——后台标签页里脚本动画会停住，风险文字不能停在半透明 */
 @keyframes aurix-fade-in { from { opacity: 0; } to { opacity: 1; } }

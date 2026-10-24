@@ -4,8 +4,8 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev:chat": "vite --config vite.chat.config.ts",
-    "dev:confirm": "vite --config vite.confirm.config.ts",
+    "watch:chat": "vite build --config vite.chat.config.ts --watch",
+    "watch:confirm": "vite build --config vite.confirm.config.ts --watch",
     "build": "npm run build:chat && npm run build:confirm",
     "build:chat": "vite build --config vite.chat.config.ts",
     "build:confirm": "vite build --config vite.confirm.config.ts",

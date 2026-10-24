@@ -1,12 +1,15 @@
 // 聊天页（运行时源 http://localhost:8100）：左场景入口、中对话、右安全控制台，顶栏状态。
 // 历史对话从运行时取（刷新页面后这段对话还在），抽屉叠在上面，不占三栏的宽度。
+// 授权接入与确认框是页面内的弹窗，但内容由执行器在 iframe 里画（见 components/ConfirmModal）。
 import { useEffect } from "react";
 import { AuditReplay } from "./components/AuditReplay";
+import { ConfirmModal } from "./components/ConfirmModal";
 import { Conversation } from "./components/Conversation";
 import { HistoryPanel } from "./components/HistoryPanel";
 import { Scenarios } from "./components/Scenarios";
 import { SecurityConsole } from "./components/SecurityConsole";
 import { TopBar } from "./components/TopBar";
+import { readConfirmMessage } from "./iframeMessages";
 import { useChat } from "./store";
 
 const STATUS_EVERY_MS = 10_000;
@@ -17,6 +20,13 @@ export function App() {
   const pollOutbox = useChat((s) => s.pollOutbox);
   const hydrate = useChat((s) => s.hydrate);
   const authorized = useChat((s) => s.status?.authorized ?? false);
+  const confirmModal = useChat((s) => s.confirmModal);
+  const closeConfirmModal = useChat((s) => s.closeConfirmModal);
+  const setConfirmCount = useChat((s) => s.setConfirmCount);
+  const setConfirmFrame = useChat((s) => s.setConfirmFrame);
+  const setConfirmHeight = useChat((s) => s.setConfirmHeight);
+  const setConfirmIdle = useChat((s) => s.setConfirmIdle);
+  const setAuthorizeFinished = useChat((s) => s.setAuthorizeFinished);
 
   useEffect(() => {
     void refreshStatus();
@@ -31,6 +41,25 @@ export function App() {
       document.removeEventListener("visibilitychange", onVis);
     };
   }, [refreshStatus, pollOutbox]);
+
+  // 弹窗里的执行器只发几件固定的事：已加载、授权完成、只剩几个待确认、内容高度。来源必须是
+  // 嵌的那个执行器源，别的页面的消息一律不认；消息里本来也没有金额、对方与 nonce
+  useEffect(() => {
+    const onMessage = (e: MessageEvent) => {
+      const msg = readConfirmMessage(e.origin, e.data);
+      if (!msg) return;
+      if (msg.kind === "ready") setConfirmFrame("ready");
+      else if (msg.kind === "authorized") {
+        void refreshStatus();
+        // 用户刚在这一下里提交了令牌：授权弹窗给几秒看结果，然后自己收起
+        if (msg.fresh) setAuthorizeFinished();
+      } else if (msg.kind === "idle") setConfirmIdle(true);
+      else if (msg.kind === "height") setConfirmHeight(msg.px);
+      else setConfirmCount(msg.count);
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [refreshStatus, setConfirmCount, setConfirmFrame, setConfirmHeight, setConfirmIdle, setAuthorizeFinished]);
 
   // 完成授权接入后把这一段对话补回来（没有授权时读不到历史，先显示空白输入页）
   useEffect(() => {
@@ -47,6 +76,7 @@ export function App() {
       </div>
       <AuditReplay />
       <HistoryPanel />
+      {confirmModal && <ConfirmModal mode={confirmModal} onClose={closeConfirmModal} />}
     </div>
   );
 }

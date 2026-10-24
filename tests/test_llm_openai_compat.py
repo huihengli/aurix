@@ -225,6 +225,29 @@ async def test_errors_become_llm_error(response: httpx.Response) -> None:
     assert e.value.__cause__ is None
 
 
+@pytest.mark.parametrize(
+    ("body", "want"),
+    [
+        # 阿里云 MaaS 的平铺结构（未开通的产品就是这样回 400）：别退化成 "HTTP 400: None"
+        (
+            {"code": "InvalidParameter", "message": "The product is not activated"},
+            "InvalidParameter: The product is not activated",
+        ),
+        # 少了 message 的平铺结构、结构完全看不懂，都退回原文，不留空
+        ({"code": "BadRequest"}, "BadRequest"),
+        ({"unexpected": 1}, "unexpected"),
+    ],
+)
+async def test_error_message_falls_back_to_flat_body(body: dict[str, Any], want: str) -> None:
+    resp = httpx.Response(400, json=body)
+    with pytest.raises(LLMError) as e:
+        await client(lambda req: resp).complete(
+            LLMRequest(messages=[Message(role="user", content="hi")])
+        )
+    message = str(e.value)
+    assert message.startswith("大模型返回 HTTP 400: ") and want in message
+
+
 async def test_network_error() -> None:
     def handler(req: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("refused")

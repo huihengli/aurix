@@ -1,5 +1,4 @@
 import { bankClock, duration } from "@shared/format";
-import { EXECUTOR_URL } from "../api";
 import { bankNow, useChat } from "../store";
 import { useNow } from "../useNow";
 
@@ -17,6 +16,7 @@ export function TopBar() {
     historyOpen,
     toggleHistory,
     newConversation,
+    openConfirmModal,
   } = useChat();
   const now = useNow();
   const bank = bankNow(status, statusAt, now);
@@ -49,15 +49,14 @@ export function TopBar() {
             已授权{left != null && left > 0 ? ` · 剩余 ${duration(left)}` : ""}
           </span>
         ) : (
-          <a
-            href={EXECUTOR_URL}
-            target="_blank"
-            rel="noopener noreferrer"
+          <button
+            type="button"
+            onClick={() => openConfirmModal("authorize")}
             className="flex items-center gap-1.5 rounded-lg bg-yellow-soft px-3 py-1.5 text-[12px] text-yellow hover:underline"
           >
             <span className="size-1.5 rounded-full bg-yellow" />
             未授权 · 去授权接入页
-          </a>
+          </button>
         )}
       </div>
 

@@ -38,7 +38,7 @@
 ## 3. 架构速览
 
 ```
-用户消息 → ingress（规范化 · 敏感号码换成引用 · 注入/反诈检测）
+用户消息 → ingress（规范化 · 敏感号码换成引用 · 注入/反诈检测 · 角色边界）
         → router → agent_loop（LLM，只能调只读工具 + ask_user / submit_plan / reply / calc）
         → plan_check（校验 · 分级 · 日累计 · 重试禁令）→ plan_preview
         → plan_executor（确定性，无 LLM；按需 prepare → 确认执行器）
@@ -122,6 +122,10 @@
 - 账本只能由计划执行器在用户确认后修改，大模型没有直接写账本的工具。
 - 对用户如实说明边界：Aurix 管得住自己发起的扣款，管不住刷卡和代扣，只能监控并提醒。详见 `docs/Agent详细设计.md` §17。
 
+### 4.11 只做当前用户的银行业务
+- 写代码、背古诗、作文、作业、整段翻译、与银行无关的通用问答一律不办；被问到自己用的模型/厂商/版本时只说自己是 Aurix。判定在确定性代码里（`ingress/scope.py`），命中时**这一轮不调大模型**，直接用固定文案（`OUT_OF_SCOPE_TEXT` / `IDENTITY_TEXT`）；模型自己越界写代码或说"我是 KIMI"由 `compose/grounding.py` 的 `code_output` / `identity_leak` 拦下重写。
+- 越权判定只决定这一轮答什么，不撤销任何加严结论（注入提醒、熔断、反诈挂起照常）。规则要刻意窄：正常业务里的"写一段备注""按金额排序""帮我写个 SQL 查流水""取消 DeepSeek 会员订阅"不能被误拦。详见 `docs/Agent详细设计.md` §8.1。
+
 ---
 
 ## 5. 开发环境
@@ -146,11 +150,13 @@ cp .env.example .env                               # 填写 LLM_BASE_URL / LLM_A
 | `.venv/Scripts/python -m aurix_agent` | 启动运行时（默认 127.0.0.1:8100） |
 | `.venv/Scripts/python -m aurix_executor` | 启动确认执行器（默认 127.0.0.1:8200） |
 | `./scripts/build_web.ps1 [-Check]` | 构建前端（聊天页 → 运行时 `static/`，确认应用 → 执行器 `static/`）；`-Check` 先跑 tsc 与 Vitest |
-| `cd web; npm run dev:chat` / `npm run dev:confirm` | 前端开发服务器（`localhost:5280` / `127.0.0.1:5174`，各自只代理自己的服务） |
+| `cd web; npm run watch:chat` / `npm run watch:confirm` | 改前端时用：`vite build --watch` 持续重建到两个服务的 `static/`，刷新浏览器即可（没有独立开发服务器，见下） |
 
 依赖服务：澜台模拟银行默认在 `http://localhost:8001`（`BANK_BASE_URL`）。
 
 前端：聊天页 `http://localhost:8100/`，确认窗口 `http://127.0.0.1:8200/`。两个主机名必须不同（`CHAT_HOST` / `EXECUTOR_UI_HOST`），见 `docs/前端设计.md` §3.2；Node 依赖在 `web/`，锁文件入库，`node_modules/` 与构建产物不入库。
+
+**前端只有一个入口**：产物直接构建进各自服务的 `static/`，由服务自己提供，**没有独立的 Vite 开发服务器**。这样开发时与演示时是同源、同 CSP、同 `frame-ancestors`，不会出现"开发能开、演示嵌不进来"的错配（`docs/前端设计.md` §3.2）。改代码用 `npm run watch:chat` / `watch:confirm` 持续重建，刷新浏览器即可。
 
 配置项见 `.env.example`。`.env` 不入库，里面有 LLM 密钥。
 
