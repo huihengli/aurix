@@ -96,6 +96,7 @@ type State = {
   hydrate: () => Promise<void>;
   refreshConversations: () => Promise<void>;
   toggleHistory: () => void;
+  closeHistory: () => void;
   newConversation: () => Promise<void>;
   openConversation: (sid: string) => Promise<void>;
 };
@@ -435,6 +436,10 @@ export const useChat = create<State>((set, get) => ({
     set({ historyOpen: open });
     if (open) void get().refreshConversations();
   },
+
+  // 只关不开：点遮罩、点关闭按钮都走这里。用"切换"的话，关门动画期间再点一下
+  // （遮罩此时还在）会把它又打开
+  closeHistory: () => set({ historyOpen: false }),
 
   newConversation: async () => {
     if (get().pending) return; // 这一轮还没回来（可能在等确认框）：先不切换

@@ -55,7 +55,7 @@ function Item({ id, summary, at, turns, current, canContinue, disabled, onPick }
 
 export function HistoryPanel() {
   const open = useChat((s) => s.historyOpen);
-  const toggleHistory = useChat((s) => s.toggleHistory);
+  const closeHistory = useChat((s) => s.closeHistory);
   const conversations = useChat((s) => s.conversations);
   const error = useChat((s) => s.conversationsError);
   const sessionId = useChat((s) => s.sessionId);
@@ -65,26 +65,29 @@ export function HistoryPanel() {
   const newConversation = useChat((s) => s.newConversation);
   const openConfirmModal = useChat((s) => s.openConfirmModal);
 
+  // AnimatePresence 只认带 key 的单个 motion 子元素。用 Fragment 包遮罩和抽屉时，
+  // 退场动画永远不会结束：关掉之后这套节点一直留在页面上，而遮罩是 fixed inset-0，
+  // 于是页面上任何一次点击都落在遮罩上——看起来就是"点哪儿都会打开历史对话"。
   return (
     <AnimatePresence>
       {open && (
-        <>
-          <motion.div
-            key="backdrop"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.18, ease: ease.out }}
-            onClick={toggleHistory}
-            className="fixed inset-0 z-30 bg-ink/20"
-          />
+        <motion.div
+          key="history"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: 0.16, ease: ease.out }}
+          className="fixed inset-0 z-30 bg-ink/20"
+          // 只有点在自己身上（抽屉外面）才关，而且只关不开：关门动画期间再点几下也还是关
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeHistory();
+          }}
+        >
           <motion.aside
-            key="panel"
-            initial={{ x: -360 }}
+            initial={{ x: -340 }}
             animate={{ x: 0 }}
-            exit={{ x: -360 }}
             transition={spring.soft}
-            className="fixed inset-y-0 left-0 z-40 flex w-[340px] flex-col border-r border-line bg-surface shadow-pop"
+            className="flex h-full w-[340px] flex-col border-r border-line bg-surface shadow-pop"
           >
             <div className="flex items-center gap-2 border-b border-line px-4 py-3">
               <div className="min-w-0 flex-1">
@@ -101,7 +104,7 @@ export function HistoryPanel() {
               </button>
               <button
                 type="button"
-                onClick={toggleHistory}
+                onClick={closeHistory}
                 className="rounded-lg px-2 py-1.5 text-[13px] text-ink-3 hover:bg-canvas"
                 aria-label="关闭"
               >
@@ -121,7 +124,7 @@ export function HistoryPanel() {
                   <button
                     type="button"
                     onClick={() => {
-                      toggleHistory();
+                      closeHistory();
                       openConfirmModal("authorize");
                     }}
                     className="ml-1 underline underline-offset-2"
@@ -155,7 +158,7 @@ export function HistoryPanel() {
               超过 24 小时的对话只能回看：接着聊等于开始一段新对话。
             </div>
           </motion.aside>
-        </>
+        </motion.div>
       )}
     </AnimatePresence>
   );
