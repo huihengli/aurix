@@ -109,6 +109,7 @@ class Reply:
     options: list[str] = field(default_factory=list)
     notices: list[str] = field(default_factory=list)
     plan: dict[str, Any] | None = None
+    plan_view: dict[str, Any] | None = None  # 计划预览（PlanRun.view），前端画 DAG 用
     anchor: dict[str, Any] | None = None
 
 
@@ -466,6 +467,7 @@ class Session:
                 plan=_history_plan(run, answer),
             )
             reply.plan = run.report()
+            reply.plan_view = run.view()
             reply.anchor = self.witness.anchor() if self.witness is not None else None
             if reply.anchor and reply.anchor.get("checkpoint_hash"):
                 reply.text += "\n" + _anchor_line(reply.anchor)

@@ -5,7 +5,9 @@
 - 对话接口（渠道无关的统一消息接口）：`POST /chat`、主动消息 `GET /sessions/{id}/outbox`
   （计划经事件同步推进的结果）与用户级 `GET /outbox`（提醒、异常、预留缺口）；
 - 审计回放的只读接口：`GET /audit/anchor`（外部锚定：执行器公钥指纹与最新检查点）、
-  `GET /audit/trace/{trace_id}`（按 trace 回放一轮的决策链路）。
+  `GET /audit/trace/{trace_id}`（按 trace 回放一轮的决策链路）；
+- 状态 `GET /status`（银行时间、授权有效期），聊天页顶栏与安全控制台用；
+- 聊天页静态文件（`static/`，由 `web/chat` 构建），只在 `CHAT_HOST`（默认 `localhost`）下提供。
 确认框不在这里：确认只能在执行器的确认 UI 里由用户本人完成。
 """
 
@@ -15,13 +17,13 @@ import asyncio
 import contextlib
 import ipaddress
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from aurix_agent.bank import BankClient, BankError
@@ -37,6 +39,10 @@ from aurix_common.clock import BackendSyncedClock, Clock
 from aurix_common.config import RuntimeSettings
 from aurix_common.http_guard import install_local_guards
 from aurix_common.link import LinkVerifier, WallClock
+from aurix_common.web import PAGE_CSP, install_security_headers, mount_static
+
+STATIC_DIR = Path(__file__).parent / "static"
+_API_PREFIXES = ("/chat", "/outbox", "/sessions/", "/audit/", "/status", "/internal/", "/healthz")
 
 
 class CredentialHandoff(BaseModel):
@@ -130,6 +136,23 @@ def create_app(
     )
     app.state.credentials = credentials
     app.state.runtime = None
+    install_security_headers(app, PAGE_CSP, no_store=False)
+
+    @app.middleware("http")
+    async def chat_host_only(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        """聊天页只在 CHAT_HOST 下打开：若用确认页的主机名（127.0.0.1）打开，两者就同站了，
+        确认页的 SameSite Cookie 会随聊天页的请求发出。
+        接口不受影响（执行器、命令行用 127.0.0.1）。"""
+        path = request.url.path
+        page = request.method == "GET" and not path.startswith(_API_PREFIXES)
+        if page and request.url.hostname != settings.chat_host:
+            return RedirectResponse(
+                str(request.url.replace(hostname=settings.chat_host)), status_code=307
+            )
+        return await call_next(request)
+
     install_local_guards(app, settings.runtime_allowed_hosts)
     link_key = settings.internal_link_key
     verifier = LinkVerifier(link_key, wall=wall) if link_key is not None else None
@@ -225,7 +248,23 @@ def create_app(
                 "options": reply.options,
                 "notices": reply.notices,
                 "plan": reply.plan,
+                "plan_view": reply.plan_view,
                 "anchor": reply.anchor,
+            }
+        )
+
+    @app.get("/status")
+    async def status(request: Request) -> JSONResponse:
+        """银行时间与授权状态（`docs/前端设计.md` §6 缺口 #7）。不含令牌与通道密钥。"""
+        if not _is_loopback(request):
+            return JSONResponse({"code": "FORBIDDEN", "message": "只接受本机连接"}, 403)
+        cred = credentials.current()
+        return JSONResponse(
+            {
+                "bank_time": clk.now().isoformat(),
+                "authorized": cred is not None,
+                "grant_id": cred.grant_id if cred else None,
+                "expires_at": cred.expires_at.isoformat() if cred else None,
             }
         )
 
@@ -266,4 +305,5 @@ def create_app(
             return JSONResponse({"records": []})
         return JSONResponse({"records": runtime.audit.trace(trace_id)})
 
+    mount_static(app, "/", STATIC_DIR)
     return app

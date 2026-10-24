@@ -7,6 +7,8 @@
   核销放行凭证，不能操作确认框。
 - **确认 UI 通道**（`/ui/*`）：授权接入页签发的 UI 会话（Cookie `aurix_ui` 或请求头
   `X-Aurix-UI-Session`），只有它能看确认框、提交用户的点击和验证码。运行时拿不到 UI 会话。
+  确认应用（授权接入页 + 确认窗口）的静态文件挂在 `/ui/app/`，根地址重定向过去；
+  整个 UI 通道只认 `EXECUTOR_UI_HOST` 这个主机名，与聊天页（`localhost`）分属不同的站。
 
 服务只应绑定在本机（默认 127.0.0.1）。
 """
@@ -17,18 +19,19 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any, Literal
 
 import httpx
-from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from aurix_common.clock import BackendSyncedClock, Clock
 from aurix_common.config import ExecutorSettings
 from aurix_common.http_guard import install_local_guards
+from aurix_common.web import PAGE_CSP, install_security_headers, mount_static
 from aurix_executor.approvals import (
     AgentConfirmation,
     AgentConfirmationManager,
@@ -64,6 +67,8 @@ log = logging.getLogger(__name__)
 UI_COOKIE = "aurix_ui"
 UI_HEADER = "x-aurix-ui-session"
 MAX_WAIT_SECONDS = 60.0
+STATIC_DIR = Path(__file__).parent / "static"
+UI_APP_PATH = "/ui/app"
 SWEEP_INTERVAL_SECONDS = 1.0
 
 
@@ -199,6 +204,23 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.executor = state
+    install_security_headers(app, PAGE_CSP, no_store=True)
+    ui_host = settings.executor_ui_host
+
+    @app.middleware("http")
+    async def ui_host_only(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        """UI 通道只在 EXECUTOR_UI_HOST 下提供：Cookie 按主机名区分，换成聊天页的主机名就等于
+        让 UI 会话随聊天页的请求发出。页面重定向过去，接口直接拒绝。"""
+        path = request.url.path
+        if (path == "/" or path.startswith("/ui/")) and request.url.hostname != ui_host:
+            if request.method == "GET" and not path.startswith("/ui/dialogs"):
+                target = request.url.replace(hostname=ui_host)
+                return RedirectResponse(str(target), status_code=307)
+            return _error(421, "UI_HOST_INVALID", "请在确认执行器的地址下打开确认窗口")
+        return await call_next(request)
+
     install_local_guards(app, settings.executor_allowed_hosts)
 
     def runtime_binding(request: Request) -> Binding | None:
@@ -348,9 +370,30 @@ def create_app(
 
     # ---------------- 确认 UI 通道 ----------------
 
-    @app.get("/ui/authorize", response_class=HTMLResponse)
-    async def authorize_page() -> str:
-        return AUTHORIZE_PAGE
+    @app.get("/")
+    async def root() -> RedirectResponse:
+        """聊天页只链接到这里：它的源码里不出现 /ui/ 路径。"""
+        return RedirectResponse(UI_APP_PATH + "/", status_code=307)
+
+    @app.get("/ui/authorize")
+    async def authorize_page() -> RedirectResponse:
+        return RedirectResponse(UI_APP_PATH + "/#/authorize", status_code=307)
+
+    @app.get("/ui/session")
+    async def ui_session(request: Request) -> JSONResponse:
+        """确认应用的探测：这个浏览器是否已完成授权接入。不返回任何凭据。"""
+        user = ui_user(request)
+        binding = state.vault.usable_binding_for_user(user) if user is not None else None
+        if binding is None:
+            return JSONResponse({"authorized": False})
+        return JSONResponse(
+            {
+                "authorized": True,
+                "grant_id": binding.grant_id,
+                "expires_at": binding.expires_at.isoformat(),
+                "audit_key_id": state.audit.key_id,
+            }
+        )
 
     @app.post("/ui/authorize")
     async def authorize(request: Request) -> JSONResponse:
@@ -447,6 +490,7 @@ def create_app(
         await state.bank.drain()
         return JSONResponse(d.model_dump(mode="json"))
 
+    mount_static(app, UI_APP_PATH, STATIC_DIR)
     return app
 
 
@@ -458,33 +502,3 @@ async def _sweeper(state: ExecutorState, interval: float) -> None:
             state.agent.sweep()
         except Exception:  # 定时器不能因单次异常停掉
             log.exception("确认到期检查失败")
-
-
-AUTHORIZE_PAGE = """<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>Aurix 授权接入</title>
-<style>body{font-family:system-ui,sans-serif;max-width:560px;margin:40px auto;padding:0 16px}
-label{display:block;margin-top:14px}input{width:100%;padding:8px;box-sizing:border-box}
-button{margin-top:18px;padding:8px 20px}#msg{margin-top:16px;white-space:pre-wrap}</style></head>
-<body><h2>Aurix 授权接入</h2>
-<p>请把澜台“助手授权”页签发的两枚令牌和授权编号粘贴到这里。令牌不要发到聊天里。
-执行器令牌只保存在确认执行器的内存中；Agent 令牌会转交给 Aurix 运行时。</p>
-<form id="f"><label>授权编号（grt_…）<input name="grant_id" autocomplete="off" required></label>
-<label>Agent 令牌（lt_a_…）
-<input name="agent_token" type="password" autocomplete="off" required></label>
-<label>执行器令牌（lt_x_…）<input name="executor_token" type="password" autocomplete="off" required>
-</label><button type="submit">完成授权</button></form><div id="msg"></div>
-<script>
-document.getElementById("f").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const data = Object.fromEntries(new FormData(e.target).entries());
-  const r = await fetch("/ui/authorize", {method: "POST",
-    headers: {"Content-Type": "application/json"}, body: JSON.stringify(data)});
-  const j = await r.json();
-  e.target.reset();
-  document.getElementById("msg").textContent = j.ok
-    ? "授权成功，有效期至 " + j.expires_at + "。确认框会出现在这个浏览器里。"
-    : "授权失败：" + j.message;
-});
-</script></body></html>
-"""

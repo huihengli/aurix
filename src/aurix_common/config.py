@@ -70,6 +70,9 @@ class RuntimeSettings(CommonSettings):
     runtime_port: int = 8100
     # 只接受这些 Host（挡 DNS rebinding）
     runtime_allowed_hosts: list[str] = ["127.0.0.1", "localhost"]
+    # 聊天页只在这个主机名下提供（与确认页的主机名不同，两者才既跨源又跨站，
+    # 见 docs/前端设计.md §3.2）；用别的主机名打开页面时重定向过来
+    chat_host: str = "localhost"
     executor_url: str = "http://127.0.0.1:8200"
 
     # 澜台 /api/v1 客户端
@@ -136,6 +139,9 @@ class ExecutorSettings(CommonSettings):
     executor_port: int = 8200
     # 只接受这些 Host（挡 DNS rebinding）
     executor_allowed_hosts: list[str] = ["127.0.0.1", "localhost"]
+    # 确认 UI（授权接入页、确认窗口与 /ui/* 接口）只在这个主机名下提供：必须与聊天页不同，
+    # 否则 UI 会话 Cookie 会随聊天页的请求一起发出
+    executor_ui_host: str = "127.0.0.1"
     # 授权接入后把 Agent 令牌转交给运行时的地址（运行时的内部接口，只接受本机连接）
     runtime_url: str = "http://127.0.0.1:8100"
     # /api/exec 请求超时
