@@ -24,6 +24,7 @@ from cryptography.fernet import Fernet, InvalidToken
 
 from aurix_agent.bank.models import RequiredAction
 from aurix_agent.confirm_client import Expected
+from aurix_agent.graph.history import base_id_of
 from aurix_agent.graph.state import (
     NodeRun,
     NodeStatus,
@@ -266,7 +267,7 @@ def dump_session(st: SessionState) -> dict[str, Any]:
         "session_id": st.session_id,
         "user_id": st.user_id,
         "turn": st.turn,
-        "history": [[t.user, t.assistant, t.plan] for t in st.history],
+        "history": [[t.user, t.assistant, t.plan, t.trace_id] for t in st.history],
         "ids": st.ids.to_payload(),
         "pending": st.pending.to_payload(),
         "names": st.provenance.names.to_payload(),
@@ -297,8 +298,11 @@ def restore_session(st: SessionState, payload: dict[str, Any]) -> None:
     if payload.get("format") != FORMAT:
         raise ValueError("会话快照格式不兼容")
     st.turn = int(payload["turn"])
-    # 旧快照只有 [用户, 助手] 两项
-    st.history = [Turn(h[0], h[1], h[2] if len(h) > 2 else None) for h in payload["history"]]
+    # 更早的快照只有 [用户, 助手] 两项，之后加了计划轮与 trace
+    st.history = [
+        Turn(h[0], h[1], h[2] if len(h) > 2 else None, h[3] if len(h) > 3 else None)
+        for h in payload["history"]
+    ]
     st.ids.load_payload(payload["ids"])
     st.pending.load_payload(payload["pending"])
     st.provenance.names.load_payload(payload["names"])
@@ -409,6 +413,18 @@ class SessionStore:
             (user_id, _utc(self._clock.now())),
         ).fetchall()
         return [str(r[0]) for r in rows]
+
+    def has_state(self, user_id: str, base_id: str) -> bool:
+        """这段对话的运行状态是否还在（决定聊天页能不能"接着聊"，见 `graph/history.py`）。
+
+        只读检查，不顺手删过期行：历史保留 3 天，快照只保留 24 小时，超过后者就只能回看，
+        但那不影响历史本身。会话编号可能带 `-g{代数}`，按 `base_id_of` 归一后再比。
+        """
+        rows = self._db.execute(
+            "SELECT session_id FROM session_state WHERE user_id = ? AND expires_at > ?",
+            (user_id, _utc(self._clock.now())),
+        ).fetchall()
+        return any(base_id_of(str(sid)) == base_id for (sid,) in rows)
 
     def delete(self, session_id: str) -> None:
         self._db.execute("DELETE FROM session_state WHERE session_id = ?", (session_id,))

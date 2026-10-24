@@ -217,6 +217,8 @@ class Turn:
     assistant: str  # 渲染前（仍是引用编号）
     # 计划轮：当时提交的 submit_plan 参数与执行结果摘要，历史里按工具调用 + 工具结果还原
     plan: dict[str, Any] | None = None
+    # 这一轮的 trace：聊天页回看历史时据此跳到审计回放（旧快照里没有这一项）
+    trace_id: str | None = None
 
 
 @dataclass

@@ -1,6 +1,16 @@
 // 聊天页状态。只存对话展示所需的数据：没有令牌、验证码、nonce。
 import { create } from "zustand";
-import { api, ApiError, type Anchor, type PlanView, type ReplyKind, type Status } from "./api";
+import {
+  api,
+  ApiError,
+  type Anchor,
+  type Conversation,
+  type HistoryTurn,
+  type PlanBrief,
+  type PlanView,
+  type ReplyKind,
+  type Status,
+} from "./api";
 
 export type Msg =
   | { id: string; role: "user"; text: string }
@@ -12,6 +22,8 @@ export type Msg =
       options: string[];
       notices: string[];
       plan: PlanView | null;
+      // 历史里的计划轮只有摘要（没有节点参数与日累计），据此显示一行状态
+      planBrief?: PlanBrief | null;
       anchor: Anchor | null;
       traceId: string;
       fresh: boolean; // 新到达：做一次淡入
@@ -41,6 +53,11 @@ type State = {
   draft: string;
   consoleOpen: boolean;
   replay: { open: boolean; traceId: string | null; focusNode: string | null };
+  // 历史对话（只读回看）：后端是唯一的真相源，浏览器里不另存一份对话
+  historyOpen: boolean;
+  conversations: Conversation[];
+  conversationsError: boolean;
+  historyLoading: boolean;
   send: (text: string) => Promise<void>;
   setDraft: (s: string) => void;
   pollOutbox: () => Promise<void>;
@@ -51,22 +68,102 @@ type State = {
   closeReplay: () => void;
   focusNode: (node: string | null) => void;
   settle: (id: string) => void;
+  hydrate: () => Promise<void>;
+  refreshConversations: () => Promise<void>;
+  toggleHistory: () => void;
+  newConversation: () => Promise<void>;
+  openConversation: (sid: string) => Promise<void>;
 };
 
 let seq = 0;
 const uid = () => `m${Date.now().toString(36)}${(seq++).toString(36)}`;
 
-function initialSession(): string {
-  const key = "aurix.chat.session";
+const SESSION_KEY = "aurix.chat.session";
+
+function newSessionId(): string {
   try {
-    const saved = localStorage.getItem(key);
-    if (saved && /^[A-Za-z0-9_-]{1,40}$/.test(saved)) return saved;
-    const id = "web_" + crypto.getRandomValues(new Uint32Array(2)).reduce((s, n) => s + n.toString(36), "");
-    localStorage.setItem(key, id.slice(0, 40));
-    return id.slice(0, 40);
+    return (
+      "web_" +
+      crypto
+        .getRandomValues(new Uint32Array(2))
+        .reduce((s, n) => s + n.toString(36), "")
+    ).slice(0, 40);
   } catch {
-    return "web_" + Math.random().toString(36).slice(2, 12);
+    return ("web_" + Math.random().toString(36).slice(2, 12)).slice(0, 40);
   }
+}
+
+/** 当前对话编号：只在本机浏览器里记"正在看哪一段"，对话内容一律从运行时取。 */
+function rememberSession(id: string): void {
+  try {
+    localStorage.setItem(SESSION_KEY, id);
+  } catch {
+    // 隐私模式下写不了：不影响使用，只是刷新后回到更早的那段
+  }
+}
+
+function initialSession(): string {
+  try {
+    const saved = localStorage.getItem(SESSION_KEY);
+    if (saved && /^[A-Za-z0-9_-]{1,40}$/.test(saved)) return saved;
+  } catch {
+    // 读不到就用新的
+  }
+  const id = newSessionId();
+  rememberSession(id);
+  return id;
+}
+
+// 回复类型（Reply.kind）；历史里存的是当时的类型，认不出的一律按普通回复显示
+const REPLY_KINDS = new Set<ReplyKind>([
+  "reply",
+  "ask",
+  "plan",
+  "final",
+  "locked",
+  "auth",
+  "handoff",
+  "error",
+]);
+
+function kindOf(kind: string | null): ReplyKind {
+  return kind && REPLY_KINDS.has(kind as ReplyKind) ? (kind as ReplyKind) : "reply";
+}
+
+/** 历史消息 → 消息流。选项不做成按钮：历史里的按钮点了会把文字发进当前这段对话。 */
+function messagesFrom(turns: HistoryTurn[]): Msg[] {
+  const out: Msg[] = [];
+  for (const t of turns) {
+    out.push({ id: `h${t.seq}u`, role: "user", text: t.user });
+    out.push({
+      id: `h${t.seq}a`,
+      role: "assistant",
+      kind: kindOf(t.kind),
+      text: t.assistant,
+      options: [],
+      notices: [],
+      plan: null,
+      planBrief: t.plan,
+      anchor: null,
+      traceId: t.trace_id ?? "",
+      fresh: false,
+    });
+  }
+  return out;
+}
+
+/** 历史轮次 → 审计回放的入口（刷新后仍能回看过去几轮）。 */
+function tracesFrom(turns: HistoryTurn[]): TraceItem[] {
+  return turns
+    .filter((t) => !!t.trace_id)
+    .map((t) => ({
+      traceId: t.trace_id as string,
+      at: Date.parse(t.at) || Date.now(),
+      userText: t.user,
+      kind: kindOf(t.kind),
+      plan: null,
+    }))
+    .reverse();
 }
 
 // 与 triggers/engine.py 的 Notice.kind 对应；不认识的统一叫"提醒"
@@ -97,6 +194,10 @@ export const useChat = create<State>((set, get) => ({
   draft: "",
   consoleOpen: true,
   replay: { open: false, traceId: null, focusNode: null },
+  historyOpen: false,
+  conversations: [],
+  conversationsError: false,
+  historyLoading: false,
 
   setDraft: (draft) => set({ draft }),
 
@@ -142,6 +243,8 @@ export const useChat = create<State>((set, get) => ({
     } finally {
       set({ pending: null });
       void get().refreshStatus();
+      // 历史面板开着时顺手刷新一下（这段对话刚多了两轮）
+      if (get().historyOpen) void get().refreshConversations();
     }
   },
 
@@ -188,6 +291,88 @@ export const useChat = create<State>((set, get) => ({
   focusNode: (node) => set((s) => ({ replay: { ...s.replay, focusNode: node } })),
   settle: (id) =>
     set((s) => ({ messages: s.messages.map((m) => (m.id === id && "fresh" in m ? { ...m, fresh: false } : m)) })),
+
+  // ---------------- 历史对话（只读回看） ----------------
+
+  hydrate: async () => {
+    // 刷新页面后把这一段对话补回来；正在等回复时不抢，免得把新消息冲掉
+    const s = get();
+    if (s.messages.length || s.pending || s.historyLoading) return;
+    set({ historyLoading: true });
+    const sid = s.sessionId;
+    try {
+      const h = await api.history(sid);
+      if (get().sessionId !== sid || get().messages.length) return;
+      set({ messages: messagesFrom(h.turns), traces: tracesFrom(h.turns) });
+    } catch {
+      // 没授权或运行时没起来：当作没有历史，输入框照常可用
+    } finally {
+      set({ historyLoading: false });
+    }
+  },
+
+  refreshConversations: async () => {
+    try {
+      const r = await api.conversations();
+      set({ conversations: r.conversations, conversationsError: false });
+    } catch {
+      set({ conversationsError: true });
+    }
+  },
+
+  toggleHistory: () => {
+    const open = !get().historyOpen;
+    set({ historyOpen: open });
+    if (open) void get().refreshConversations();
+  },
+
+  newConversation: async () => {
+    if (get().pending) return; // 这一轮还没回来（可能在等确认框）：先不切换
+    const sid = newSessionId();
+    rememberSession(sid);
+    set({
+      sessionId: sid,
+      messages: [],
+      traces: [],
+      lastPlan: null,
+      locked: false,
+      draft: "",
+      historyOpen: false,
+    });
+  },
+
+  openConversation: async (sid) => {
+    if (get().pending || sid === get().sessionId) {
+      set({ historyOpen: false });
+      return;
+    }
+    rememberSession(sid);
+    set({
+      sessionId: sid,
+      messages: [],
+      traces: [],
+      lastPlan: null,
+      locked: false,
+      draft: "",
+      historyOpen: false,
+    });
+    await get().hydrate();
+    const h = get().conversations.find((c) => c.session_id === sid);
+    if (h && !h.can_continue && get().sessionId === sid) {
+      // 状态快照（24 小时）已过期：回看可以，接着聊就等于开一段新对话，先说清楚
+      set((st) => ({
+        messages: [
+          ...st.messages,
+          {
+            id: uid(),
+            role: "system",
+            kind: "error",
+            text: "这段对话的状态已经过期（超过 24 小时，或运行时重启过），只能回看。现在继续发消息会开始一段新的对话。",
+          },
+        ],
+      }));
+    }
+  },
 }));
 
 /** 两次轮询之间按本地流逝推进银行时间（只用于显示；判定全在后端）。 */

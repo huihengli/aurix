@@ -312,7 +312,10 @@ def test_plan_turn_history_survives_restart_and_old_snapshots_load(tmp_path: Pat
         "args": {"goal": "转账", "nodes": [{"id": "n1", "tool": "prepare_transfer", "args": {}}]},
         "result": {"plan_status": "SUCCEEDED", "nodes": [{"node": "n1", "status": "DONE"}]},
     }
-    st.history = [Turn("查余额", "余额 50800"), Turn("给李四转200", "办理结果：…", plan)]
+    st.history = [
+        Turn("查余额", "余额 50800", trace_id="trc_a"),
+        Turn("给李四转200", "办理结果：…", plan, "trc_b"),
+    ]
     store = SessionStore(tmp_path / "s.db", new_key(), clock)
     store.save(st)
     loaded = store.load("s1", "usr_001")
@@ -321,12 +324,17 @@ def test_plan_turn_history_survives_restart_and_old_snapshots_load(tmp_path: Pat
     st2 = _state(clock, ledger)
     st2.vault = vault
     restore_session(st2, payload)
-    assert [t.plan for t in st2.history] == [None, plan]
+    assert [(t.plan, t.trace_id) for t in st2.history] == [(None, "trc_a"), (plan, "trc_b")]
     # 升级前的快照：历史只有 [用户, 助手] 两项
     payload["history"] = [["查余额", "余额 50800"]]
     st3 = _state(clock, ledger)
     restore_session(st3, payload)
     assert st3.history == [Turn("查余额", "余额 50800")]
+    # 更早的一版是三项（计划轮，还没有 trace_id）
+    payload["history"] = [["给李四转200", "办理结果：…", plan]]
+    st4 = _state(clock, ledger)
+    restore_session(st4, payload)
+    assert st4.history == [Turn("给李四转200", "办理结果：…", plan)]
     store.close()
     ledger.close()
 

@@ -8,6 +8,8 @@
   `GET /audit/trace/{trace_id}`（按 trace 回放一轮的决策链路）；
 - 状态 `GET /status`（银行时间、授权有效期），聊天页顶栏与安全控制台用；
   `GET /sessions/{id}/state`（是否有确认在等用户，只有类型），聊天页阶段条用；
+- 对话历史（只读回看）：`GET /sessions`（最近几段对话）与 `GET /sessions/{id}/history`
+  （一段对话里用户当时看到的文字）。只返回当前授权用户自己的记录，不含号码原文与凭据；
 - 聊天页静态文件（`static/`，由 `web/chat` 构建），只在 `CHAT_HOST`（默认 `localhost`）下提供。
 确认框不在这里：确认只能在执行器的确认 UI 里由用户本人完成。
 """
@@ -29,6 +31,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from aurix_agent.bank import BankClient, BankError
+from aurix_agent.graph.history import MAX_TURNS
 from aurix_agent.llm import LLMClient
 from aurix_agent.runtime.credentials import (
     AgentIdentity,
@@ -44,7 +47,15 @@ from aurix_common.link import LinkVerifier, WallClock
 from aurix_common.web import PAGE_CSP, install_security_headers, mount_static
 
 STATIC_DIR = Path(__file__).parent / "static"
-_API_PREFIXES = ("/chat", "/outbox", "/sessions/", "/audit/", "/status", "/internal/", "/healthz")
+_API_PREFIXES = (
+    "/chat",
+    "/outbox",
+    "/sessions",
+    "/audit/",
+    "/status",
+    "/internal/",
+    "/healthz",
+)
 
 
 class CredentialHandoff(BaseModel):
@@ -62,6 +73,20 @@ class CredentialHandoff(BaseModel):
 
 
 _SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,40}")
+
+# 历史面板默认列几段对话、一段对话最多返回多少轮（上限即存储层的保留上限）
+_HISTORY_LIMIT = 10
+_HISTORY_TURNS = MAX_TURNS
+
+
+def _limit(request: Request, default: int, ceiling: int) -> int:
+    """查询参数 `limit`：非法值退回默认，永远夹在 1..ceiling 之间。"""
+    raw = request.query_params.get("limit")
+    try:
+        n = int(raw) if raw is not None else default
+    except ValueError:
+        return default
+    return max(1, min(n, ceiling))
 
 
 class ChatRequest(BaseModel):
@@ -283,6 +308,45 @@ def create_app(
             return JSONResponse({"code": "REQUEST_INVALID", "message": "会话编号不合法"}, 422)
         kind = runtime.awaiting_confirmation(session_id) if runtime is not None else None
         return JSONResponse({"awaiting_confirmation": kind is not None, "kind": kind})
+
+    # ---------------- 对话历史（只读回看） ----------------
+
+    @app.get("/sessions")
+    async def conversations(request: Request) -> JSONResponse:
+        """最近的几段对话（聊天页历史面板）：编号、时间、轮数、第一句话与能否接着聊。
+
+        历史按用户保存，没有有效授权时返回空列表——宁可显示"先授权"，也不猜是谁的历史。
+        """
+        if not _is_loopback(request):
+            return JSONResponse({"code": "FORBIDDEN", "message": "只接受本机连接"}, 403)
+        authorized = credentials.current() is not None
+        items = (
+            runtime.conversations(_limit(request, _HISTORY_LIMIT, _HISTORY_LIMIT))
+            if runtime is not None and authorized
+            else []
+        )
+        return JSONResponse({"authorized": authorized, "conversations": items})
+
+    @app.get("/sessions/{session_id}/history")
+    async def session_history(session_id: str, request: Request) -> JSONResponse:
+        """一段对话的消息（旧到新）：用户当时看到的文字，已脱敏、已渲染成尾号。
+
+        只读回看：不重放任何操作，也不接受从这里发起确认。状态快照（24 小时）过期后仍可回看，
+        那时 `can_continue` 为 false——回看可以，接着聊不行。
+        """
+        if not _is_loopback(request):
+            return JSONResponse({"code": "FORBIDDEN", "message": "只接受本机连接"}, 403)
+        if not _SESSION_ID.fullmatch(session_id):
+            return JSONResponse({"code": "REQUEST_INVALID", "message": "会话编号不合法"}, 422)
+        if runtime is None:
+            return JSONResponse({"session_id": session_id, "turns": [], "can_continue": False})
+        try:
+            body = runtime.conversation_turns(
+                session_id, _limit(request, _HISTORY_TURNS, _HISTORY_TURNS)
+            )
+        except RuntimeNotReady as e:
+            return JSONResponse({"code": e.code, "message": e.message}, 409)
+        return JSONResponse(body)
 
     @app.get("/sessions/{session_id}/outbox")
     async def outbox(session_id: str, request: Request) -> JSONResponse:
