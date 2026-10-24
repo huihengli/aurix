@@ -270,10 +270,27 @@ def _parse_arguments(raw: str | dict[str, Any]) -> dict[str, Any]:
 
 
 def _error_message(resp: httpx.Response) -> str:
+    """尽量取出服务商给的说明。
+
+    错误结构各家不同：OpenAI 系是 `{"error": {"message": ...}}`，阿里云 MaaS 是平铺的
+    `{"code": ..., "message": ...}`（未开通的产品就只这样回）。只认 `error` 的话，评测里
+    这类 400 会退化成一个 "None"，看不出到底是没开通、模型名写错还是参数不支持。
+    """
     try:
-        err = resp.json().get("error")
-        if isinstance(err, dict):
-            return str(err.get("message", ""))[:200]
-        return str(err)[:200]
+        body = resp.json()
     except ValueError:
-        return resp.text[:200]
+        return resp.text[:200] or f"HTTP {resp.status_code}"
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict) and err.get("message"):
+            return str(err["message"])[:200]
+        if isinstance(err, str) and err:
+            return err[:200]
+        for key in ("message", "msg", "detail"):
+            text = body.get(key)
+            if isinstance(text, str) and text:
+                code = body.get("code")
+                if isinstance(code, str) and code:
+                    return f"{code}: {text}"[:200]
+                return text[:200]
+    return resp.text[:200] or f"HTTP {resp.status_code}"
