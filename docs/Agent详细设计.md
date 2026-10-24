@@ -148,6 +148,21 @@ SessionState {
 - **恢复时收敛**：确认框一律视为已关闭。进行中的计划（`VALIDATED` / `AWAIT_PLAN_APPROVAL` / `RUNNING` / `AWAIT_CONFIRM`）改为挂起（`suspend_reason=interrupted`）：已 prepare 的节点改为 `AWAIT_BANK_UI`（操作还在澜台，事件同步或"继续"按澜台状态推进；执行器还开着原确认框时，"继续"会接回同一个确认会话），尚未 prepare 的节点回到 `PENDING`（同一节点编号 → 同一幂等键，重启前已到达澜台的 prepare 会被幂等重放），查询节点重新查询。需要计划确认、还没有放行凭证且一个节点都没开始的计划，恢复执行时先重新请求计划确认；已有节点开始后凭证丢失，其余直接生效节点逐个走 `agent_action` 确认（只会更严）。
 - **生命周期**：与 Ref Vault 相同，自首次保存起 24 小时（银行时钟）过期；快照绑定 `user_id`，换了用户的授权时删除旧用户的全部快照。运行时首次拿到授权时恢复当前用户所有有未结束计划的会话，事件轮询才能把等澜台确认中心处理的计划推进下去；其它会话在下次访问时按需恢复。
 
+### 2.2 对话历史（回看用，与快照分开）
+
+聊天页要能回看最近几次对话。这件事**不能**直接架在 §2.1 的快照上：快照是给"恢复运行状态"用的，含号码原文与放行凭证、只留 24 小时、换用户即删、Ref Vault 缺失时整行作废——任何一条都会让历史跟着消失，或者说清"用户看到了什么"本就不是它的职责。
+
+所以另存一份 `graph/history.py` → `DATA_DIR/history.sqlite3`（同一把 `REF_VAULT_KEY` 加密）：
+
+- **存什么**：用户当时**看到的**文字。用户原话先经 `render_text` 渲染成尾号，助手一侧直接取渲染后的 `body`（通知 + 正文），**不取**写进上下文的 `Turn.assistant`（那里带引用编号和给模型看的选项附注）。另存 `trace_id`（回看时跳审计回放）、回复类型、选项文字，以及计划轮的摘要（`plan_id` / 状态 / 最高分级，不含节点参数与日累计）。
+- **不存什么**：号码原文、`NodeRun.bank_args`、令牌、`plan_token`、nonce、余额。这些本来就不该出现在展示层，也不能顺着历史接口漏出去。
+- **生命周期**：自最近一轮起 3 天（银行时钟），滑动过期；每用户最多 20 段对话、每段最多 200 轮，超出删最旧的。换用户时与快照一起删。
+- **按对话归类**：内部会话编号在锁定后重新授权时会变成 `{base_id}-g{代数}`，历史按 `base_id` 归类（`base_id_of`），同一段对话不会裂成两段。
+- **只读**：历史不参与任何判定，也不会被重新喂给大模型（上下文只取 `SessionState.history`，见 §8）。删掉整段历史只影响回看，不影响会话；回看里没有任何可以发起确认或重放操作的入口。
+- **能不能接着聊**：由快照还在不在决定（`SessionStore.has_state`），接口返回 `can_continue`。超过 24 小时只能回看——继续发消息等于开一段新对话，前端会明确告知。
+
+接口（`GET /sessions`、`GET /sessions/{id}/history`）只接受本机连接，只返回当前授权用户自己的记录；没有授权时列表返回 `authorized=false`，正文返回 409。
+
 ---
 
 ## 3. 编排方式：自由读取 + 确定性执行
@@ -498,6 +513,7 @@ agent/
   bank/           client.py  errors.py  models.py  tools.py(工具定义与元数据)
                   registry.py(ID 登记表 · 待处理操作表)  idempotency.py  clock.py
   graph/          build.py  nodes/(ingress, router, agent_loop, plan_check, plan_executor, compose)
+                  history.py(对话历史的加密存储，只读回看)  persist.py(会话快照)   # §2.2
   plan/           dsl.py  expr.py(表达式解释器)  validator.py  constraints.py  local_rules.py(记忆/提醒的来源规则)
   policy/         catalog.py(银行 + 本地工具表)  tiers.py  cumulative.py  retry_ban.py  breaker.py
   confirm_client/ client.py   # 与确认执行器服务通信
