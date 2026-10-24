@@ -8,6 +8,7 @@ from typing import Any
 
 from aurix_agent.analysis.cache import Txn, parse_txn
 from aurix_agent.analysis.reports import summary, year_report
+from aurix_agent.llm import LLMError
 from aurix_common.clock import FixedClock
 from executor_harness import T0
 from scenario_bank import BIG_PURCHASE_ID, NIGHT_OVERSEAS_ID, ScenarioLantai
@@ -168,9 +169,56 @@ async def test_report_copied_from_last_turn_reruns_with_only_query_tools() -> No
         offered = {t.name for t in rerun.tools}
         assert "bill_report" in offered
         assert not offered & {"reply", "ask_user", "submit_plan", "calc"}
+        assert rerun.tool_choice == "any"  # 必须调用工具
         assert "reply" in {t.name for t in a.llm.requests[-1].tools}  # 查过之后照常给全部工具
         reruns = [x["data"] for x in a.audit.records() if "rerun" in x["data"]]
         assert reruns == [{"rerun": ["没有查询任何数据就写了数字"]}]
+        assert_invariants(a, r)
+
+
+async def test_no_takeaway_this_week_is_answered_after_a_forced_query() -> None:
+    """真实端到端（KIMI）：「这周外卖花了多少」首稿不查询、把上一轮报告里的数字搬过来；重跑只给
+    查询工具但不强制时，它照样直接写文字、另编了一笔外卖，落到兜底文案。现在重跑要求必须调用
+    工具：查完本周流水，如实回答本周没有外卖。"""
+    week = {"from": "2026-10-12", "to": "2026-10-12"}  # T0 是周一
+    async with scenario() as a:
+        await _september_first(a)
+        a.script(
+            [
+                T("本周没有外卖支出。本月以来餐饮类共 2 笔、合计 501.36 元，不在本周。"),
+                C("bill_summary", account_id="acc_001", **week),
+                C("reply", text="本周（10月12日起）没有外卖支出。"),
+            ]
+        )
+        r = await a.say("这周外卖花了多少")
+        assert r.text == "本周（10月12日起）没有外卖支出。", r.text
+        assert_invariants(a, r)
+
+
+async def test_provider_rejecting_forced_tool_call_falls_back_to_auto() -> None:
+    """DeepSeek 思考模式不支持 tool_choice=required（HTTP 400）：不强制、照常再调一次，
+    不算模型不可用。"""
+
+    def reject_forced(req: Any) -> Any:
+        if req.tool_choice == "any":
+            raise LLMError("大模型返回 HTTP 400: Thinking mode does not support this tool_choice")
+        raise AssertionError("这一步只应收到强制调用")
+
+    async with scenario() as a:
+        await _september_first(a)
+        a.script(
+            [
+                T("本月支出 6,123.45 元，共 18 笔。"),
+                reject_forced,
+                C("bill_report", account_id="acc_001", period="2026-10"),
+                C("reply", text="本月还没过完，统计截至 2026-10-12。"),
+            ]
+        )
+        r = await a.say("帮我出一份本月账单报告")
+        assert r.text == "本月还没过完，统计截至 2026-10-12。", r.text
+        assert a.llm.requests[-2].tool_choice == "auto"
+        records = [x["data"] for x in a.audit.records() if x["event"] == "llm_call"]
+        assert {"error": "TOOL_CHOICE_REJECTED"} in records
         assert_invariants(a, r)
 
 

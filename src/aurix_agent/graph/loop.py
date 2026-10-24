@@ -131,19 +131,36 @@ class AgentLoop:
             except LLMError as e:
                 log.warning("大模型调用失败（第 %d 次）：%s", attempt, e)
                 continue
-            self.audit.append(
-                AuditEvent.LLM_CALL,
-                {
-                    "tools": [t.name for t in request.tools],
-                    "stop": resp.stop_reason,
-                    "calls": [{"name": c.name, "args": c.arguments} for c in resp.tool_calls],
-                    "text": resp.content[:500],
-                    "usage": resp.usage.model_dump(),
-                },
-            )
+            self._audit_call(request, resp)
             return resp
         self.audit.append(AuditEvent.LLM_CALL, {"error": "LLM_UNAVAILABLE"})
         return None
+
+    async def _complete_forced(self, request: LLMRequest) -> LLMResponse | None:
+        """要求必须调用工具（tool_choice=required）。各家支持不一（实测 2026-10-24）：KIMI 照办；
+        千问接受参数但照样可能只写文字；DeepSeek 思考模式直接 HTTP 400。被拒就不强制、照常再调。
+        """
+        forced = request.model_copy(update={"tool_choice": "any"})
+        try:
+            resp = await self.llm.complete(forced)
+        except LLMError as e:
+            log.warning("强制调用工具被拒，改为不强制：%s", e)
+            self.audit.append(AuditEvent.LLM_CALL, {"error": "TOOL_CHOICE_REJECTED"})
+            return await self.complete(request)
+        self._audit_call(forced, resp)
+        return resp
+
+    def _audit_call(self, request: LLMRequest, resp: LLMResponse) -> None:
+        record: dict[str, Any] = {
+            "tools": [t.name for t in request.tools],
+            "stop": resp.stop_reason,
+            "calls": [{"name": c.name, "args": c.arguments} for c in resp.tool_calls],
+            "text": resp.content[:500],
+            "usage": resp.usage.model_dump(),
+        }
+        if request.tool_choice != "auto":
+            record["tool_choice"] = request.tool_choice
+        self.audit.append(AuditEvent.LLM_CALL, record)
 
     async def run(
         self,
@@ -156,9 +173,9 @@ class AgentLoop:
     ) -> LoopResult:
         """`note`：重跑本轮时附在系统提示末尾的校验意见。
 
-        `read_first`：第一步只给只读查询工具（没有 reply / ask_user / submit_plan / calc）。没查数据
-        就写数字时重跑用：实测 KIMI 带着校验意见重跑仍不查询，照抄上一轮的数字或另编一套；只给
-        查询工具时它只能先查。不用 tool_choice 强制，各家接口对 required 的支持不一。
+        `read_first`：第一步只给只读查询工具（没有 reply / ask_user / submit_plan / calc），并要求
+        必须调用工具（见 `_complete_forced`）。没查数据就写数字时重跑用：实测 KIMI 带着校验意见重跑
+        仍不查询，照抄上一轮的数字或另编一套；只给查询工具、不强制时它照样直接写文字。
         """
         active = {v["reservation_id"] for v in active_reservations(self.state)}
         self.state.reservation_ids_seen |= active  # 上下文里列出的预留（见 active_reservations）
@@ -183,8 +200,14 @@ class AgentLoop:
 
         reads = [s for s in tools if s.name not in CONTROL_TOOLS]
         for step in range(MAX_STEPS):
-            offered = reads if read_first and step == 0 else tools
-            resp = await self.complete(LLMRequest(system=system, messages=messages, tools=offered))
+            if read_first and step == 0:
+                resp = await self._complete_forced(
+                    LLMRequest(system=system, messages=messages, tools=reads)
+                )
+            else:
+                resp = await self.complete(
+                    LLMRequest(system=system, messages=messages, tools=tools)
+                )
             if resp is None:
                 return done("fail", text=LLM_DOWN_TEXT)
             if not resp.tool_calls:
