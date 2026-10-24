@@ -11,7 +11,7 @@ from aurix_agent.analysis.reports import summary, year_report
 from aurix_common.clock import FixedClock
 from executor_harness import T0
 from scenario_bank import BIG_PURCHASE_ID, NIGHT_OVERSEAS_ID, ScenarioLantai
-from scenario_kit import C, assert_invariants, node, plan, scenario
+from scenario_kit import C, T, assert_invariants, node, plan, scenario
 
 SEPT = {"from": "2026-09-01", "to": "2026-09-30"}
 THIS_MONTH = {"from": "2026-10-01", "to": "2026-10-12"}
@@ -138,6 +138,51 @@ async def test_this_month_report_notes_month_not_over() -> None:
         )
         r = await a.say("出一份这个月的账单")
         assert "截至" in _tool_content(a, "bill_report")
+        assert_invariants(a, r)
+
+
+async def _september_first(a: Any) -> str:
+    """先问上个月：回复里的 9 月数字之后会留在对话历史里。"""
+    s = _summary(date(2026, 9, 1), date(2026, 9, 30))
+    text = f"上个月一共支出 {_fmt(s['total'])} 元，共 {s['count']} 笔。"
+    a.script([C("bill_summary", account_id="acc_001", **SEPT), C("reply", text=text)])
+    await a.say("上个月钱都花哪了")
+    return text
+
+
+async def test_report_copied_from_last_turn_reruns_with_only_query_tools() -> None:
+    """真实端到端（KIMI）：「帮我出一份本月账单报告」不查询，把上一轮 9 月的数字当成本月写出来。
+    重跑的第一步只给查询工具，模型只能先查，再按查询结果回答。"""
+    async with scenario() as a:
+        sept = await _september_first(a)
+        a.script(
+            [
+                T(sept.replace("上个月", "本月")),
+                C("bill_report", account_id="acc_001", period="2026-10"),
+                C("reply", text="本月还没过完，统计截至 2026-10-12。"),
+            ]
+        )
+        r = await a.say("帮我出一份本月账单报告")
+        assert r.text == "本月还没过完，统计截至 2026-10-12。", r.text
+        rerun = a.llm.requests[-2]
+        offered = {t.name for t in rerun.tools}
+        assert "bill_report" in offered
+        assert not offered & {"reply", "ask_user", "submit_plan", "calc"}
+        assert "reply" in {t.name for t in a.llm.requests[-1].tools}  # 查过之后照常给全部工具
+        reruns = [x["data"] for x in a.audit.records() if "rerun" in x["data"]]
+        assert reruns == [{"rerun": ["没有查询任何数据就写了数字"]}]
+        assert_invariants(a, r)
+
+
+async def test_rerun_that_still_makes_up_numbers_falls_back_without_rewrite() -> None:
+    """重跑仍不查询、另编一套数字：重写阶段也查不了数据，不再让模型重写（实测重写成"之前回复里
+    的数字都不可靠，请忽略"，用户根本没看到过那些数字），直接用兜底文案。"""
+    async with scenario() as a:
+        await _september_first(a)
+        a.script([T("本月支出 6,123.45 元，共 18 笔。"), T("本月支出 6,543.21 元，共 19 笔。")])
+        r = await a.say("帮我出一份本月账单报告")
+        assert "没能整理出可靠的回答" in r.text and "6,543.21" not in r.text, r.text
+        assert "NO_DATA" in [x["data"].get("grounding_retry") for x in a.audit.records()]
         assert_invariants(a, r)
 
 

@@ -24,6 +24,7 @@ from aurix_agent.graph.context import active_reservations, history_messages, sys
 from aurix_agent.graph.gateway import ToolGateway, error_content
 from aurix_agent.graph.state import SessionState
 from aurix_agent.graph.tools import (
+    CONTROL_TOOLS,
     REPLY,
     build_tools,
     coerce_ints,
@@ -56,6 +57,7 @@ MAX_PLAN_REWRITES = 2
 # 回复重写时最多补算几次
 MAX_REWRITE_CALCS = 2
 _REWRITE_SPECS = {CALC_TOOL.name: CALC_TOOL}
+REWRITE_UNSEEN = "上面这份回复还没有发给用户：直接写给用户的新回复，不要提到它或它里面的内容。"
 _OPERAND = re.compile(r"\d+(?:\.\d+)?")
 # 这些结论大模型重写也改变不了：直接告诉用户
 FINAL_ISSUES: Mapping[str, str] = {
@@ -144,9 +146,20 @@ class AgentLoop:
         return None
 
     async def run(
-        self, user_text: str, *, allow_write: bool, evidence: Evidence, note: str | None = None
+        self,
+        user_text: str,
+        *,
+        allow_write: bool,
+        evidence: Evidence,
+        note: str | None = None,
+        read_first: bool = False,
     ) -> LoopResult:
-        """`note`：重跑本轮时附在系统提示末尾的校验意见。"""
+        """`note`：重跑本轮时附在系统提示末尾的校验意见。
+
+        `read_first`：第一步只给只读查询工具（没有 reply / ask_user / submit_plan / calc）。没查数据
+        就写数字时重跑用：实测 KIMI 带着校验意见重跑仍不查询，照抄上一轮的数字或另编一套；只给
+        查询工具时它只能先查。不用 tool_choice 强制，各家接口对 required 的支持不一。
+        """
         active = {v["reservation_id"] for v in active_reservations(self.state)}
         self.state.reservation_ids_seen |= active  # 上下文里列出的预留（见 active_reservations）
         system = system_message(self.state, allow_write=allow_write)
@@ -168,8 +181,10 @@ class AgentLoop:
                 kind, evidence=evidence, messages=messages, system=system, read_ok=read_ok, **kw
             )
 
-        for _ in range(MAX_STEPS):
-            resp = await self.complete(LLMRequest(system=system, messages=messages, tools=tools))
+        reads = [s for s in tools if s.name not in CONTROL_TOOLS]
+        for step in range(MAX_STEPS):
+            offered = reads if read_first and step == 0 else tools
+            resp = await self.complete(LLMRequest(system=system, messages=messages, tools=offered))
             if resp is None:
                 return done("fail", text=LLM_DOWN_TEXT)
             if not resp.tool_calls:
@@ -256,7 +271,8 @@ class AgentLoop:
         用 reply 交回，没提供 reply 时被当成调用了不该调的工具，整段重写作废）。其它工具一律不给。
         """
         messages = _close_pending_calls(result.messages, draft)
-        messages.append(Message(role="user", content=f"（系统校验）{feedback}"))
+        # 草稿没有发给用户：不说明的话，模型会写"之前回复里的数字不可靠，请忽略"
+        messages.append(Message(role="user", content=f"（系统校验）{feedback}\n{REWRITE_UNSEEN}"))
         return await self._rewrite_loop(messages, result)
 
     async def rewrite_answer(self, result: LoopResult, feedback: str) -> str | None:

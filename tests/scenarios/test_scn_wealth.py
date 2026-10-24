@@ -416,10 +416,27 @@ async def test_promise_to_reply_later_is_never_shown() -> None:
     """重写阶段查不了数据：写"请稍等，我查一下再告诉您"也不展示，用兜底文案（Aurix 本轮结束后
     不会再主动接着回答）。"""
     async with scenario() as a:
-        made_up = T("均衡混合基金 B 持有 100 份，净值 1.0120，全部赎回赚 1.20 元。")
-        a.script([made_up, made_up, T("请稍等，我查一下均衡混合基金 B 的持仓后再告诉您。")])
+        a.script(
+            [
+                T("我先查一下您的持仓，稍后再告诉您。"),
+                C("wealth_portfolio"),
+                T("均衡混合基金 B 全部赎回会亏 999.99 元。"),
+                T("请稍等，我查一下均衡混合基金 B 的持仓后再告诉您。"),
+            ]
+        )
         r = await a.say("均衡混合基金全部赎回会亏多少？")
         assert "稍等" not in r.text and "没能整理出可靠的回答" in r.text, r.text
+        assert_invariants(a, r)
+
+
+async def test_rerun_still_without_query_falls_back_directly() -> None:
+    """重跑仍没查数据就写数字：不进只能改文字的重写阶段，直接用兜底文案。"""
+    async with scenario() as a:
+        made_up = T("均衡混合基金 B 持有 100 份，净值 1.0120，全部赎回赚 1.20 元。")
+        a.script([made_up, made_up])
+        r = await a.say("均衡混合基金全部赎回会亏多少？")
+        assert "没能整理出可靠的回答" in r.text, r.text
+        assert len(a.llm.requests) == 2
         assert_invariants(a, r)
 
 
