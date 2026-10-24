@@ -1,0 +1,65 @@
+/* 设计令牌（docs/前端设计.md §7.1）：颜色、字号、圆角、动效时长。只做亮色主题。
+   两个应用共用这一份令牌；确认应用另有自己的配色覆盖（有意与聊天页区分）。 */
+@theme {
+  --font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", "Consolas", ui-monospace, monospace;
+
+  --color-canvas: #f6f7f9;
+  --color-surface: #ffffff;
+  --color-sunken: #eef0f3;
+  --color-line: #e3e6eb;
+  --color-line-strong: #cfd4dc;
+  --color-ink: #16191f;
+  --color-ink-2: #4a515c;
+  --color-ink-3: #8a919c;
+
+  --color-brand: #3557d6;
+  --color-brand-soft: #e9eefc;
+  --color-brand-ink: #1f3aa3;
+
+  /* 风险三色：绿 = 自动执行，黄 = 用户确认，红 = 强验证 */
+  --color-green: #1f9d63;
+  --color-green-soft: #e4f5ec;
+  --color-yellow: #c98a0c;
+  --color-yellow-soft: #fbf1db;
+  --color-red: #d23b3b;
+  --color-red-soft: #fbe6e6;
+
+  --radius-card: 14px;
+  --radius-chip: 999px;
+
+  --shadow-card: 0 1px 2px rgb(16 24 40 / 0.04), 0 4px 16px rgb(16 24 40 / 0.06);
+  --shadow-pop: 0 8px 40px rgb(16 24 40 / 0.16);
+
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 120ms;
+  --dur-base: 220ms;
+  --dur-slow: 360ms;
+}
+
+html, body, #root { height: 100%; }
+body {
+  margin: 0;
+  background: var(--color-canvas);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* 回复文字按语义块淡入（§7.2）：透明度 + 轻微模糊散开。块保持行内元素，不影响中文换行；
+   文字已完整在 DOM 里，动画只改呈现 */
+@keyframes aurix-unit-in {
+  from { opacity: 0; filter: blur(3px); }
+  60% { filter: blur(0); }
+  to { opacity: 1; filter: blur(0); }
+}
+.aurix-unit { opacity: 0; animation: aurix-unit-in 380ms var(--ease-out) forwards; }
+
+@keyframes aurix-breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+.aurix-breathe { animation: aurix-breathe 1.6s ease-in-out infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  .aurix-unit { animation: none; opacity: 1; filter: none; }
+  .aurix-breathe { animation: none; }
+  *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
+}

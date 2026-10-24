@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -298,6 +299,20 @@ class AgentRuntime:
             {"kind": notice.kind, "text": notice.text, "options": list(notice.options)}
         )
         del self.outbox[:-MAX_OUTBOX]
+
+    def awaiting_confirmation(self, session_id: str) -> str | None:
+        """该对话编号此刻是否有确认框在等用户：只返回类型（bank / agent），不含任何内容。
+
+        解锁后对话会换成 `{编号}-g{代数}` 的内部会话编号，一并查找。
+        """
+        alias = re.compile(rf"{re.escape(session_id)}-g\d+")
+        for sid, s in self.sessions.items():
+            if sid != session_id and not alias.fullmatch(sid):
+                continue
+            run = s.state.active_run
+            if run is not None and run.open_confirmation is not None:
+                return run.open_confirmation[0]
+        return None
 
     def take_outbox(self) -> list[dict[str, Any]]:
         out, self.outbox = self.outbox, []

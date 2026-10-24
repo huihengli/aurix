@@ -1,0 +1,171 @@
+// 消息卡片（docs/前端设计.md §5.1，按 reply.kind 区分）。全部按纯文本渲染。
+import { motion } from "motion/react";
+import { useEffect, useState } from "react";
+import { ease, spring } from "@shared/motion";
+import { animationSpan, PlainText } from "@shared/PlainText";
+import { EXECUTOR_URL } from "../api";
+import { type Msg, useChat } from "../store";
+import { PlanCard } from "./PlanCard";
+
+const enter = { initial: { opacity: 0, y: 8 }, animate: { opacity: 1, y: 0 }, transition: { duration: 0.22, ease: ease.out } };
+
+function Avatar() {
+  return (
+    <div className="grid size-7 shrink-0 place-items-center rounded-[9px] bg-gradient-to-br from-brand to-[#6b4fe0] text-[11px] font-bold text-white">
+      A
+    </div>
+  );
+}
+
+/** 新到达的回复：分块淡入，可跳过；动画结束后标记为已呈现，重绘时不再播放。 */
+function FadeIn({ id, text, fresh }: { id: string; text: string; fresh: boolean }) {
+  const settle = useChat((s) => s.settle);
+  const [skip, setSkip] = useState(false);
+  useEffect(() => {
+    if (!fresh) return;
+    const t = setTimeout(() => settle(id), animationSpan(text) + 200);
+    return () => clearTimeout(t);
+  }, [fresh, id, text, settle]);
+  const animating = fresh && !skip;
+  return (
+    <div className="group relative">
+      <PlainText text={text} animate={animating} />
+      {animating && (
+        <button
+          type="button"
+          onClick={() => {
+            setSkip(true);
+            settle(id);
+          }}
+          className="absolute -right-1 -bottom-5 text-[11px] text-ink-3 opacity-0 group-hover:opacity-100"
+        >
+          跳过
+        </button>
+      )}
+    </div>
+  );
+}
+
+function Options({ options, disabled }: { options: string[]; disabled: boolean }) {
+  const send = useChat((s) => s.send);
+  if (!options.length) return null;
+  return (
+    <div className="mt-3 flex flex-wrap gap-2">
+      {options.map((o) => (
+        <motion.button
+          key={o}
+          type="button"
+          disabled={disabled}
+          whileTap={{ scale: 0.97 }}
+          transition={spring.snappy}
+          onClick={() => void send(o)}
+          className="rounded-chip border border-brand/30 bg-brand-soft px-3.5 py-1.5 text-[13px] text-brand-ink hover:border-brand/60 disabled:opacity-40"
+        >
+          {o}
+        </motion.button>
+      ))}
+    </div>
+  );
+}
+
+const KIND_BANNER: Partial<Record<string, { tone: string; label: string }>> = {
+  locked: { tone: "bg-red-soft text-red border-red/20", label: "会话已锁定" },
+  handoff: { tone: "bg-brand-soft text-brand-ink border-brand/20", label: "已转人工" },
+  error: { tone: "bg-sunken text-ink-2 border-line", label: "出错了" },
+  auth: { tone: "bg-yellow-soft text-yellow border-yellow/20", label: "需要授权" },
+};
+
+export function MessageView({ m }: { m: Msg }) {
+  const pending = useChat((s) => s.pending);
+  const locked = useChat((s) => s.locked);
+
+  if (m.role === "user")
+    return (
+      <motion.div {...enter} className="flex justify-end">
+        <div className="max-w-[78%] rounded-2xl rounded-br-md bg-ink px-4 py-2.5 text-[14px] text-white">
+          <PlainText text={m.text} />
+        </div>
+      </motion.div>
+    );
+
+  if (m.role === "system")
+    return (
+      <motion.div {...enter} className="flex gap-3">
+        <Avatar />
+        <div className="max-w-[78%] rounded-2xl rounded-tl-md border border-line bg-surface px-4 py-3 text-[14px]">
+          {m.kind === "auth" ? (
+            <>
+              <div className="font-medium">尚未完成授权接入，或授权已过期</div>
+              <div className="mt-1 text-[13px] text-ink-2">
+                请在澜台"助手授权"页签发令牌后，到确认执行器的授权接入页粘贴。令牌不要发到聊天里。
+              </div>
+              <a
+                href={EXECUTOR_URL}
+                target="aurix-confirm"
+                rel="noopener noreferrer"
+                className="mt-3 inline-block rounded-lg bg-ink px-3.5 py-2 text-[13px] font-medium text-white"
+              >
+                打开授权接入页
+              </a>
+            </>
+          ) : (
+            <div className="text-ink-2">{m.text}</div>
+          )}
+        </div>
+      </motion.div>
+    );
+
+  if (m.role === "notice")
+    return (
+      <motion.div {...enter} className="flex gap-3">
+        <Avatar />
+        <div className="max-w-[78%] rounded-2xl rounded-tl-md border border-brand/20 bg-brand-soft/50 px-4 py-3 text-[14px]">
+          <div className="mb-1.5 inline-flex items-center gap-1 rounded-chip bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand-ink">
+            ◷ {m.tag}
+          </div>
+          <FadeIn id={m.id} text={m.text} fresh={m.fresh} />
+          <Options options={m.options} disabled={!!pending || locked} />
+        </div>
+      </motion.div>
+    );
+
+  const banner = KIND_BANNER[m.kind];
+  return (
+    <motion.div {...enter} className="flex gap-3">
+      <Avatar />
+      <div className="min-w-0 max-w-[86%] flex-1">
+        <div className="rounded-2xl rounded-tl-md border border-line bg-surface px-4 py-3 text-[14px] shadow-card">
+          {banner && (
+            <div className={`mb-2 inline-flex rounded-md border px-2 py-0.5 text-[11px] font-medium ${banner.tone}`}>
+              {banner.label}
+            </div>
+          )}
+          <FadeIn id={m.id} text={m.text} fresh={m.fresh} />
+          {m.kind === "auth" && (
+            <a
+              href={EXECUTOR_URL}
+              target="aurix-confirm"
+              rel="noopener noreferrer"
+              className="mt-3 inline-block rounded-lg bg-ink px-3.5 py-2 text-[13px] font-medium text-white"
+            >
+              打开授权接入页
+            </a>
+          )}
+          {/* 选项按钮只是把选项文字作为一条用户消息发出 */}
+          <Options options={m.options} disabled={!!pending || locked} />
+          {m.notices.length > 0 && (
+            <ul className="mt-3 space-y-1 border-t border-line pt-2.5 text-[12px] text-ink-2">
+              {m.notices.map((n, i) => (
+                <li key={i} className="flex gap-2">
+                  <span className="text-yellow">●</span>
+                  <span className="whitespace-pre-wrap">{n}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+        {m.plan && <PlanCard plan={m.plan} traceId={m.traceId} />}
+      </div>
+    </motion.div>
+  );
+}

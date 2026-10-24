@@ -18,6 +18,7 @@ from aurix_agent.memory import MemoryStore
 from aurix_agent.plan import PlanContext, ValidatedPlan
 from aurix_agent.plan.local_rules import LocalFacts
 from aurix_agent.policy import CircuitBreaker, DailyBaseline, RetryBanLedger
+from aurix_agent.policy.tiers import DAILY_THRESHOLD
 from aurix_agent.provenance import ProvenanceContext
 from aurix_agent.refs import RefVault
 from aurix_agent.reserve import ReservationLedger
@@ -157,6 +158,56 @@ class PlanRun:
             "approval": self.approval_outcome,
             "suspend_reason": self.suspend_reason.value if self.suspend_reason else None,
             "nodes": [n.report() for n in self.nodes.values()],
+        }
+
+    def view(self) -> dict[str, Any]:
+        """计划预览（PlanView，`docs/前端设计.md` §6 缺口 #3）：节点、依赖边、分级与日累计。
+
+        只取确定性代码产出的字段：分级、依赖、状态与模板用的脱敏展示值；
+        不含参数原文、号码，也不含大模型写的 goal / rationale。
+        """
+        v = self.validated
+        runs: dict[str, list[NodeRun]] = {}
+        for r in self.nodes.values():
+            runs.setdefault(r.node_id, []).append(r)
+        nodes = []
+        for node in v.plan.nodes:
+            d = v.decisions.get(node.id)
+            nodes.append(
+                {
+                    "id": node.id,
+                    "tool": node.tool,
+                    "depends_on": list(node.depends_on),
+                    "fund_from": node.fund_from,
+                    "for_each": node.for_each is not None,
+                    "tier": d.tier.value if d else None,
+                    "required": d.required.value if d and d.required else None,
+                    "step_up": d.step_up if d else None,
+                    "confirm": d.confirm.value if d else None,
+                    "irreversible": d.irreversible if d else False,
+                    "runs": [
+                        {"key": r.key, "status": r.status.value, "display": dict(r.display)}
+                        for r in runs.get(node.id, [])
+                    ],
+                }
+            )
+        c = v.cumulative
+        return {
+            "plan_id": self.plan_id,
+            "status": self.status.value,
+            "max_tier": v.max_tier.value,
+            "needs_plan_approval": v.needs_plan_approval,
+            "order": list(v.order),
+            "nodes": nodes,
+            "cumulative": None
+            if c is None
+            else {
+                "before": str(c.transferred_out_today + c.merchant_paid_today + c.pending),
+                "plan": str(c.plan),
+                "after": str(c.total),
+                "threshold": str(DAILY_THRESHOLD),
+                "red": c.is_red,
+            },
         }
 
 

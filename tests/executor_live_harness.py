@@ -88,7 +88,10 @@ async def live_apps(bank_base_url: str, clock: BackendSyncedClock) -> AsyncItera
     )
     executor_app = create_executor(
         ExecutorSettings(  # type: ignore[call-arg]
-            _env_file=None, bank_base_url=bank_base_url, executor_allowed_hosts=["executor"]
+            _env_file=None,
+            bank_base_url=bank_base_url,
+            executor_allowed_hosts=["executor"],
+            executor_ui_host="executor",
         ),
         clock=clock,
         runtime_link=link,
