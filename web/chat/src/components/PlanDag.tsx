@@ -24,6 +24,21 @@ const TONE: Record<string, string> = {
   bad: "text-red",
   wait: "text-yellow",
 };
+const DOT: Record<string, string> = {
+  muted: "bg-line-strong",
+  run: "bg-brand aurix-breathe",
+  ok: "bg-green",
+  bad: "bg-red",
+  wait: "bg-yellow",
+};
+/** 节点边框随执行状态轻变，完成态有确定性收束 */
+const NODE_EDGE: Record<string, string> = {
+  muted: "border-line",
+  run: "border-brand/45",
+  ok: "border-green/35",
+  bad: "border-red/40",
+  wait: "border-yellow/45",
+};
 
 /** 分级来源：最终分级 = max(澜台 required_action, Aurix 分级)，标明谁更严。 */
 export function tierSource(n: PlanNodeView): string | null {
@@ -40,6 +55,7 @@ function StepNode({ data }: NodeProps<Node<StepData>>) {
   const statuses = n.runs.length
     ? n.runs.map((r) => NODE_STATUS[r.status] ?? { label: r.status, tone: "muted" as const })
     : [NODE_STATUS.PENDING ?? { label: "待执行", tone: "muted" as const }];
+  const primary = statuses[0] ?? { label: "待执行", tone: "muted" as const };
   const facts = Object.entries(n.runs[0]?.display ?? {}).slice(0, 2);
   const source = tierSource(n);
   return (
@@ -48,7 +64,7 @@ function StepNode({ data }: NodeProps<Node<StepData>>) {
       animate={{ opacity: 1, scale: 1, y: 0 }}
       transition={{ ...spring.soft, delay: data.layer * 0.08 }}
       className={`rounded-xl border bg-surface px-3 py-2.5 shadow-card transition-colors ${
-        data.focused ? "border-brand ring-2 ring-brand/25" : "border-line"
+        data.focused ? "border-brand ring-2 ring-brand/25" : NODE_EDGE[primary.tone] ?? "border-line"
       }`}
       style={{ width: W }}
     >
@@ -73,7 +89,8 @@ function StepNode({ data }: NodeProps<Node<StepData>>) {
       )}
       <div className="mt-1.5 flex flex-wrap items-center gap-x-2 text-[11px]">
         {statuses.map((st, i) => (
-          <span key={i} className={TONE[st.tone]}>
+          <span key={i} className={`inline-flex items-center gap-1 ${TONE[st.tone]}`}>
+            <span className={`size-1.5 rounded-full ${DOT[st.tone] ?? "bg-line-strong"}`} />
             {st.label}
           </span>
         ))}

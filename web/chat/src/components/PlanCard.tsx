@@ -29,7 +29,7 @@ export function PlanCard({ plan, traceId }: { plan: PlanView; traceId: string })
     <motion.div
       layout
       transition={spring.soft}
-      className={`relative mt-3 overflow-hidden rounded-card border border-line bg-surface shadow-card before:absolute before:inset-y-0 before:left-0 before:w-1 before:transition-colors before:duration-500 ${EDGE[plan.max_tier]}`}
+      className={`aurix-glow-host relative mt-3 overflow-hidden rounded-card border border-line bg-surface shadow-card before:absolute before:inset-y-0 before:left-0 before:w-1 before:transition-colors before:duration-500 ${EDGE[plan.max_tier]}`}
     >
       <button
         type="button"

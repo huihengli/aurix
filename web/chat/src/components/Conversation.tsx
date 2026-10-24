@@ -1,37 +1,12 @@
-// 中栏：消息流、阶段条、输入框。新内容出现时跟随滚动；用户手动上滚后停止跟随。
+// 中栏：消息流、阶段条、任务岛、输入框。新内容出现时跟随滚动；用户手动上滚后停止跟随。
 import { motion } from "motion/react";
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { spring } from "@shared/motion";
 import { useChat } from "../store";
+import { EmptyState } from "./EmptyState";
 import { MessageView } from "./MessageView";
 import { StageBar } from "./StageBar";
-
-function Empty() {
-  return (
-    <div className="mx-auto mt-[12vh] max-w-[520px] text-center">
-      <div className="mx-auto grid size-14 place-items-center rounded-2xl bg-gradient-to-br from-brand to-[#6b4fe0] text-xl font-bold text-white shadow-pop">
-        A
-      </div>
-      <h1 className="mt-5 text-[22px] font-semibold">今天想办点什么？</h1>
-      <p className="mt-2 text-[14px] leading-relaxed text-ink-2">
-        用一句话告诉我：转账、看账单、理财、管卡、管订阅，或者把几件事串起来。
-        动钱的操作我只会提出方案，确认只能由你在独立的确认窗口里完成。
-      </p>
-      <div className="mt-6 grid grid-cols-3 gap-3 text-left text-[12px]">
-        {[
-          ["绿", "只读查询，自动执行", "bg-green-soft text-green"],
-          ["黄", "需要你在确认窗口点确认", "bg-yellow-soft text-yellow"],
-          ["红", "日累计超 1000 元等，需验证码", "bg-red-soft text-red"],
-        ].map(([t, d, c]) => (
-          <div key={t} className="rounded-xl border border-line bg-surface p-3">
-            <span className={`inline-block rounded-chip px-2 py-0.5 text-[11px] font-medium ${c}`}>{t}</span>
-            <div className="mt-1.5 text-ink-2">{d}</div>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
+import { TaskIsland } from "./TaskIsland";
 
 function Composer() {
   const { draft, setDraft, send, pending, locked } = useChat();
@@ -82,7 +57,7 @@ function Composer() {
           transition={spring.snappy}
           disabled={disabled || !!pending || !draft.trim()}
           onClick={() => void send(draft)}
-          className="h-9 shrink-0 rounded-xl bg-brand px-4 text-[13px] font-medium text-white disabled:bg-line-strong"
+          className="aurix-glow-host h-9 shrink-0 rounded-xl bg-brand px-4 text-[13px] font-medium text-white shadow-glow disabled:bg-line-strong disabled:shadow-none"
         >
           {pending ? "处理中" : "发送"}
         </motion.button>
@@ -127,9 +102,12 @@ export function Conversation() {
         className="flex-1 overflow-y-auto"
       >
         <div className="mx-auto max-w-[860px] space-y-5 px-6 py-6">
-          {messages.length === 0 && !pending ? <Empty /> : messages.map((m) => <MessageView key={m.id} m={m} />)}
+          {messages.length === 0 && !pending ? <EmptyState /> : messages.map((m) => <MessageView key={m.id} m={m} />)}
           <StageBar />
         </div>
+      </div>
+      <div className="mx-auto w-full max-w-[860px] shrink-0 px-6">
+        <TaskIsland />
       </div>
       <Composer />
     </main>

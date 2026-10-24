@@ -1,9 +1,9 @@
-// 阶段条（docs/前端设计.md §7.3）。
+// 阶段条（docs/前端设计.md §7.3、docs/前端UIUX设计方案.md §5.5）。
 // 阶段事件（SSE，缺口 #1）尚未提供：处理中每秒问一次运行时"是否有确认在等你"
 // （GET /sessions/{id}/state，只有类型），只有真的在等确认时才显示确认阶段与「待你确认」入口。
 // 入口只打开弹窗，不带金额、对方、nonce——那些内容只有执行器的确认框里才有。
 import { AnimatePresence, motion } from "motion/react";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { duration } from "@shared/format";
 import { spring } from "@shared/motion";
 import { useChat } from "../store";
@@ -19,12 +19,19 @@ export function StageBar() {
   const openConfirmModal = useChat((s) => s.openConfirmModal);
   const now = useNow(500);
   const active = !!pending;
+  const [pulseKey, setPulseKey] = useState(0);
 
   useEffect(() => {
     if (!active) return;
     const t = setInterval(() => void pollPending(), POLL_MS);
     return () => clearInterval(t);
   }, [active, pollPending]);
+
+  // 状态切换时给当前节点一次短促光晕
+  const stageSig = pending ? `${pending.awaiting}-${pending.confirmed}` : "";
+  useEffect(() => {
+    if (stageSig) setPulseKey((k) => k + 1);
+  }, [stageSig]);
 
   if (!pending) return null;
   const { awaiting, confirmed } = pending;
@@ -33,7 +40,6 @@ export function StageBar() {
     { key: "sent", label: "已发送", state: "done" },
     { key: "work", label: "理解与规划 · 校验", state: confirmed ? "done" : "active" },
   ];
-  // 确认阶段只在本轮真的等过确认时出现
   if (confirmed) {
     stages.push({ key: "wait", label: "等待你确认", state: awaiting ? "active" : "done" });
     stages.push({ key: "exec", label: "执行", state: awaiting ? "todo" : "active" });
@@ -43,27 +49,38 @@ export function StageBar() {
   return (
     <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={spring.soft} className="space-y-2.5">
       <div className="flex items-center gap-2 text-[12px] text-ink-3">
-        {stages.map((s, i) => (
-          <motion.div key={s.key} layout transition={spring.soft} className="flex items-center gap-2">
-            {i > 0 && <span className="h-px w-6 bg-line-strong" />}
-            <span
-              className={`flex items-center gap-1.5 ${
-                s.state === "active" ? (s.key === "wait" ? "text-yellow" : "text-brand-ink") : s.state === "done" ? "text-ink-2" : ""
-              }`}
-            >
+        {stages.map((s, i) => {
+          const isActive = s.state === "active";
+          const isWait = s.key === "wait";
+          return (
+            <motion.div key={s.key} layout transition={spring.soft} className="flex items-center gap-2">
+              {i > 0 && (
+                <span
+                  className={`h-px w-6 transition-colors duration-300 ${
+                    s.state === "todo" ? "bg-line-strong" : isWait ? "bg-yellow/50" : "bg-brand/40"
+                  }`}
+                />
+              )}
               <span
-                className={`size-2 rounded-full ${
-                  s.state === "active"
-                    ? `aurix-breathe ${s.key === "wait" ? "bg-yellow" : "bg-brand"}`
-                    : s.state === "done"
-                      ? "bg-ink-3"
-                      : "border border-line-strong"
+                className={`flex items-center gap-1.5 ${
+                  isActive ? (isWait ? "text-yellow" : "text-brand-ink") : s.state === "done" ? "text-ink-2" : ""
                 }`}
-              />
-              {s.label}
-            </span>
-          </motion.div>
-        ))}
+              >
+                <span
+                  key={isActive ? `active-${pulseKey}` : s.key}
+                  className={`size-2 rounded-full ${
+                    isActive
+                      ? `aurix-breathe ${isWait ? "bg-yellow" : "bg-brand aurix-pulse"}`
+                      : s.state === "done"
+                        ? "bg-ink-3"
+                        : "border border-line-strong"
+                  }`}
+                />
+                {s.label}
+              </span>
+            </motion.div>
+          );
+        })}
         <span className="ml-2 font-mono tabular-nums">{duration((now - pending.startedAt) / 1000)}</span>
       </div>
 
@@ -85,7 +102,7 @@ export function StageBar() {
             <button
               type="button"
               onClick={() => openConfirmModal("dialog")}
-              className="shrink-0 rounded-lg bg-ink px-3.5 py-2 text-[13px] font-medium text-white hover:bg-ink/85"
+              className="aurix-glow-host shrink-0 rounded-lg bg-ink px-3.5 py-2 text-[13px] font-medium text-white hover:bg-ink/85"
             >
               打开确认弹窗
             </button>

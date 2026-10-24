@@ -4,6 +4,7 @@ import type { Tier } from "@shared/Tier";
 
 export type Scenario = { id: string; title: string; icon: string; maxTier: Tier; hint: string; examples: string[] };
 
+/** 空态磁贴用的短示例（一句即可），完整示例仍在左栏展开区 */
 export const SCENARIOS: Scenario[] = [
   {
     id: "transfer",
