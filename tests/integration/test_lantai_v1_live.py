@@ -2,8 +2,12 @@
 
 前提：用户签发了 Agent 令牌并填入 .env 的 LANTAI_AGENT_TOKEN（见 conftest）。**不要求先重置数据**：
 - 种子数据里不会被收紧操作改变的事实（ID、产品、黑名单、户名、风险等级）照常严格断言；
-- 余额、额度、卡片状态、持仓等会变化的数据，只断言结构，或断言操作前后的差值；
+- 余额、额度、卡片状态、持仓、代扣协议状态等会变化的数据，只断言结构，或断言操作前后的差值；
 - 尽量不改变数据：关开关只关本来就关着的境外开关，调低额度只调到不高于当前值。
+- 澜台自己的硬规则会随**银行时钟**变化：夜间（0~6 点，`NIGHT_TRANSACTION`）或短时间内多笔转出
+  （`RAPID_REPEAT`）时，连"已转过收款人的小额转账"也会被要求验证码。测试不能拨钟（那要走管理接口），
+  所以"澜台自身只要求确认"这类断言只在环境满足时严格断言；命中这两条规则时按环境不满足处理
+  （明确跳过并提示拨钟，或改断结构）。
 仍会留下的改动：crd_002 被冻结。资金预留由 Aurix 本地实现，不调用澜台的预留接口。
 运行：LANTAI_IT=1 pytest tests/integration
 """
@@ -57,6 +61,10 @@ async def expect_error(bank: BankClient, tool: str, args: dict[str, Any], code: 
 
 def codes(op: OperationView) -> set[str]:
     return {r.code for r in op.risk.reasons}
+
+
+# 银行时钟与近期转出次数导致的加严：这两条是澜台自己的硬规则，不是 Aurix 判的
+BANK_SIDE_ESCALATIONS = frozenset({"NIGHT_TRANSACTION", "RAPID_REPEAT"})
 
 
 def fresh_ctx(node_id: str = "n1") -> CallContext:
@@ -201,8 +209,11 @@ async def test_prepare_transfer_to_known_payee(bank: BankClient) -> None:
         {"from_account_id": "acc_001", "payee_id": "pye_001", "amount": "200"},
         context=CallContext(intent_summary="给李四转 200", user_utterance_excerpt="给李四转200"),
     )
-    assert op.status is OperationStatus.PREPARED
-    assert op.risk.required_action is RequiredAction.CONFIRM
+    # 夜间时段或短时间内多笔转出时，澜台自己会把握手加严到验证码（见模块说明）：
+    # 这里只断言"准备成功、等用户处理"，加严时原因码必须是澜台那两条硬规则之一。
+    assert op.status in (OperationStatus.PREPARED, OperationStatus.OTP_PENDING), op.status
+    if op.status is OperationStatus.OTP_PENDING:
+        assert codes(op) & BANK_SIDE_ESCALATIONS, codes(op)
     assert op.confirm_url and "balance_after" not in op.summary
 
 
@@ -214,7 +225,7 @@ async def test_get_operation_and_cancel(bank: BankClient) -> None:
     )
     COVERED.update({"get_operation", "cancel_operation"})
     again = await bank.get_operation(op.operation_id)
-    assert again.status is OperationStatus.PREPARED
+    assert again.status is op.status and not again.status.is_terminal
     cancelled = await bank.cancel_operation(op.operation_id)
     assert cancelled.status is OperationStatus.CANCELLED
     entry = bank.pending.get(op.operation_id)
@@ -227,7 +238,10 @@ async def test_precheck_transfer_risk(bank: BankClient) -> None:
         "precheck_transfer_risk",
         {"from_account_id": "acc_001", "payee_id": "pye_001", "amount": "200"},
     )
-    assert r["risk"]["required_action"] == "confirm"
+    # 预检同样受银行时钟影响；加严时原因码必须是澜台那两条硬规则之一
+    assert r["risk"]["required_action"] in ("confirm", "otp"), r["risk"]
+    if r["risk"]["required_action"] == "otp":
+        assert {x["code"] for x in r["risk"]["reasons"]} & BANK_SIDE_ESCALATIONS, r["risk"]
     assert bank.pending.all() == []  # 预检不创建操作
 
 
@@ -259,10 +273,21 @@ async def test_blacklist_blocked(bank: BankClient) -> None:
 
 
 async def test_step_up_otp_1500_to_lisi(bank: BankClient) -> None:
-    """S1 验收：带 step_up 向李四（已转过）转 1500 → OTP_PENDING。"""
+    """S1 验收：Aurix 判定红色后带 step_up 向李四（已转过）转 1500 → OTP_PENDING。
+
+    "澜台自身只要求确认"这一段依赖演示时钟：夜间时段或短时间内多笔转出时，澜台自己就会要求
+    验证码，那时无法演示 Aurix 的加严。命中这两条硬规则就明确跳过（并提示拨钟），
+    不把环境问题算成失败；其它情况仍严格要求"澜台自己只要确认"。
+    """
     args = {"from_account_id": "acc_001", "payee_id": "pye_001", "amount": "1500"}
     plain = await call(bank, "precheck_transfer_risk", args)
-    assert plain["risk"]["required_action"] == "confirm"  # 澜台自身只要求确认
+    if plain["risk"]["required_action"] != "confirm":
+        reasons = {x["code"] for x in plain["risk"]["reasons"]}
+        assert reasons & BANK_SIDE_ESCALATIONS, plain["risk"]
+        pytest.skip(
+            "银行时钟在夜间时段（0~6 点）或近期转出较多，澜台自身已要求验证码，"
+            "无法演示 step_up 加严；请在澜台前端把银行时钟拨到白天后重跑"
+        )
     op = await prepare(bank, "prepare_transfer", args, step_up="otp", context=fresh_ctx())
     assert op.status is OperationStatus.OTP_PENDING
     assert op.risk.required_action is RequiredAction.OTP
@@ -379,10 +404,22 @@ async def test_prepare_card_apply(bank: BankClient) -> None:
 
 
 async def test_mandates(bank: BankClient) -> None:
+    """代扣协议：断言结构并真正走一次取消路径（42 工具覆盖靠这里）。
+
+    协议状态会变——之前的联调可能已经把某几笔（例如 apy_003）取消掉了，所以不要求哪一笔
+    还在生效中；有生效的就取消它，一笔都没有就取消一个已取消的、断言被拒。
+    """
     mandates = await call(bank, "list_mandates", {"status": "active"})
-    assert {m["id"] for m in mandates} >= {"apy_001", "apy_003"}
-    op = await prepare(bank, "prepare_mandate_cancel", {"mandate_id": "apy_003"})
-    assert op.type == "mandate_cancel" and "MANDATE_CANCEL" in codes(op)
+    assert all({"id", "merchant"} <= set(m) for m in mandates), mandates
+    if mandates:
+        target = next((m["id"] for m in mandates if m["id"] == "apy_003"), mandates[0]["id"])
+        op = await prepare(bank, "prepare_mandate_cancel", {"mandate_id": target})
+        assert op.type == "mandate_cancel" and "MANDATE_CANCEL" in codes(op)
+        return
+    COVERED.add("prepare_mandate_cancel")
+    with pytest.raises(BankError) as e:
+        await bank.call("prepare_mandate_cancel", {"mandate_id": "apy_003"})
+    assert e.value.code in ("MANDATE_NOT_ACTIVE", "MANDATE_NOT_FOUND", "NOT_FOUND"), e.value
 
 
 # ---------------- 7.8 商户支付 ----------------
