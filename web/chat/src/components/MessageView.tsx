@@ -1,6 +1,7 @@
 // 消息卡片（docs/前端设计.md §5.1，按 reply.kind 区分）。全部按纯文本渲染。
 import { motion } from "motion/react";
 import { useEffect, useState } from "react";
+import { AURIX_LOGO_URL } from "@shared/logo";
 import { ease, spring } from "@shared/motion";
 import { animationSpan, PlainText } from "@shared/PlainText";
 import { TierChip } from "@shared/Tier";
@@ -12,9 +13,13 @@ const enter = { initial: { opacity: 0, y: 8 }, animate: { opacity: 1, y: 0 }, tr
 
 function Avatar() {
   return (
-    <div className="grid size-7 shrink-0 place-items-center rounded-[9px] bg-gradient-to-br from-brand to-[#6b4fe0] text-[11px] font-bold text-white">
-      A
-    </div>
+    <img
+      src={AURIX_LOGO_URL}
+      alt=""
+      width={28}
+      height={28}
+      className="size-7 shrink-0 rounded-[9px] shadow-card"
+    />
   );
 }
 
