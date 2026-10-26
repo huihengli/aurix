@@ -14,6 +14,8 @@ build/
 
 # 运行时本地数据（SQLite）
 # var/
+var/executor/
+audit.jsonl
 
 # 前端：依赖与构建产物（构建产物由 scripts/build_web.ps1 生成，见 docs/前端设计.md §4）
 node_modules/
