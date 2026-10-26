@@ -159,6 +159,8 @@ const REPLY_KINDS = new Set<ReplyKind>([
   "auth",
   "handoff",
   "error",
+  "off_scope",
+  "identity",
 ]);
 
 function kindOf(kind: string | null): ReplyKind {

@@ -52,13 +52,26 @@ export const AnchorSchema = z
   .passthrough();
 export type Anchor = z.infer<typeof AnchorSchema>;
 
-export const ReplyKind = z.enum(["reply", "ask", "plan", "final", "locked", "auth", "handoff", "error"]);
+export const ReplyKind = z.enum([
+  "reply",
+  "ask",
+  "plan",
+  "final",
+  "locked",
+  "auth",
+  "handoff",
+  "error",
+  // 确定性角色边界（ingress/scope.py）：这一轮不调大模型
+  "off_scope",
+  "identity",
+]);
 export type ReplyKind = z.infer<typeof ReplyKind>;
 
-const ChatSchema = z.object({
+export const ChatSchema = z.object({
   session_id: z.string(),
   trace_id: z.string(),
-  kind: ReplyKind,
+  // 未知 kind 不整包失败：catch 成 reply，避免「结构不符」盖住正文
+  kind: ReplyKind.catch("reply"),
   reply: z.string(),
   options: z.array(z.string()),
   notices: z.array(z.string()),

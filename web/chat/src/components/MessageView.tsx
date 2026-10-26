@@ -74,6 +74,8 @@ const KIND_BANNER: Partial<Record<string, { tone: string; label: string }>> = {
   handoff: { tone: "bg-brand-soft text-brand-ink border-brand/20", label: "已转人工" },
   error: { tone: "bg-sunken text-ink-2 border-line", label: "出错了" },
   auth: { tone: "bg-yellow-soft text-yellow border-yellow/20", label: "需要授权" },
+  off_scope: { tone: "bg-sunken text-ink-2 border-line", label: "不在服务范围" },
+  identity: { tone: "bg-sunken text-ink-2 border-line", label: "身份说明" },
 };
 
 export function MessageView({ m }: { m: Msg }) {
