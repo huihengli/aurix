@@ -1,0 +1,1 @@
+{"seq": 1, "ts": "2026-10-24T15:54:29.663026+01:00", "event": "audit_key", "fields": {"key_id": "4a3809fa0ec9e6ed3e4135b9625c021f", "public_key": "moPBn_xH-vPkI9iJ2qmYzgvjg_5ryBLnRaqQc6UlPEg=", "alg": "ed25519"}, "prev": "0000000000000000000000000000000000000000000000000000000000000000", "hash": "ba6b1ccabe201ec07d15e8b9f402cd1b08f219190fd62111d864d4b685b9fd3f"}
