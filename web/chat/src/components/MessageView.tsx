@@ -86,7 +86,8 @@ export function MessageView({ m }: { m: Msg }) {
   if (m.role === "user")
     return (
       <motion.div {...enter} className="flex justify-end">
-        <div className="max-w-[78%] rounded-2xl rounded-br-md bg-ink px-4 py-2.5 text-[14px] text-white">
+        {/* 用户气泡：蓝紫（与 logo 渐变同族），与助手白卡、确认琥珀拉开层次 */}
+        <div className="max-w-[78%] rounded-2xl rounded-br-md bg-[#2F55E6] px-4 py-2.5 text-[14px] text-white shadow-card">
           <PlainText text={m.text} />
         </div>
       </motion.div>
