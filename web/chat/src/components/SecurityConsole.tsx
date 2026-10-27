@@ -71,6 +71,18 @@ export function SecurityConsole() {
                 {status?.grant_id && <Row k="授权编号"><span className="font-mono">{status.grant_id}</span></Row>}
                 {status?.expires_at && <Row k="到期（银行时间）"><span className="font-mono">{bankClock(status.expires_at)}</span></Row>}
                 {left != null && left > 0 && <Row k="剩余"><span className="font-mono">{duration(left)}</span></Row>}
+                {/* 令牌还在运行时内存里也可能用不了：确认执行器进程停了，或者它重启后丢了绑定 */}
+                <Row k="确认执行器">
+                  {!status ? (
+                    <span className="text-ink-3">未知</span>
+                  ) : !status.executor_online ? (
+                    <span className="font-medium text-red">未运行</span>
+                  ) : !status.executor_linked ? (
+                    <span className="font-medium text-yellow">需重新接入</span>
+                  ) : (
+                    <span className="text-green">在运行</span>
+                  )}
+                </Row>
                 <Row k="会话状态">
                   {locked ? <span className="font-medium text-red">已锁定（熔断）</span> : <span className="text-green">正常</span>}
                 </Row>

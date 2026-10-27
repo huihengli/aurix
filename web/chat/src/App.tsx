@@ -13,7 +13,9 @@ import { TopBar } from "./components/TopBar";
 import { readConfirmMessage } from "./iframeMessages";
 import { useChat } from "./store";
 
-const STATUS_EVERY_MS = 10_000;
+// 5 秒一次：运行时每 3 秒探活一次确认执行器，顶栏据此把"已授权"换成"执行器未运行"，
+// 间隔太长会让用户以为链路还是通的（本机接口，成本可以忽略）
+const STATUS_EVERY_MS = 5_000;
 const OUTBOX_EVERY_MS = 4_000;
 
 export function App() {

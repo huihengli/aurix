@@ -87,6 +87,10 @@ const StatusSchema = z.object({
   authorized: z.boolean(),
   grant_id: z.string().nullable(),
   expires_at: z.string().nullable(),
+  // 确认执行器探活（运行时每几秒探一次）：进程在不在、它还认不认这次授权接入。
+  // 缺省按"在"处理（旧运行时没有这两个字段）：顶栏不该因为拿不到字段就说执行器挂了
+  executor_online: z.boolean().default(true),
+  executor_linked: z.boolean().default(true),
   // 本次启动用的是临时加密密钥（没有 REF_VAULT_KEY）：重启后历史与断点都读不出来
   vault_key_ephemeral: z.boolean().default(false),
 });

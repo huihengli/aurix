@@ -134,6 +134,12 @@ export function TopBar() {
 
       {locked ? (
         <TrustBadge state="danger" label="会话已锁定" />
+      ) : status && !status.executor_online ? (
+        // 执行器进程不在了：运行时内存里的令牌还在，但确认框弹不出来，不能说"已授权"
+        <TrustBadge state="danger" label="执行器未运行" />
+      ) : status?.authorized && !status.executor_linked ? (
+        // 执行器重启过，这次授权接入的通道它已经不认了：重新粘贴同一组令牌即可
+        <TrustBadge state="danger" label="需重新接入" onClick={() => openConfirmModal("authorize")} />
       ) : status?.authorized ? (
         <TrustBadge
           state="ok"

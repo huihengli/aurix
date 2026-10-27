@@ -30,7 +30,7 @@ export type Msg =
       fresh: boolean; // 新到达：做一次淡入
     }
   | { id: string; role: "notice"; tag: string; text: string; options: string[]; fresh: boolean }
-  | { id: string; role: "system"; kind: "auth" | "error" | "unreachable"; text: string };
+  | { id: string; role: "system"; kind: "auth" | "relink" | "error" | "unreachable"; text: string };
 
 export type TraceItem = {
   traceId: string;
@@ -80,6 +80,8 @@ type State = {
   confirmFinished: number | null;
   // 用户刚在授权弹窗里提交令牌成功（时间戳）：授权弹窗据此自动收起
   authorizeFinished: number | null;
+  // 已经提示过"执行器重启过、需要重新接入"（重新接上后复位）
+  relinkNotified: boolean;
   // 历史对话（只读回看）：后端是唯一的真相源，浏览器里不另存一份对话
   historyOpen: boolean;
   conversations: Conversation[];
@@ -239,6 +241,7 @@ export const useChat = create<State>((set, get) => ({
   confirmIdle: false,
   confirmFinished: null,
   authorizeFinished: null,
+  relinkNotified: false,
   historyOpen: false,
   conversations: [],
   conversationsError: false,
@@ -354,14 +357,14 @@ export const useChat = create<State>((set, get) => ({
   refreshStatus: async () => {
     try {
       const status = await api.status();
-      const was = get().status?.authorized ?? false;
+      const was = get().status;
       const warned = get().status?.vault_key_ephemeral ?? false;
       set({ status, statusAt: Date.now(), statusError: false });
       // 刚刚变成"已授权"：不管 iframe 那边有没有报消息，都算授权完成（授权弹窗据此收起）
-      if (!was && status.authorized) set({ authorizeFinished: Date.now() });
+      if (!(was?.authorized ?? false) && status.authorized) set({ authorizeFinished: Date.now() });
       // 之前已授权、现在不是了：多半是运行时重启后内存里的令牌丢了（执行器的授权记录还在，
       // 但它从不保存 Agent 令牌，没法替你重送）。直接说清楚下一步该做什么
-      if (was && !status.authorized) {
+      if ((was?.authorized ?? false) && !status.authorized) {
         set((st) => ({
           messages: [
             ...st.messages,
@@ -374,6 +377,40 @@ export const useChat = create<State>((set, get) => ({
           ],
         }));
       }
+  // 执行器探活由"在"变成"不在"：令牌还在运行时内存里，所以 authorized 仍是 true，
+  // 但确认框已经弹不出来、涉及资金的操作会挂起。这时说清楚"是执行器停了"
+  if ((was?.executor_online ?? true) && !status.executor_online) {
+    set((st) => ({
+      messages: [
+        ...st.messages,
+        {
+          id: uid(),
+          role: "system",
+          kind: "unreachable",
+          text: "确认执行器已停止运行：查询和计划预览照常，但确认框弹不出来，涉及资金的操作会暂停。请重新启动确认执行器（python -m aurix_executor）后刷新页面；这段时间内已提交到银行的操作可以到澜台银行网页的「确认中心」自行确认。",
+        },
+      ],
+    }));
+  }
+  // 执行器重启过：它内存里的绑定没了，这枚通道密钥它不再认。令牌不落盘，只能重新接入。
+  // 用"已经提示过没有"而不是状态跳变：执行器停着的时候 linked 也是假，重启回来才该提示
+  const needsRelink = status.authorized && status.executor_online && !status.executor_linked;
+  if (needsRelink && !get().relinkNotified) {
+    set({ relinkNotified: true });
+    set((st) => ({
+      messages: [
+        ...st.messages,
+        {
+          id: uid(),
+          role: "system",
+          kind: "relink",
+          text: "确认执行器重启过，这次授权接入的通道已经失效（它只把绑定留在内存里）。请打开授权接入弹窗，粘贴同一组令牌；授权编号不用改。",
+        },
+      ],
+    }));
+  } else if (!needsRelink && get().relinkNotified) {
+    set({ relinkNotified: false }); // 重新接入成功：下次再丢还能再提示一次
+  }
       // 临时加密密钥：重启后历史对话与断点恢复都读不出来。只在第一次发现时提醒一次
       if (status.vault_key_ephemeral && !warned) {
         set((st) => ({

@@ -6,7 +6,7 @@
   （计划经事件同步推进的结果）与用户级 `GET /outbox`（提醒、异常、预留缺口）；
 - 审计回放的只读接口：`GET /audit/anchor`（外部锚定：执行器公钥指纹与最新检查点）、
   `GET /audit/trace/{trace_id}`（按 trace 回放一轮的决策链路）；
-- 状态 `GET /status`（银行时间、授权有效期），聊天页顶栏与安全控制台用；
+- 状态 `GET /status`（银行时间、授权有效期、执行器探活），聊天页顶栏与安全控制台用；
   `GET /sessions/{id}/state`（是否有确认在等用户，只有类型），聊天页阶段条用；
 - 对话历史（只读回看）：`GET /sessions`（最近几段对话）与 `GET /sessions/{id}/history`
   （一段对话里用户当时看到的文字）。只返回当前授权用户自己的记录，不含号码原文与凭据；
@@ -31,6 +31,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from aurix_agent.bank import BankClient, BankError
+from aurix_agent.confirm_client.health import ExecutorHealth
 from aurix_agent.graph.history import MAX_TURNS
 from aurix_agent.llm import LLMClient
 from aurix_agent.runtime.credentials import (
@@ -126,6 +127,13 @@ def create_app(
     clk: Clock = clock or BackendSyncedClock(settings.bank_tz)
     credentials = CredentialStore(clk)
     runtime: AgentRuntime | None = None
+    # 执行器探活：内存里的令牌不会因为执行器退出而失效，`/status` 靠它把"链路不通"报出去
+    executor_health = ExecutorHealth(
+        settings.executor_url,
+        credentials,
+        transport=executor_transport,
+        interval=settings.executor_probe_seconds,
+    )
 
     def get_runtime() -> AgentRuntime:
         """首次对话时才创建（审计文件、预留账本落在数据目录里）。"""
@@ -147,13 +155,19 @@ def create_app(
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         poller: asyncio.Task[None] | None = None
+        prober: asyncio.Task[None] | None = None
         if event_poll_seconds is not None:
             poller = asyncio.create_task(_poll(event_poll_seconds))
+        if settings.executor_probe_seconds > 0:
+            prober = asyncio.create_task(executor_health.run())
         try:
             yield
         finally:
             if poller is not None:
                 poller.cancel()
+            if prober is not None:
+                prober.cancel()
+            await executor_health.aclose()
             if runtime is not None:
                 await runtime.aclose()
 
@@ -171,6 +185,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.credentials = credentials
+    app.state.executor_health = executor_health
     app.state.runtime = None
     # 聊天页可以把执行器的确认应用当弹窗嵌进 iframe，所以 frame-src 只放行执行器那一个源；
     # connect-src 仍是 'self'：聊天页的脚本依旧连不到执行器，只能"显示"它。
@@ -299,7 +314,12 @@ def create_app(
 
     @app.get("/status")
     async def status(request: Request) -> JSONResponse:
-        """银行时间与授权状态（`docs/前端设计.md` §6 缺口 #7）。不含令牌与通道密钥。
+        """银行时间、授权状态与确认执行器探活（`docs/前端设计.md` §6 缺口 #7、#14）。
+
+        不含令牌与通道密钥。`executor_online` / `executor_linked` 是探活结论：执行器进程
+        退出后运行时内存里的令牌不会失效，只报 `authorized` 会让顶栏一直显示"已授权"，
+        而实际上确认框根本弹不出来；`executor_linked` 为假说明执行器重启过、这次授权接入
+        的通道已经不在它手里了（只能由用户重新粘贴令牌）。
 
         `vault_key_ephemeral`：本次启动用的是临时加密密钥（`.env` 没配 `REF_VAULT_KEY`），
         重启后历史对话与断点恢复都读不出来——聊天页据此提醒用户，免得以为"历史莫名其妙没了"。
@@ -307,12 +327,15 @@ def create_app(
         if not _is_loopback(request):
             return JSONResponse({"code": "FORBIDDEN", "message": "只接受本机连接"}, 403)
         cred = credentials.current()
+        health = executor_health.snapshot()
         return JSONResponse(
             {
                 "bank_time": clk.now().isoformat(),
                 "authorized": cred is not None,
                 "grant_id": cred.grant_id if cred else None,
                 "expires_at": cred.expires_at.isoformat() if cred else None,
+                "executor_online": health.online,
+                "executor_linked": health.linked,
                 "vault_key_ephemeral": settings.ref_vault_key is None,
             }
         )
