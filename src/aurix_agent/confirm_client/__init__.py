@@ -2,6 +2,7 @@
 
 from aurix_agent.confirm_client.client import ConfirmClient
 from aurix_agent.confirm_client.expected import build_expected
+from aurix_agent.confirm_client.health import ExecutorHealth, HealthSnapshot
 from aurix_agent.confirm_client.models import (
     AgentConfirmationOutcome,
     AgentOutcomeStatus,
@@ -19,8 +20,10 @@ __all__ = [
     "AgentStep",
     "ConfirmClient",
     "ConfirmationOutcome",
+    "ExecutorHealth",
     "Expected",
     "FundFrom",
+    "HealthSnapshot",
     "OutcomeStatus",
     "build_expected",
     "payload_hash",

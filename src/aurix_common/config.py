@@ -74,6 +74,9 @@ class RuntimeSettings(CommonSettings):
     # 见 docs/前端设计.md §3.2）；用别的主机名打开页面时重定向过来
     chat_host: str = "localhost"
     executor_url: str = "http://127.0.0.1:8200"
+    # 执行器探活间隔（秒）：内存里的令牌不会因为执行器退出而失效，`/status` 靠探活报出
+    # "确认链路还通不通"。设为 0 关闭探活（测试用）
+    executor_probe_seconds: float = 3.0
 
     # 澜台 /api/v1 客户端
     # Agent 令牌（lt_a_ 前缀）：开发期由用户在澜台"助手授权"页签发后手动填入 .env。

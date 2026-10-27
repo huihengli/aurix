@@ -2,10 +2,22 @@
 // 执行器那边（iframe 里的另一个源），聊天页能做的只有打开、关闭，以及认执行器发来的固定消息。
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { api } from "../chat/src/api";
+import { api, type Status } from "../chat/src/api";
 import { ConfirmModal } from "../chat/src/components/ConfirmModal";
 import { readConfirmMessage } from "../chat/src/iframeMessages";
 import { useChat } from "../chat/src/store";
+
+/** 一份"已授权、执行器在跑"的状态：各用例只覆盖自己关心的字段。 */
+const statusOf = (over: Partial<Status> = {}): Status => ({
+  bank_time: "2026-10-24T13:00:00+08:00",
+  authorized: true,
+  grant_id: "grt_x",
+  expires_at: null,
+  executor_online: true,
+  executor_linked: true,
+  vault_key_ephemeral: false,
+  ...over,
+});
 
 afterEach(() => {
   cleanup();
@@ -299,17 +311,8 @@ describe("确认结束后自动收起的两条独立信号", () => {
     expect(useChat.getState().confirmFinished).toBeNull();
   });
   it("运行时重启导致授权丢失时，在对话里说清情况和下一步", async () => {
-    useChat.setState({
-      messages: [],
-      status: { bank_time: "2026-10-24T13:00:00+08:00", authorized: true, grant_id: "grt_x", expires_at: null, vault_key_ephemeral: false },
-    });
-    vi.spyOn(api, "status").mockResolvedValue({
-      bank_time: "2026-10-24T13:01:00+08:00",
-      authorized: false,
-      grant_id: null,
-      expires_at: null,
-      vault_key_ephemeral: false,
-    });
+    useChat.setState({ messages: [], status: statusOf() });
+    vi.spyOn(api, "status").mockResolvedValue(statusOf({ authorized: false, grant_id: null }));
     await useChat.getState().refreshStatus();
     const last = useChat.getState().messages.at(-1);
     expect(last?.role).toBe("system");
@@ -319,52 +322,68 @@ describe("确认结束后自动收起的两条独立信号", () => {
   it("状态从未授权变成已授权也算授权完成（不依赖 iframe 消息）", async () => {
     useChat.setState({
       messages: [],
-      status: { bank_time: "2026-10-24T13:00:00+08:00", authorized: false, grant_id: null, expires_at: null, vault_key_ephemeral: false },
+      status: statusOf({ authorized: false, grant_id: null }),
       authorizeFinished: null,
     });
-    vi.spyOn(api, "status").mockResolvedValue({
-      bank_time: "2026-10-24T13:01:00+08:00",
-      authorized: true,
-      grant_id: "grt_x",
-      expires_at: null,
-      vault_key_ephemeral: false,
-    });
+    vi.spyOn(api, "status").mockResolvedValue(statusOf());
     await useChat.getState().refreshStatus();
     expect(useChat.getState().authorizeFinished).not.toBeNull();
   });
 
   it("打开弹窗时本来就已授权，不会因此自动关", async () => {
-    useChat.setState({
-      messages: [],
-      status: { bank_time: "2026-10-24T13:00:00+08:00", authorized: true, grant_id: "grt_x", expires_at: null, vault_key_ephemeral: false },
-      authorizeFinished: null,
-    });
-    vi.spyOn(api, "status").mockResolvedValue({
-      bank_time: "2026-10-24T13:01:00+08:00",
-      authorized: true,
-      grant_id: "grt_x",
-      expires_at: null,
-      vault_key_ephemeral: false,
-    });
+    useChat.setState({ messages: [], status: statusOf(), authorizeFinished: null });
+    vi.spyOn(api, "status").mockResolvedValue(statusOf());
     await useChat.getState().refreshStatus();
     expect(useChat.getState().authorizeFinished).toBeNull();
   });
 
   it("临时加密密钥只提醒一次（历史对话重启后会读不出来）", async () => {
     useChat.setState({ messages: [], status: null });
-    vi.spyOn(api, "status").mockResolvedValue({
-      bank_time: "2026-10-24T13:00:00+08:00",
-      authorized: false,
-      grant_id: null,
-      expires_at: null,
-      vault_key_ephemeral: true,
-    });
+    vi.spyOn(api, "status").mockResolvedValue(
+      statusOf({ authorized: false, grant_id: null, vault_key_ephemeral: true }),
+    );
     await useChat.getState().refreshStatus();
     await useChat.getState().refreshStatus();
     const warnings = useChat
       .getState()
       .messages.filter((m) => "text" in m && m.text.includes("临时加密密钥"));
     expect(warnings).toHaveLength(1);
+  });
+
+  it("执行器停掉时说清链路断了：令牌还在，但确认框弹不出来", async () => {
+    // 令牌在运行时内存里，执行器进程没了它不会失效——所以 authorized 仍是 true
+    useChat.setState({ messages: [], status: statusOf(), relinkNotified: false });
+    // 进程不在时 linked 也是假（谈不上"认不认这枚密钥"）：只该提示"执行器未运行"
+    vi.spyOn(api, "status").mockResolvedValue(
+      statusOf({ executor_online: false, executor_linked: false }),
+    );
+    await useChat.getState().refreshStatus();
+    const sys = useChat.getState().messages.filter((m) => m.role === "system");
+    expect(sys).toHaveLength(1);
+    const last = sys.at(-1);
+    expect(last?.role === "system" && last.kind).toBe("unreachable");
+    expect(last?.role === "system" && last.text).toContain("确认执行器已停止运行");
+    expect(useChat.getState().status?.authorized).toBe(true);
+  });
+
+  it("执行器重启过（绑定没了）时提示重新接入，重启前后各报一次不重复", async () => {
+    useChat.setState({ messages: [], status: statusOf(), relinkNotified: false });
+    // 先停掉：只说"未运行"
+    vi.spyOn(api, "status").mockResolvedValue(
+      statusOf({ executor_online: false, executor_linked: false }),
+    );
+    await useChat.getState().refreshStatus();
+    // 重启回来：进程在，但这枚通道密钥它不认了
+    vi.mocked(api.status).mockResolvedValue(statusOf({ executor_linked: false }));
+    await useChat.getState().refreshStatus();
+    await useChat.getState().refreshStatus(); // 再轮询一次不会重复提示
+    const relink = useChat.getState().messages.filter((m) => m.role === "system" && m.kind === "relink");
+    expect(relink).toHaveLength(1);
+    expect(relink[0]?.role === "system" && relink[0].text).toContain("授权接入弹窗");
+    // 重新接入成功之后复位：下次再丢还能再提示一次
+    vi.mocked(api.status).mockResolvedValue(statusOf());
+    await useChat.getState().refreshStatus();
+    expect(useChat.getState().relinkNotified).toBe(false);
   });
 });
 
@@ -382,6 +401,7 @@ describe("确认弹窗的自动打开", () => {
     vi.spyOn(api, "sessionState").mockResolvedValue({
       awaiting_confirmation: true,
       kind: "bank",
+      turn_in_progress: true,
       progress: [{ event: "confirmation", detail: "bank · awaiting", seq: 1 }],
     });
     useChat.setState({ sessionId: "web_test", pending, confirmModal: null, dialogSeen: false });
@@ -399,6 +419,7 @@ describe("确认弹窗的自动打开", () => {
     vi.spyOn(api, "sessionState").mockResolvedValue({
       awaiting_confirmation: false,
       kind: null,
+      turn_in_progress: true,
       progress: [],
     });
     useChat.setState({ sessionId: "web_test", pending, confirmModal: null, dialogSeen: false });

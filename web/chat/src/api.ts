@@ -52,13 +52,26 @@ export const AnchorSchema = z
   .passthrough();
 export type Anchor = z.infer<typeof AnchorSchema>;
 
-export const ReplyKind = z.enum(["reply", "ask", "plan", "final", "locked", "auth", "handoff", "error"]);
+export const ReplyKind = z.enum([
+  "reply",
+  "ask",
+  "plan",
+  "final",
+  "locked",
+  "auth",
+  "handoff",
+  "error",
+  // 确定性角色边界（ingress/scope.py）：这一轮不调大模型
+  "off_scope",
+  "identity",
+]);
 export type ReplyKind = z.infer<typeof ReplyKind>;
 
-const ChatSchema = z.object({
+export const ChatSchema = z.object({
   session_id: z.string(),
   trace_id: z.string(),
-  kind: ReplyKind,
+  // 未知 kind 不整包失败：catch 成 reply，避免「结构不符」盖住正文
+  kind: ReplyKind.catch("reply"),
   reply: z.string(),
   options: z.array(z.string()),
   notices: z.array(z.string()),
@@ -74,6 +87,10 @@ const StatusSchema = z.object({
   authorized: z.boolean(),
   grant_id: z.string().nullable(),
   expires_at: z.string().nullable(),
+  // 确认执行器探活（运行时每几秒探一次）：进程在不在、它还认不认这次授权接入。
+  // 缺省按"在"处理（旧运行时没有这两个字段）：顶栏不该因为拿不到字段就说执行器挂了
+  executor_online: z.boolean().default(true),
+  executor_linked: z.boolean().default(true),
   // 本次启动用的是临时加密密钥（没有 REF_VAULT_KEY）：重启后历史与断点都读不出来
   vault_key_ephemeral: z.boolean().default(false),
 });
@@ -96,6 +113,8 @@ export type ProgressStep = z.infer<typeof ProgressStepSchema>;
 const SessionStateSchema = z.object({
   awaiting_confirmation: z.boolean(),
   kind: z.enum(["bank", "agent"]).nullable(),
+  // 这一轮是否还在处理：刷新/切走时那个页面拿不到回复，只能靠它接着等（旧运行时缺省为否）
+  turn_in_progress: z.boolean().default(false),
   // 当前/最近一轮的审计步骤摘要（harness 式步骤条），可缺省兼容旧运行时
   progress: z.array(ProgressStepSchema).optional().default([]),
 });

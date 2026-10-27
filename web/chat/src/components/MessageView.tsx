@@ -1,6 +1,7 @@
 // 消息卡片（docs/前端设计.md §5.1，按 reply.kind 区分）。全部按纯文本渲染。
 import { motion } from "motion/react";
 import { useEffect, useState } from "react";
+import { AURIX_LOGO_URL } from "@shared/logo";
 import { ease, spring } from "@shared/motion";
 import { animationSpan, PlainText } from "@shared/PlainText";
 import { TierChip } from "@shared/Tier";
@@ -12,9 +13,13 @@ const enter = { initial: { opacity: 0, y: 8 }, animate: { opacity: 1, y: 0 }, tr
 
 function Avatar() {
   return (
-    <div className="grid size-7 shrink-0 place-items-center rounded-[9px] bg-gradient-to-br from-brand to-[#6b4fe0] text-[11px] font-bold text-white">
-      A
-    </div>
+    <img
+      src={AURIX_LOGO_URL}
+      alt=""
+      width={28}
+      height={28}
+      className="size-7 shrink-0 rounded-[9px] shadow-card"
+    />
   );
 }
 
@@ -74,6 +79,14 @@ const KIND_BANNER: Partial<Record<string, { tone: string; label: string }>> = {
   handoff: { tone: "bg-brand-soft text-brand-ink border-brand/20", label: "已转人工" },
   error: { tone: "bg-sunken text-ink-2 border-line", label: "出错了" },
   auth: { tone: "bg-yellow-soft text-yellow border-yellow/20", label: "需要授权" },
+  off_scope: { tone: "bg-sunken text-ink-2 border-line", label: "不在服务范围" },
+  identity: { tone: "bg-sunken text-ink-2 border-line", label: "身份说明" },
+};
+
+// 系统消息的固定标题：授权接入（未接入 / 需要重新接入）。error / unreachable 只有正文
+const SYSTEM_TITLE: Partial<Record<"auth" | "relink", string>> = {
+  auth: "尚未完成授权接入，或授权已过期",
+  relink: "需要重新接入授权",
 };
 
 export function MessageView({ m }: { m: Msg }) {
@@ -84,7 +97,8 @@ export function MessageView({ m }: { m: Msg }) {
   if (m.role === "user")
     return (
       <motion.div {...enter} className="flex justify-end">
-        <div className="max-w-[78%] rounded-2xl rounded-br-md bg-ink px-4 py-2.5 text-[14px] text-white">
+        {/* 用户气泡：蓝紫（与 logo 渐变同族），与助手白卡、确认琥珀拉开层次 */}
+        <div className="max-w-[78%] rounded-2xl rounded-br-md bg-[#2F55E6] px-4 py-2.5 text-[14px] text-white shadow-card">
           <PlainText text={m.text} />
         </div>
       </motion.div>
@@ -95,23 +109,23 @@ export function MessageView({ m }: { m: Msg }) {
       <motion.div {...enter} className="flex gap-3">
         <Avatar />
         <div className="max-w-[78%] rounded-2xl rounded-tl-md border border-line bg-surface px-4 py-3 text-[14px]">
-          {m.kind === "auth" ? (
-            <>
-              <div className="font-medium">尚未完成授权接入，或授权已过期</div>
-              {m.text && <div className="mt-1 text-[13px] text-ink-2">{m.text}</div>}
-              <div className="mt-1 text-[13px] text-ink-2">
-                请在澜台"助手授权"页签发令牌后，到授权接入弹窗粘贴。令牌不要发到聊天里。
-              </div>
-              <button
-                type="button"
-                onClick={() => openConfirmModal("authorize")}
-                className="mt-3 inline-block rounded-lg bg-ink px-3.5 py-2 text-[13px] font-medium text-white"
-              >
-                打开授权接入页
-              </button>
-            </>
-          ) : (
-            <div className="text-ink-2">{m.text}</div>
+          {m.kind !== "error" && m.kind !== "unreachable" && (
+            <div className="font-medium">{SYSTEM_TITLE[m.kind]}</div>
+          )}
+          {m.text && <div className="mt-1 text-[13px] text-ink-2">{m.text}</div>}
+          {m.kind === "auth" && (
+            <div className="mt-1 text-[13px] text-ink-2">
+              请在澜台"助手授权"页签发令牌后，到授权接入弹窗粘贴。令牌不要发到聊天里。
+            </div>
+          )}
+          {(m.kind === "auth" || m.kind === "relink") && (
+            <button
+              type="button"
+              onClick={() => openConfirmModal("authorize")}
+              className="mt-3 inline-block rounded-lg bg-ink px-3.5 py-2 text-[13px] font-medium text-white"
+            >
+              打开授权接入页
+            </button>
           )}
         </div>
       </motion.div>

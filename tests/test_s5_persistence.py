@@ -124,7 +124,8 @@ async def test_executor_down_suspend_restart_then_event_sync_completes(tmp_path:
         reply = await s1.handle(f"给张三转200，账号{NEW_PAYEE_ACCOUNT}")
         assert reply.plan is not None and reply.plan["status"] == PlanStatus.SUSPENDED
         op = next(iter(r.bank.ops.values()))
-        assert f"/confirm/{op.id}" in reply.text
+        # 只给说法，不给澜台后端的裸链接（那个地址直接打开时没有登录态，只会报错）
+        assert "确认中心" in reply.text and "/confirm/" not in reply.text
         await rt1.aclose()  # 运行时停掉
 
         # 落盘内容里没有号码原文、令牌、余额

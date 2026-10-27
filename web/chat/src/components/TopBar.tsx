@@ -1,4 +1,5 @@
 // 顶栏：品牌、银行时间、可信徽章、会话与主操作。信息降噪，把状态做成一眼可读的徽章。
+import { AURIX_LOGO_URL } from "@shared/logo";
 import { bankClock, duration } from "@shared/format";
 import { bankNow, useChat } from "../store";
 import { useNow } from "../useNow";
@@ -105,9 +106,13 @@ export function TopBar() {
   return (
     <header className="flex h-14 shrink-0 items-center gap-3 border-b border-line bg-surface/90 px-5 backdrop-blur">
       <div className="flex items-center gap-2.5">
-        <div className="grid size-8 place-items-center rounded-[10px] bg-gradient-to-br from-brand to-[#5b3fd4] text-sm font-bold text-white shadow-glow">
-          A
-        </div>
+        <img
+          src={AURIX_LOGO_URL}
+          alt=""
+          width={32}
+          height={32}
+          className="size-8 rounded-[10px] shadow-glow"
+        />
         <div>
           <div className="text-[15px] font-semibold leading-tight tracking-[-0.01em]">Aurix</div>
           <div className="text-[11px] leading-tight text-ink-3">个人银行助手</div>
@@ -129,6 +134,12 @@ export function TopBar() {
 
       {locked ? (
         <TrustBadge state="danger" label="会话已锁定" />
+      ) : status && !status.executor_online ? (
+        // 执行器进程不在了：运行时内存里的令牌还在，但确认框弹不出来，不能说"已授权"
+        <TrustBadge state="danger" label="执行器未运行" />
+      ) : status?.authorized && !status.executor_linked ? (
+        // 执行器重启过，这次授权接入的通道它已经不认了：重新粘贴同一组令牌即可
+        <TrustBadge state="danger" label="需重新接入" onClick={() => openConfirmModal("authorize")} />
       ) : status?.authorized ? (
         <TrustBadge
           state="ok"

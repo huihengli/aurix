@@ -4,7 +4,8 @@
 - **运行时通道**（`/confirmations`、`/agent-confirmations`、`/approvals/verify`、
   `/sessions/*/lock`）：
   出示授权接入时交给运行时的通道密钥（`Authorization: Bearer rk_…`），只能发起、查询、取消确认，
-  核销放行凭证，不能操作确认框。
+  核销放行凭证，不能操作确认框。另有 `GET /health`：运行时定时探活，判断进程在不在、
+  它还认不认这枚通道密钥（执行器重启后内存里的绑定就没了）。
 - **确认 UI 通道**（`/ui/*`）：授权接入页签发的 UI 会话（Cookie `aurix_ui` 或请求头
   `X-Aurix-UI-Session`），只有它能看确认框、提交用户的点击和验证码。运行时拿不到 UI 会话。
   确认应用（授权接入页 + 确认窗口）的静态文件挂在 `/ui/app/`，根地址重定向过去；
@@ -258,6 +259,20 @@ def create_app(
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
         return {"status": "ok", "service": "executor", "env": settings.app_env.value}
+
+    @app.get("/health")
+    async def health(request: Request) -> JSONResponse:
+        """运行时探活：每几秒调一次，判断"确认链路还通不通"（`aurix_agent.confirm_client.health`）。
+
+        不带通道密钥时只说明进程活着（与 `/healthz` 一样），不带任何授权信息。带上授权接入时
+        发给运行时的通道密钥时多回一个 `link`：`ok` 表示执行器还认这次授权接入；`unknown`
+        表示它没见过这枚密钥——执行器重启后内存里的绑定就没了（令牌不落盘、进程也不保存），
+        只能由用户重新粘贴令牌，运行时据此提示用户重新接入。
+        """
+        body: dict[str, Any] = {"status": "ok", "service": "executor"}
+        if request.headers.get("authorization"):
+            body["link"] = "ok" if runtime_binding(request) is not None else "unknown"
+        return JSONResponse(body)
 
     # ---------------- 运行时通道：银行操作确认 ----------------
 

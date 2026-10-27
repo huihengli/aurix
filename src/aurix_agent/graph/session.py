@@ -208,6 +208,19 @@ class Session:
         self._lock = asyncio.Lock()
         self._turn_text = ""
         self._screen: _PendingScreen | None = None
+        # 正在处理中的轮次（同时挂着多个请求也能数清楚）：聊天页刷新/切走后靠它接着等，
+        # 见下面的 `turn_in_progress`
+        self._turns_in_flight = 0
+
+    @property
+    def turn_in_progress(self) -> bool:
+        """此刻是否有轮次正在处理。
+
+        回复只会写进对话历史、并且只推给发起请求的那个页面：刷新页面或切到别的对话时，
+        这个页面拿不到那条回复。聊天页用 `GET /sessions/{id}/state` 的 `turn_in_progress`
+        判断"这一轮还在办"，办完后重新读历史把回复补齐（`docs/前端设计.md` §5.7）。
+        """
+        return self._turns_in_flight > 0
 
     # ======================================================================
     # 持久化
@@ -240,16 +253,20 @@ class Session:
     async def handle(self, text: str) -> Reply:
         await self._sync_clock()
         await self.sync_events()
-        async with self._lock:
-            try:
-                step = await self._turn(text)
-            finally:
-                self._drop_screen()
-        reply = step if isinstance(step, Reply) else await self._run_plan(step)
-        self._share_bans()
-        self.save()
-        await self._witness()
-        return reply
+        self._turns_in_flight += 1
+        try:
+            async with self._lock:
+                try:
+                    step = await self._turn(text)
+                finally:
+                    self._drop_screen()
+            reply = step if isinstance(step, Reply) else await self._run_plan(step)
+            self._share_bans()
+            self.save()
+            await self._witness()
+            return reply
+        finally:
+            self._turns_in_flight -= 1
 
     async def _turn(self, text: str) -> Reply | _PlanStart:
         st = self.state
@@ -825,7 +842,6 @@ class Session:
                     code=nr.code,
                     message=nr.message,
                     changed=nr.changed,
-                    confirm_url=nr.confirm_url,
                     result_ref=str((nr.result or {}).get("transaction_id") or "") or None,
                 )
             )

@@ -231,3 +231,28 @@ describe("确认框内容指纹", () => {
     );
   });
 });
+
+describe("/chat 响应结构（ReplyKind）", () => {
+  const base = {
+    session_id: "web_1",
+    trace_id: "trc_1",
+    reply: "我是 Aurix，只负责你在澜台银行的个人金融业务。",
+    options: [],
+    notices: [],
+    plan_view: null,
+    anchor: null,
+  };
+
+  it("接受角色边界的 off_scope / identity", async () => {
+    const { ChatSchema } = await import("../chat/src/api");
+    expect(ChatSchema.parse({ ...base, kind: "off_scope" }).kind).toBe("off_scope");
+    expect(ChatSchema.parse({ ...base, kind: "identity" }).kind).toBe("identity");
+  });
+
+  it("未知 kind 不整包失败，降级为 reply", async () => {
+    const { ChatSchema } = await import("../chat/src/api");
+    const parsed = ChatSchema.parse({ ...base, kind: "brand_new_kind" });
+    expect(parsed.kind).toBe("reply");
+    expect(parsed.reply).toContain("Aurix");
+  });
+});

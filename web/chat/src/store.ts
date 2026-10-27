@@ -30,7 +30,7 @@ export type Msg =
       fresh: boolean; // 新到达：做一次淡入
     }
   | { id: string; role: "notice"; tag: string; text: string; options: string[]; fresh: boolean }
-  | { id: string; role: "system"; kind: "auth" | "error" | "unreachable"; text: string };
+  | { id: string; role: "system"; kind: "auth" | "relink" | "error" | "unreachable"; text: string };
 
 export type TraceItem = {
   traceId: string;
@@ -48,12 +48,14 @@ type State = {
   messages: Msg[];
   // awaiting：此刻有确认框在等用户；confirmed：本轮等过确认（之后进入执行）
   // autoOpened：这一轮已经自动把确认弹窗打开过一次（用户手动关掉后不再强开）
+  // resumed：这一轮不是本页发出的（刷新/切走时还在办），办完后用历史补齐，回复不会再推过来
   pending: {
     text: string;
     startedAt: number;
     awaiting: boolean;
     confirmed: boolean;
     autoOpened: boolean;
+    resumed?: boolean;
     // 运行时返回的当前轮审计步骤摘要（细粒度 harness 文案）
     progress: ProgressStep[];
   } | null;
@@ -80,6 +82,8 @@ type State = {
   confirmFinished: number | null;
   // 用户刚在授权弹窗里提交令牌成功（时间戳）：授权弹窗据此自动收起
   authorizeFinished: number | null;
+  // 已经提示过"执行器重启过、需要重新接入"（重新接上后复位）
+  relinkNotified: boolean;
   // 历史对话（只读回看）：后端是唯一的真相源，浏览器里不另存一份对话
   historyOpen: boolean;
   conversations: Conversation[];
@@ -102,7 +106,8 @@ type State = {
   closeReplay: () => void;
   focusNode: (node: string | null) => void;
   settle: (id: string) => void;
-  hydrate: () => Promise<void>;
+  restore: () => Promise<void>;
+  hydrate: (force?: boolean) => Promise<void>;
   refreshConversations: () => Promise<void>;
   toggleHistory: () => void;
   closeHistory: () => void;
@@ -159,6 +164,8 @@ const REPLY_KINDS = new Set<ReplyKind>([
   "auth",
   "handoff",
   "error",
+  "off_scope",
+  "identity",
 ]);
 
 function kindOf(kind: string | null): ReplyKind {
@@ -237,6 +244,7 @@ export const useChat = create<State>((set, get) => ({
   confirmIdle: false,
   confirmFinished: null,
   authorizeFinished: null,
+  relinkNotified: false,
   historyOpen: false,
   conversations: [],
   conversationsError: false,
@@ -248,6 +256,7 @@ export const useChat = create<State>((set, get) => ({
     const text = raw.trim();
     const s = get();
     if (!text || s.pending || s.locked) return;
+    const sid = s.sessionId; // 这一轮属于哪段对话：回来的回复只能落回这段
     set({
       messages: [...s.messages, { id: uid(), role: "user", text }],
       pending: {
@@ -262,7 +271,10 @@ export const useChat = create<State>((set, get) => ({
     });
     try {
       // /chat 在等确认框时最长挂起约 330 秒：这里不设超时，输入框以外的功能照常可用
-      const r = await api.chat(get().sessionId, text);
+      const r = await api.chat(sid, text);
+      // 等回复的这段时间换了对话（只有刷新后才可能，切换本身被 pending 挡住）：
+      // 回复会写进那段对话的历史，切回去就能看到；绝不能塞进当前这段
+      if (get().sessionId !== sid) return;
       set((st) => ({
         messages: [
           ...st.messages.map((m) => ("fresh" in m ? { ...m, fresh: false } : m)),
@@ -289,6 +301,7 @@ export const useChat = create<State>((set, get) => ({
     } catch (e) {
       const err = e instanceof ApiError ? e : new ApiError("UNKNOWN", "出错了，请稍后再试", 0);
       const kind = err.code === "NOT_AUTHORIZED" ? "auth" : err.code === "NETWORK" ? "unreachable" : "error";
+      if (get().sessionId !== sid) return; // 同上：报错也不该记到别的对话里
       set((st) => ({ messages: [...st.messages, { id: uid(), role: "system", kind, text: err.message }] }));
     } finally {
       // 这一轮如果在等确认，等它结束（/chat 返回）也是"确认已经处理完"的独立信号：
@@ -316,8 +329,17 @@ export const useChat = create<State>((set, get) => ({
 
   pollPending: async () => {
     if (!get().pending) return;
+    const sid = get().sessionId;
     try {
-      const st = await api.sessionState(get().sessionId);
+      const st = await api.sessionState(sid);
+      if (get().sessionId !== sid || !get().pending) return;
+      // 刷新/切走之前那一轮现在办完了：它的回复只会写进历史，不会再推给这个页面，
+      // 所以重新读一遍历史把它补齐（`docs/前端设计.md` §5.7）
+      if (get().pending?.resumed && !st.turn_in_progress) {
+        set({ pending: null });
+        await get().hydrate(true);
+        return;
+      }
       set((s) =>
         s.pending
           ? {
@@ -352,14 +374,14 @@ export const useChat = create<State>((set, get) => ({
   refreshStatus: async () => {
     try {
       const status = await api.status();
-      const was = get().status?.authorized ?? false;
+      const was = get().status;
       const warned = get().status?.vault_key_ephemeral ?? false;
       set({ status, statusAt: Date.now(), statusError: false });
       // 刚刚变成"已授权"：不管 iframe 那边有没有报消息，都算授权完成（授权弹窗据此收起）
-      if (!was && status.authorized) set({ authorizeFinished: Date.now() });
+      if (!(was?.authorized ?? false) && status.authorized) set({ authorizeFinished: Date.now() });
       // 之前已授权、现在不是了：多半是运行时重启后内存里的令牌丢了（执行器的授权记录还在，
       // 但它从不保存 Agent 令牌，没法替你重送）。直接说清楚下一步该做什么
-      if (was && !status.authorized) {
+      if ((was?.authorized ?? false) && !status.authorized) {
         set((st) => ({
           messages: [
             ...st.messages,
@@ -372,6 +394,40 @@ export const useChat = create<State>((set, get) => ({
           ],
         }));
       }
+  // 执行器探活由"在"变成"不在"：令牌还在运行时内存里，所以 authorized 仍是 true，
+  // 但确认框已经弹不出来、涉及资金的操作会挂起。这时说清楚"是执行器停了"
+  if ((was?.executor_online ?? true) && !status.executor_online) {
+    set((st) => ({
+      messages: [
+        ...st.messages,
+        {
+          id: uid(),
+          role: "system",
+          kind: "unreachable",
+          text: "确认执行器已停止运行：查询和计划预览照常，但确认框弹不出来，涉及资金的操作会暂停。请重新启动确认执行器（python -m aurix_executor）后刷新页面；这段时间内已提交到银行的操作可以到澜台银行网页的「确认中心」自行确认。",
+        },
+      ],
+    }));
+  }
+  // 执行器重启过：它内存里的绑定没了，这枚通道密钥它不再认。令牌不落盘，只能重新接入。
+  // 用"已经提示过没有"而不是状态跳变：执行器停着的时候 linked 也是假，重启回来才该提示
+  const needsRelink = status.authorized && status.executor_online && !status.executor_linked;
+  if (needsRelink && !get().relinkNotified) {
+    set({ relinkNotified: true });
+    set((st) => ({
+      messages: [
+        ...st.messages,
+        {
+          id: uid(),
+          role: "system",
+          kind: "relink",
+          text: "确认执行器重启过，这次授权接入的通道已经失效（它只把绑定留在内存里）。请打开授权接入弹窗，粘贴同一组令牌；授权编号不用改。",
+        },
+      ],
+    }));
+  } else if (!needsRelink && get().relinkNotified) {
+    set({ relinkNotified: false }); // 重新接入成功：下次再丢还能再提示一次
+  }
       // 临时加密密钥：重启后历史对话与断点恢复都读不出来。只在第一次发现时提醒一次
       if (status.vault_key_ephemeral && !warned) {
         set((st) => ({
@@ -424,15 +480,51 @@ export const useChat = create<State>((set, get) => ({
 
   // ---------------- 历史对话（只读回看） ----------------
 
-  hydrate: async () => {
-    // 刷新页面后把这一段对话补回来；正在等回复时不抢，免得把新消息冲掉
+  restore: async () => {
+    // 打开（或刷新后进入）一段对话：先问运行时"这一轮还在不在跑"。
+    // 在跑的话回复只会写进历史、不会再推给这个页面（刷新/切走时那个请求已经没了），
+    // 所以这里先接着等，办完再用历史补齐——否则会出现审计里有、页面上没有
     const s = get();
     if (s.messages.length || s.pending || s.historyLoading) return;
+    const sid = s.sessionId;
+    let running = false;
+    try {
+      running = (await api.sessionState(sid)).turn_in_progress;
+    } catch {
+      running = false; // 查不到就不等：历史照常补，输入框照常可用
+    }
+    if (get().sessionId !== sid || get().pending || get().messages.length) return;
+    if (!running) {
+      await get().hydrate();
+      return;
+    }
+    set({
+      pending: {
+        text: "",
+        startedAt: Date.now(),
+        awaiting: false,
+        confirmed: false,
+        autoOpened: false,
+        resumed: true,
+        progress: [],
+      },
+    });
+    // 立刻问一次：可能刚好在两步之间办完了（不用等阶段条那一秒一次的轮询）
+    await get().pollPending();
+  },
+
+  hydrate: async (force = false) => {
+    // 刷新页面后把这一段对话补回来。force：不用管页面上已有的消息，以历史为准
+    // （那一轮是本页发出去的时候不能 force，会把还没回来的回复冲掉）
+    const s = get();
+    if (s.historyLoading) return;
+    if (!force && (s.messages.length || s.pending)) return;
     set({ historyLoading: true });
     const sid = s.sessionId;
     try {
       const h = await api.history(sid);
-      if (get().sessionId !== sid || get().messages.length) return;
+      if (get().sessionId !== sid || get().pending) return;
+      if (!force && get().messages.length) return;
       set({ messages: messagesFrom(h.turns), traces: tracesFrom(h.turns) });
     } catch {
       // 没授权或运行时没起来：当作没有历史，输入框照常可用
@@ -496,7 +588,8 @@ export const useChat = create<State>((set, get) => ({
       confirmCount: 0,
       dialogSeen: false,
     });
-    await get().hydrate();
+    // 切到这段对话：它可能有一轮还在办（另一个页面发起的），restore 会接着等
+    await get().restore();
     const h = get().conversations.find((c) => c.session_id === sid);
     if (h && !h.can_continue && get().sessionId === sid) {
       // 状态快照（24 小时）已过期：回看可以，接着聊就等于开一段新对话，先说清楚

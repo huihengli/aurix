@@ -1,5 +1,6 @@
 // 空态「场景驾驶舱」：第一印象是能直接办事的工作台，不是空白聊天框。
 import { motion } from "motion/react";
+import { AURIX_LOGO_URL } from "@shared/logo";
 import { spring } from "@shared/motion";
 import { SCENARIOS } from "../scenarios";
 import { useChat } from "../store";
@@ -40,9 +41,13 @@ export function EmptyState() {
   return (
     <div className="mx-auto mt-[10vh] max-w-[640px]">
       <div className="text-center">
-        <div className="mx-auto grid size-14 place-items-center rounded-2xl bg-gradient-to-br from-brand to-[#5b3fd4] text-xl font-bold text-white shadow-glow">
-          A
-        </div>
+        <img
+          src={AURIX_LOGO_URL}
+          alt=""
+          width={56}
+          height={56}
+          className="mx-auto size-14 rounded-2xl shadow-glow"
+        />
         <h1 className="mt-5 text-[26px] font-semibold tracking-[-0.02em] text-ink">今天想办点什么？</h1>
         <p className="mx-auto mt-2.5 max-w-[480px] text-[14px] leading-relaxed text-ink-2">
           用一句话告诉我：转账、看账单、理财、管卡、管订阅。
