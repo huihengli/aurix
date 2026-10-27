@@ -160,6 +160,7 @@ SessionState {
 - **按对话归类**：内部会话编号在锁定后重新授权时会变成 `{base_id}-g{代数}`，历史按 `base_id` 归类（`base_id_of`），同一段对话不会裂成两段。
 - **只读**：历史不参与任何判定，也不会被重新喂给大模型（上下文只取 `SessionState.history`，见 §8）。删掉整段历史只影响回看，不影响会话；回看里没有任何可以发起确认或重放操作的入口。
 - **能不能接着聊**：由快照还在不在决定（`SessionStore.has_state`），接口返回 `can_continue`。超过 24 小时只能回看——继续发消息等于开一段新对话，前端会明确告知。
+- **回复只推给发起请求的那个页面**：`POST /chat` 的回复走 HTTP 响应，同一轮的文字也写进历史（一次写，两处一致）。刷新页面或切到别的对话时那个响应已经没人接了，聊天页靠 `GET /sessions/{id}/state` 的 `turn_in_progress`（`Session.turn_in_progress`，处理中的轮次数）判断"这一轮还在办"，办完再读历史把回复补齐，避免"审计里有、页面上没有"（`docs/前端设计.md` §5.7）。
 
 接口（`GET /sessions`、`GET /sessions/{id}/history`）只接受本机连接，只返回当前授权用户自己的记录；没有授权时列表返回 `authorized=false`，正文返回 409。
 

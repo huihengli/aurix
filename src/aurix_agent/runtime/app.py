@@ -346,18 +346,30 @@ def create_app(
 
         `progress` 只含事件名与脱敏短细节（harness 式步骤条），不含金额、对方与 nonce。
         聊天页据此显示"去确认窗口"的固定提示（`docs/前端设计.md` §3.3）。
+
+        `turn_in_progress`：这一轮是否还在处理。回复只推给发起请求的那个页面（并写进对话
+        历史），刷新或切走时那个页面拿不到它；聊天页发现还在办就接着等，办完再重新读历史
+        把回复补齐，不会出现"审计里有、页面上没有"。
         """
         if not _is_loopback(request):
             return JSONResponse({"code": "FORBIDDEN", "message": "只接受本机连接"}, 403)
         if not _SESSION_ID.fullmatch(session_id):
             return JSONResponse({"code": "REQUEST_INVALID", "message": "会话编号不合法"}, 422)
         if runtime is None:
-            return JSONResponse({"awaiting_confirmation": False, "kind": None, "progress": []})
+            return JSONResponse(
+                {
+                    "awaiting_confirmation": False,
+                    "kind": None,
+                    "turn_in_progress": False,
+                    "progress": [],
+                }
+            )
         kind = runtime.awaiting_confirmation(session_id)
         return JSONResponse(
             {
                 "awaiting_confirmation": kind is not None,
                 "kind": kind,
+                "turn_in_progress": runtime.turn_in_progress(session_id),
                 "progress": runtime.turn_progress(session_id),
             }
         )

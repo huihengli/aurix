@@ -401,6 +401,7 @@ describe("确认弹窗的自动打开", () => {
     vi.spyOn(api, "sessionState").mockResolvedValue({
       awaiting_confirmation: true,
       kind: "bank",
+      turn_in_progress: true,
       progress: [{ event: "confirmation", detail: "bank · awaiting", seq: 1 }],
     });
     useChat.setState({ sessionId: "web_test", pending, confirmModal: null, dialogSeen: false });
@@ -418,6 +419,7 @@ describe("确认弹窗的自动打开", () => {
     vi.spyOn(api, "sessionState").mockResolvedValue({
       awaiting_confirmation: false,
       kind: null,
+      turn_in_progress: true,
       progress: [],
     });
     useChat.setState({ sessionId: "web_test", pending, confirmModal: null, dialogSeen: false });

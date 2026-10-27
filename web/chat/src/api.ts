@@ -113,6 +113,8 @@ export type ProgressStep = z.infer<typeof ProgressStepSchema>;
 const SessionStateSchema = z.object({
   awaiting_confirmation: z.boolean(),
   kind: z.enum(["bank", "agent"]).nullable(),
+  // 这一轮是否还在处理：刷新/切走时那个页面拿不到回复，只能靠它接着等（旧运行时缺省为否）
+  turn_in_progress: z.boolean().default(false),
   // 当前/最近一轮的审计步骤摘要（harness 式步骤条），可缺省兼容旧运行时
   progress: z.array(ProgressStepSchema).optional().default([]),
 });

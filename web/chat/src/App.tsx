@@ -21,7 +21,7 @@ const OUTBOX_EVERY_MS = 4_000;
 export function App() {
   const refreshStatus = useChat((s) => s.refreshStatus);
   const pollOutbox = useChat((s) => s.pollOutbox);
-  const hydrate = useChat((s) => s.hydrate);
+  const restore = useChat((s) => s.restore);
   const authorized = useChat((s) => s.status?.authorized ?? false);
   const confirmModal = useChat((s) => s.confirmModal);
   const closeConfirmModal = useChat((s) => s.closeConfirmModal);
@@ -64,10 +64,11 @@ export function App() {
     return () => window.removeEventListener("message", onMessage);
   }, [refreshStatus, setConfirmCount, setConfirmFrame, setConfirmHeight, setConfirmIdle, setAuthorizeFinished]);
 
-  // 完成授权接入后把这一段对话补回来（没有授权时读不到历史，先显示空白输入页）
+  // 完成授权接入后把这一段对话补回来（没有授权时读不到历史，先显示空白输入页）。
+  // restore 还会问一次"这一轮是不是还在跑"：刷新/切走时那一轮还没回来，就接着等它办完
   useEffect(() => {
-    if (authorized) void hydrate();
-  }, [authorized, hydrate]);
+    if (authorized) void restore();
+  }, [authorized, restore]);
 
   return (
     <div className="flex h-full min-w-[1100px] flex-col">

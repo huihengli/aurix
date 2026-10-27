@@ -312,19 +312,22 @@ class AgentRuntime:
         )
         del self.outbox[:-MAX_OUTBOX]
 
-    def awaiting_confirmation(self, session_id: str) -> str | None:
-        """该对话编号此刻是否有确认框在等用户：只返回类型（bank / agent），不含任何内容。
-
-        解锁后对话会换成 `{编号}-g{代数}` 的内部会话编号，一并查找。
-        """
+    def _sessions_for(self, session_id: str) -> list[Session]:
+        """对话编号对应的会话。解锁后对话会换成 `{编号}-g{代数}` 的内部会话编号，一并查找。"""
         alias = re.compile(rf"{re.escape(session_id)}-g\d+")
-        for sid, s in self.sessions.items():
-            if sid != session_id and not alias.fullmatch(sid):
-                continue
+        return [s for sid, s in self.sessions.items() if sid == session_id or alias.fullmatch(sid)]
+
+    def awaiting_confirmation(self, session_id: str) -> str | None:
+        """该对话编号此刻是否有确认框在等用户：只返回类型（bank / agent），不含任何内容。"""
+        for s in self._sessions_for(session_id):
             run = s.state.active_run
             if run is not None and run.open_confirmation is not None:
                 return run.open_confirmation[0]
         return None
+
+    def turn_in_progress(self, session_id: str) -> bool:
+        """该对话编号此刻是否正在处理一轮（刷新/切走后回复只会写进历史，聊天页据此接着等）。"""
+        return any(s.turn_in_progress for s in self._sessions_for(session_id))
 
     def turn_progress(self, session_id: str, limit: int = 12) -> list[dict[str, Any]]:
         """当前（或最近）一轮的审计步骤摘要：聊天页 harness 式步骤条用。
@@ -332,11 +335,8 @@ class AgentRuntime:
         只含事件名与脱敏后的短细节，不含金额原文、号码、nonce。按写入顺序返回，便于前端
         取最后一条当作「当前步骤」，并按序号判断是否切换文案。
         """
-        alias = re.compile(rf"{re.escape(session_id)}-g\d+")
         trace: str | None = None
-        for sid, s in self.sessions.items():
-            if sid != session_id and not alias.fullmatch(sid):
-                continue
+        for s in self._sessions_for(session_id):
             run = s.state.active_run or s.state.last_run
             if run is not None:
                 trace = run.trace_id
