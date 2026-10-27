@@ -964,7 +964,8 @@ async def test_executor_down_suspends_then_bank_ui_confirm_resumes() -> None:
         r = await a.say("给李四转200")
         assert r.plan is not None and r.plan["status"] == PlanStatus.SUSPENDED
         op = next(iter(a.bank.ops.values()))
-        assert f"/confirm/{op.id}" in r.text  # 给出澜台确认中心的地址
+        # 引导用户到银行网页 / App 的确认中心，不给澜台后端的裸链接（直接打开只会报错）
+        assert "确认中心" in r.text and "银行" in r.text and "/confirm/" not in r.text
         a.bank.bank_ui_confirm(op.id)  # 用户在澜台确认中心自己确认
         msgs = await a.session.sync_events()
         assert msgs and "已执行" in msgs[0]

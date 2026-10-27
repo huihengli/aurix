@@ -98,6 +98,8 @@ class NodeRun:
     attempt: int = 1  # 操作过期后重新 prepare 时加一，幂等键随之改变
     tier: str | None = None
     operation_id: str | None = None
+    # 澜台给的确认页地址：只记在审计与快照里（事后核对这笔操作落在哪），
+    # 不给用户也不给大模型——那个地址直接打开时没有澜台登录态，只会报错
     confirm_url: str | None = None
     outcome: str | None = None  # 执行器写回的状态
     code: str | None = None

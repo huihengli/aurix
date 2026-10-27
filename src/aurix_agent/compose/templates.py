@@ -174,7 +174,6 @@ def node_line(
     code: str | None = None,
     message: str | None = None,
     changed: bool | None = None,
-    confirm_url: str | None = None,
     result_ref: str | None = None,
 ) -> str:
     """一个节点的结论句。`message` 是澜台 message 原文或固定文案。"""
@@ -197,9 +196,11 @@ def node_line(
     if status == "SKIPPED":
         return f"⏭️ {what}：未执行（{message or '前面的步骤没有完成'}）"
     if status == "AWAIT_BANK_UI":
-        where = f"：{confirm_url}" if confirm_url else ""
+        # 不给裸链接：`confirm_url` 指向澜台后端的确认页，直接打开时浏览器没有澜台登录态，
+        # 只会报错（令牌不在 URL 里）。让用户从银行网页 / App 里自己进去找这笔操作
         return (
-            f"⏸️ {what}：确认服务暂时不可用，计划已暂停。你可以到澜台确认中心自行确认{where}；"
+            f"⏸️ {what}：确认服务暂时不可用，计划已暂停。"
+            "请打开澜台银行的网页版或手机 App，在「确认中心」里找到这笔待确认的操作自行确认；"
             "确认后我会自动继续，或者稍后对我说「继续」"
         )
     if status == "SUSPENDED":

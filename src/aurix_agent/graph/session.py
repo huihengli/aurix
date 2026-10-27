@@ -825,7 +825,6 @@ class Session:
                     code=nr.code,
                     message=nr.message,
                     changed=nr.changed,
-                    confirm_url=nr.confirm_url,
                     result_ref=str((nr.result or {}).get("transaction_id") or "") or None,
                 )
             )
