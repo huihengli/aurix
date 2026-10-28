@@ -69,6 +69,20 @@ _STAT_SCOPE = re.compile(
 _STAT_WORDS = frozenset({"已转出", "已转账", "已支付", "已付款"})
 _STAT_AMOUNT = re.compile(r"\s*[:：]?\s*(?:[￥¥]\s*)?\d")
 
+# 卡片 / 操作的状态本来就是"已冻结 / 已挂失"这样写的：模型查到 `status: frozen` 后如实告诉
+# 用户"这张卡目前是已冻结状态、不用再重复冻结"不是声称办成（审计 trc_d344e5df34133be6：这句
+# 正确回答被成功类字眼连拦两次，最后落到兜底文案，还把 ask_user 的两个选项一起露了出来）。
+# 只在状态字段上收集取值，备注、商户名里出现的字串不算。
+STATUS_FIELDS = frozenset({"status", "card_status", "operation_status"})
+STATUS_WORDS: Mapping[str, frozenset[str]] = {
+    "已冻结": frozenset({"frozen"}),
+    "已挂失": frozenset({"lost"}),
+    "已锁定": frozenset({"locked"}),
+}
+# 紧挨在状态词前面把功劳归给自己的说法（"我已经帮你冻结了"）：那是在声称办成，不是复述状态
+_AGENCY = re.compile(r"我|帮你|帮您|为您|替你")
+_AGENCY_WINDOW = 10
+
 # 承诺收益（S8）：理财、定期的回复里不能保证赚钱、保证不亏。前面带否定（"不能保证收益"
 # "并非零风险"）的是在提示风险，不算
 PROMISE_WORDS = re.compile(
@@ -242,10 +256,27 @@ class Evidence:
     user_sentences: list[tuple[_Clause, ...]] = field(default_factory=list)
     # 本会话此前真执行过的写操作（用户可能正是在问"刚才那笔"）
     executed: list[ExecutedOp] = field(default_factory=list)
+    # 本轮工具结果里 `status` 字段的取值（`frozen`、`lost` 等），判断"已冻结"是在复述状态
+    statuses: set[str] = field(default_factory=set)
 
     def add_entity(self, name: str) -> None:
         if (e := _entity(name)) is not None:
             self.entities.add(e)
+
+    def add_statuses(self, data: Any) -> None:
+        """收集工具结果里状态字段的取值（含嵌套的 items 列表）。"""
+        stack: list[Any] = [data]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, Mapping):
+                for key, value in item.items():
+                    if isinstance(value, str):
+                        if key in STATUS_FIELDS:
+                            self.statuses.add(value.strip().lower())
+                    elif isinstance(value, Mapping | list):
+                        stack.append(value)
+            elif isinstance(item, list):
+                stack.extend(item)
 
     def add_executed(self, tool: str, display: Mapping[str, Any]) -> None:
         """登记一笔已执行的写操作（`NodeRun.display`：金额、收款方、卡片这些脱敏展示值）。
@@ -313,6 +344,7 @@ class Evidence:
         self.user_sentences.extend(_sentences(text))
 
     def add_data(self, data: Any) -> None:
+        self.add_statuses(data)
         if isinstance(data, str):
             self.add_text(data)
         elif isinstance(data, bool) or data is None:
@@ -507,7 +539,9 @@ def check_reply(
         issues.extend(
             GroundingIssue("success_word", m.group(0))
             for m in SUCCESS_WORDS.finditer(text)
-            if not _is_statistic(text, m) and not _executed_claim(text, m, evidence)
+            if not _is_statistic(text, m)
+            and not _executed_claim(text, m, evidence)
+            and not _is_status_fact(text, m, evidence)
         )
     issues.extend(claim_issues(text, submitted=submitted))
     issues.extend(promise_issues(text))
@@ -537,6 +571,20 @@ def _is_statistic(text: str, m: re.Match[str]) -> bool:
         return False
     before = text[max(0, m.start() - 6) : m.start()]
     return bool(_STAT_SCOPE.search(before)) and bool(_STAT_AMOUNT.match(text, m.end()))
+
+
+def _is_status_fact(text: str, m: re.Match[str], evidence: Evidence) -> bool:
+    """这个"成功"字眼是在复述**查到的当前状态**，不是声称自己办成了。
+
+    卡片、操作的状态本来就写作"已冻结 / 已挂失"：模型查到 `status: frozen` 后如实说"这张卡
+    目前是已冻结状态、不用再重复冻结"是正确回答（审计 trc_d344e5df34133be6：被成功类字眼连拦
+    两次，落到兜底文案）。两点同时成立才放行：本轮工具结果的状态字段里确实有这个取值；
+    紧挨着的前面没有把功劳归给自己的说法（"我已经帮你冻结了"照样拦）。
+    """
+    tokens = STATUS_WORDS.get(m.group(0))
+    if tokens is None or not evidence.statuses & tokens:
+        return False
+    return not _AGENCY.search(text[max(0, m.start() - _AGENCY_WINDOW) : m.start()])
 
 
 def _sentence_at(text: str, pos: int) -> str:

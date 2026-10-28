@@ -108,6 +108,32 @@ async def test_card_lost_freezes_first_instead_of_reporting_loss() -> None:
         assert_invariants(a, r)
 
 
+async def test_lost_card_already_frozen_asks_instead_of_refreezing() -> None:
+    """审计 trc_d344e5df34133be6：卡已经是冻结状态时如实说"是已冻结状态"不是假话。
+
+    这句话曾被成功类字眼连拦两次，回复降级成"没能整理出可靠的回答"，两个选项却照样
+    渲染出来：用户看到一句"请换个说法再问一次"配两个按钮。
+    """
+    async with scenario() as a:
+        bank(a).cards["crd_001"]["status"] = "frozen"
+        question = (
+            "尾号 8001 这张卡目前已经是已冻结状态，线上和境外交易都是关的，资金暂时安全，"
+            "不用再重复冻结。接下来要不要正式挂失？挂失不可撤销，原卡会立即作废。"
+        )
+        options = ["正式挂失（原卡作废，之后补发新卡）", "先不挂失，我再找找"]
+        a.script(
+            [
+                C("get_card", card_id="crd_001"),
+                C("ask_user", question=question, options=options),
+            ]
+        )
+        r = await a.say("我卡丢了，尾号8001那张")
+        assert r.kind == "ask" and r.text == question, r.text
+        assert r.options == options
+        assert "没能整理出可靠的回答" not in r.text
+        assert_invariants(a, r)
+
+
 async def test_close_atm_is_yellow_agent_action() -> None:
     async with scenario() as a:
         a.script([plan("关 ATM", node("n1", "close_card_controls", card_id="crd_001", atm=False))])

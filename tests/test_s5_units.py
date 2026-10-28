@@ -288,6 +288,32 @@ def test_success_words_need_executed_node(word: str) -> None:
     assert check_reply(f"好的，{word}。", Evidence(), success_allowed=True) == []
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "尾号1002 这张卡目前已经是已冻结状态，线上和境外交易都是关的，不用再重复冻结。",
+        "我查到银行记录里，尾号 1002 这张卡当前状态显示为「已冻结」。",
+    ],
+)
+def test_card_status_words_are_not_success_claims(reply: str) -> None:
+    """审计 trc_d344e5df34133be6：模型查到 status=frozen 后如实说"已经是已冻结状态、不用再
+    重复冻结"，被成功类字眼连拦两次，最后落到兜底文案。复述查到的状态不是声称办成。"""
+    ev = Evidence()
+    ev.add_data({"id": "crd_002", "status": "frozen", "card_no_masked": "****1002"})
+    assert check_reply(reply, ev, success_allowed=False) == []
+    # 本轮工具结果里没有这个状态（比如模型自己编的）：照样拦
+    kinds = {i.kind for i in check_reply(reply, Evidence(), success_allowed=False)}
+    assert "success_word" in kinds
+
+
+def test_claiming_credit_for_a_status_is_still_blocked() -> None:
+    """状态是真的、但把功劳归给自己（"我已冻结了这张卡"）照样是假话。"""
+    ev = Evidence()
+    ev.add_data({"id": "crd_002", "status": "frozen"})
+    kinds = {i.kind for i in check_reply("我已冻结了这张卡。", ev, success_allowed=False)}
+    assert "success_word" in kinds
+
+
 def _executed_transfer() -> Evidence:
     """本会话刚执行过的一笔转账（节点展示值，脱敏后的户名与金额）。"""
     ev = Evidence()

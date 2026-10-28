@@ -393,7 +393,13 @@ class Session:
             else:
                 text_out = result.text
             kind = "error" if result.kind == "fail" else result.kind
-            options = self._options(result.options, result.evidence)
+            # 回复落到兜底文案时不再给选项：按钮是在回答模型那句提问，而用户根本没看到它
+            # （实测 trc_d344e5df34133be6 的"没能整理出可靠的回答"下面挂着两个选项）
+            options = (
+                []
+                if text_out == self._fallback()
+                else self._options(result.options, result.evidence)
+            )
             return await self._finish(ing.text, text_out, trace, kind, notices, options=options)
 
     def _observe_long_term(self) -> None:

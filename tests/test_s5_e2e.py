@@ -1010,6 +1010,38 @@ async def test_ordinary_ungrounded_reply_still_uses_the_generic_fallback() -> No
         assert GROUNDING_FALLBACK in r.text and FRAUD_REPLY_TEXT not in r.text
 
 
+async def test_fallback_question_does_not_keep_its_options() -> None:
+    """提问落到兜底文案时不能留着选项。
+
+    审计 trc_d344e5df34133be6：ask_user 的提问被溯源连拦两次，回复换成"没能整理出可靠的回答"，
+    但两个选项照样被渲染出来——用户看到的是一句"请换个说法再问一次"配两个按钮。
+    """
+    bad = "这张卡余额 99999.00 元，要不要挂失？"
+    options = ["正式挂失（原卡作废，之后补发新卡）", "先不挂失，我再找找"]
+    async with agent_harness() as a:
+        a.script(
+            [
+                C("ask_user", question=bad, options=options),
+                C("list_accounts"),
+                C("ask_user", question=bad, options=options),
+                T(bad),
+            ]
+        )
+        r = await a.say("我卡丢了，尾号8001那张")
+        assert GROUNDING_FALLBACK in r.text and "99999" not in r.text
+        assert r.options == []
+
+
+async def test_grounded_question_keeps_its_options() -> None:
+    """对照：提问通过校验时选项照常给。"""
+    question = "要正式挂失吗？挂失后原卡立即作废。"
+    options = ["正式挂失（原卡作废，之后补发新卡）", "先不挂失，我再找找"]
+    async with agent_harness() as a:
+        a.script([C("ask_user", question=question, options=options)])
+        r = await a.say("我卡丢了，尾号8001那张")
+        assert r.text == question and r.options == options
+
+
 async def test_repaired_ref_is_audited_without_the_number() -> None:
     """模型在引用编号后照抄了"（尾号3456）"：系统修复并记 ref_repaired，审计里只有引用编号。"""
     async with agent_harness() as a:
