@@ -62,6 +62,25 @@ describe("文本切分", () => {
     expect(bs.map((b) => b.t)).toEqual(["p", "li", "li", "gap", "p"]);
   });
 
+  it("数字序号后面没有空格也是列表项（1.活期账户）", () => {
+    const bs = blocks("请选择账户：\n1.活期账户（尾号1001）\n2.储蓄账户（尾号1002）");
+    expect(bs.map((b) => b.t)).toEqual(["p", "li", "li"]);
+    expect(bs.slice(1).map((b) => (b.t === "li" ? b.mark : ""))).toEqual(["1.", "2."]);
+    const first = bs[1];
+    if (first?.t !== "li") throw new Error("不是列表项");
+    expect(first.inl[0]).toEqual({ t: "text", v: "活期账户（" });
+    expect(first.inl[1]).toEqual({ t: "tail", v: "1001" });
+    // 同一个意思的其它写法：中文顿号、右括号、全角括号包住序号、带圈数字
+    expect(blocks("1、活期账户\n2）储蓄账户").map((b) => (b.t === "li" ? b.mark : b.t))).toEqual(["1.", "2."]);
+    expect(blocks("（1）活期账户\n①储蓄账户").map((b) => (b.t === "li" ? b.mark : b.t))).toEqual(["1.", "①"]);
+  });
+
+  it("小数、日期与负数金额不当作列表项", () => {
+    for (const s of ["1.5 亿元的收益", "2026.05.01 的流水", "-1500.00 元的手续费"]) {
+      expect(blocks(s).map((b) => b.t)).toEqual(["p"]);
+    }
+  });
+
   it("引用编号渲染成标签，不还原", () => {
     expect(inlines("转给 sec_acct_01 吧")).toEqual([
       { t: "text", v: "转给 " },

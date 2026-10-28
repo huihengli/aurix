@@ -40,7 +40,14 @@ export function inlines(line: string, nested = false): Inline[] {
   return out;
 }
 
-const LIST = /^\s*([-•·*]|\d{1,2}[.、)）])\s+/;
+// 符号列表要求空格（"-1500 元"是负数、不是列表项）；数字序号不要求：大模型常写成
+// "1.活期账户（尾号1001）"，缺空格时整行退化成段落，序号和正文混在一起、没有缩进对齐
+// （实测选项列表）。小数与日期不误判：序号后面紧跟数字就不算（"1.5 元""2026.05.01"）。
+// 同一个意思有几种写法（"1." "1、" "1）" "（1）" "①"），都当列表项：序号统一显示成 "1."，
+// 与原来的"1、→1."一致。
+const BULLET = /^\s*[-•·*]\s+/;
+const NUMBERED = /^\s*(?:(\d{1,2})[.、)）]|[（(]\s*(\d{1,2})\s*[)）])(?!\d)\s*/;
+const CIRCLED = /^\s*([①②③④⑤⑥⑦⑧⑨⑩])\s*/;
 const HEADING = /^\s*#{1,4}\s+/;
 const RULE = /^\s*([-*_])\1{2,}\s*$/;
 
@@ -119,10 +126,16 @@ export function blocks(text: string): Block[] {
       out.push({ t: "h", inl: inlines(raw.slice(h[0].length)) });
       continue;
     }
-    const m = LIST.exec(raw);
-    if (m) {
-      const mark = /\d/.test(m[1] ?? "") ? (m[1] ?? "").replace(/[、)）]/, ".") : "•";
-      out.push({ t: "li", mark, inl: inlines(raw.slice(m[0].length)) });
+    const numbered = NUMBERED.exec(raw);
+    const circled = numbered ? null : CIRCLED.exec(raw);
+    const hit = numbered ?? circled ?? BULLET.exec(raw);
+    if (hit) {
+      const mark = numbered
+        ? `${numbered[1] ?? numbered[2] ?? ""}.`
+        : circled
+          ? (circled[1] ?? "")
+          : "•";
+      out.push({ t: "li", mark, inl: inlines(raw.slice(hit[0].length)) });
     } else out.push({ t: "p", inl: inlines(raw) });
   }
   while (out[out.length - 1]?.t === "gap") out.pop();
