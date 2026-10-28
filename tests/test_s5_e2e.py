@@ -588,6 +588,72 @@ async def test_ask_options_are_in_history_so_a_number_answer_resolves() -> None:
         assert users[-1] == "1"
 
 
+async def test_options_note_the_model_copied_does_not_reach_the_user() -> None:
+    """模型照抄了给它看的选项注记：气泡里只该有选项，不该有那行系统注记。
+
+    注记写进上下文是为了让用户回"1"时模型知道指的是哪个选项，但它不是回复的格式。
+    """
+    async with agent_harness() as a:
+        a.script(
+            [
+                C(
+                    "ask_user",
+                    question=(
+                        "〔给用户的选项，用户可以回复编号〕"
+                        "\n1.活期账户（尾号1001）\n2.储蓄账户（尾号2002）"
+                    ),
+                    options=["活期账户（尾号1001）", "储蓄账户（尾号2002）"],
+                )
+            ]
+        )
+        r = await a.say("我要转账")
+        assert "给用户的选项" not in r.text
+        assert r.text == "1.活期账户（尾号1001）\n2.储蓄账户（尾号2002）"
+        assert r.options == ["活期账户（尾号1001）", "储蓄账户（尾号2002）"]
+        # 选项列表照旧写进上下文（用户下一轮只回"1"时模型才知道指什么）
+        assert "1. 活期账户（尾号1001）" in a.session.state.history[-1].assistant
+        stripped = [x["data"] for x in a.audit.records() if x["event"] == "reply"]
+        assert {"marker_stripped": 1} in stripped
+
+
+async def test_a_reply_that_is_only_the_note_is_cleaned_without_falling_back() -> None:
+    """整段只剩注记时也只是把它去掉：不重跑、不改写、不换兜底文案。
+
+    正文换成选项本身——这一轮真实的内容，用户照样能看着编号回"1""2"；那句"没能整理出可靠的
+    回答"在这里是假话，用户问的事一件都没失败，只是模型把给它看的注记当成了回复。
+    """
+    async with agent_harness() as a:
+        a.script(
+            [
+                C(
+                    "ask_user",
+                    question="〔给用户的选项，用户可以回复编号〕",
+                    options=["活期账户（尾号1001）", "储蓄账户（尾号2002）"],
+                )
+            ]
+        )
+        r = await a.say("我要转账")
+        assert r.text == "1. 活期账户（尾号1001）\n2. 储蓄账户（尾号2002）"
+        assert r.text != GROUNDING_FALLBACK
+        assert r.kind == "ask" and r.options == ["活期账户（尾号1001）", "储蓄账户（尾号2002）"]
+        assert len(a.llm.requests) == 1  # 注记不触发重跑
+        # 写进模型上下文的那份仍带注记与编号（用户下一轮只回"1"时模型才知道指什么）
+        assert "1. 活期账户（尾号1001）" in a.session.state.history[-1].assistant
+        replies = [x["data"] for x in a.audit.records() if x["event"] == "reply"]
+        assert {"marker_stripped": 1} in replies
+        assert {"marker_stripped_only": True} in replies
+
+
+async def test_a_note_only_reply_without_options_stays_empty_not_a_fallback() -> None:
+    """没有选项可用时正文就是空的：不拿"没能整理出可靠的回答"去替它，也不重跑。"""
+    async with agent_harness() as a:
+        a.script([C("reply", text="〔给用户的选项，用户可以回复编号〕")])
+        r = await a.say("我要转账")
+        assert r.text == "" and r.text != GROUNDING_FALLBACK
+        assert r.options == []
+        assert len(a.llm.requests) == 1
+
+
 async def test_echoing_a_question_with_options_is_still_an_echo() -> None:
     async with agent_harness() as a:
         a.script([C("ask_user", question="从哪个账户转出？", options=["活期账户", "储蓄账户"])])

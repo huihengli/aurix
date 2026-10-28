@@ -39,6 +39,7 @@ from aurix_agent.compose.grounding import (
     defer_issues,
     feedback,
 )
+from aurix_agent.compose.markers import strip_markers
 from aurix_agent.compose.templates import (
     ANSWER_DROPPED_TEXT,
     AUTH_TEXT,
@@ -910,8 +911,22 @@ class Session:
         plan: dict[str, Any] | None = None,
     ) -> Reply:
         """`plan`：计划轮写进对话历史的工具调用与结果（见 `context.history_messages`）。"""
+        # 模型会把"给用户的选项，用户可以回复编号"这段注记当成回复格式抄出来（`_options_note`
+        # 给它看的那份），用户就在气泡里看到一行没用的系统注记。注记在这一步去掉，选项本身照常
+        # 以按钮 + 编号列表展示；下面的 `history` 先拼注记再写盘，所以模型下一轮仍看得到选项。
+        #
+        # 这只是清理，不是校验问题：不重跑、不改写、不换成兜底文案。注记本身没有内容，去掉之后
+        # 剩下的（提问、编号列表）就是用户该看的东西。整段只剩注记时正文换成选项本身——那也是
+        # 这一轮真实的内容，用户照样能看着编号回"1""2"，比空气泡或"没能整理出可靠的回答"都诚实。
+        text, stripped = strip_markers(text)
+        if stripped:
+            self.audit.append(AuditEvent.REPLY, {"marker_stripped": stripped}, trace_id=trace)
         rendered = render_text(text, self.state.vault)
-        body = "\n".join([*dict.fromkeys(notices), rendered.text]) if notices else rendered.text
+        shown = rendered.text
+        if stripped and not shown.strip() and options:
+            shown = _option_lines(options)
+            self.audit.append(AuditEvent.REPLY, {"marker_stripped_only": True}, trace_id=trace)
+        body = "\n".join([*dict.fromkeys(notices), shown]) if notices else shown
         # 提问的选项按钮也写进历史：用户常只回"1""2"，没有选项模型只能猜编号指的是什么。
         # 只放在助手消息里，不并进用户原话（选项里的余额等数字不能变成"用户说过的金额"）
         history = text + _options_note(options) if options else text
@@ -923,7 +938,7 @@ class Session:
             AuditEvent.REPLY,
             {
                 "kind": kind,
-                "text": rendered.text,
+                "text": shown,
                 "anomalies": [a.value for a in rendered.anomalies],
             },
             trace_id=trace,
@@ -1138,8 +1153,13 @@ FIXED_CORES = ("整理出可靠的回答", "暂时无法理解你的请求")
 OPTIONS_HEAD = "\n〔给用户的选项，用户可以回复编号〕"
 
 
+def _option_lines(options: list[str]) -> str:
+    """选项按编号排成列表：前端把它渲染成 "1. 活期账户（尾号1001）" 这样的列表项。"""
+    return "\n".join(f"{i}. {o}" for i, o in enumerate(options, 1))
+
+
 def _options_note(options: list[str]) -> str:
-    return OPTIONS_HEAD + "".join(f"\n{i}. {o}" for i, o in enumerate(options, 1))
+    return f"{OPTIONS_HEAD}\n{_option_lines(options)}"
 
 
 def _squash(text: str) -> str:
