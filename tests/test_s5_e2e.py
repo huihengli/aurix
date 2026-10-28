@@ -841,6 +841,32 @@ async def test_answer_without_any_query_this_turn_is_not_shown() -> None:
         assert ANSWER_DROPPED_TEXT not in r.text
 
 
+async def test_stale_answer_about_the_plan_is_not_shown_after_plan_fails() -> None:
+    """用户这句话里没有查询，answer 却在描述计划本身。
+
+    实测 trc_f735b73df1272d54：`submit_plan.answer` 写"建议正式挂失，我帮你提交"，
+    计划被用户拒绝后这段文字仍被拼在"没有办理成功"后面，前后矛盾。
+    """
+    async with agent_harness() as a:
+        a.script(
+            [
+                C("get_card", card_id="crd_001"),
+                C(
+                    "submit_plan",
+                    goal="冻结卡片",
+                    answer="这张卡已是冻结状态，不过冻结只是暂时的，建议正式挂失，我帮你提交。",
+                    nodes=[{"id": "n1", "tool": "freeze_card", "args": {"card_id": "crd_001"}}],
+                ),
+            ]
+        )
+        task = a.say_later("我卡丢了，尾号8001那张")
+        await a.click("reject")
+        r = await task
+        assert "没有办理成功" in r.text
+        assert "我帮你提交" not in r.text and "建议正式挂失" not in r.text
+        assert ANSWER_DROPPED_TEXT not in r.text
+
+
 async def test_balance_query_and_transfer_dialog_shows_no_llm_text() -> None:
     async with agent_harness() as a:
         a.script(

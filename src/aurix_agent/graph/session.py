@@ -764,18 +764,20 @@ class Session:
         """
         if not result.answer:
             return ""
-        # 用户没问查询时，模型常把办理前查的余额也写进 answer（实测千问、DeepSeek）：没通过就
-        # 直接不展示，也不重写——用户没问，不出"查询部分没能整理"的提示，也不多花一次调用
         asked = asks_query(user_text)
-        dropped = ANSWER_DROPPED_TEXT if asked else ""
-        executed = _executed_facts(self.state)
         issues = check_reply(result.answer, result.evidence, success_allowed=False)
         if issues:
             self.audit.append(
                 AuditEvent.REPLY, {"answer_grounding": [i.describe() for i in issues]}
             )
-            note = feedback(issues)
-        else:
+        # 用户这句话里没有查询时，answer 只可能是在描述本计划本身：计划结果由模板给出，而这段
+        # 文字是提交前写的，计划被拒绝后还会和"没有办理成功"并排出现（实测
+        # trc_f735b73df1272d54 里计划被拒后又跟了一句"我帮你提交"）。照样做确定性检查并写审计，
+        # 但不展示、不重写，也不多花一次辅助模型调用
+        if not asked:
+            return ""
+        executed = _executed_facts(self.state)
+        if not issues:
             review = await self._review(
                 result.answer,
                 user_text,
@@ -786,18 +788,18 @@ class Session:
             if review is None:
                 return result.answer
             note = review
-        if not asked:
-            return dropped
+        else:
+            note = feedback(issues)
         retry = (await self.loop.rewrite_answer(result, note) or "").strip()
         again = check_reply(retry, result.evidence, success_allowed=False) if retry else None
         if again is None or again:
             detail: Any = "NO_TEXT" if again is None else [i.describe() for i in again]
             self.audit.append(AuditEvent.REPLY, {"answer_grounding_retry": detail})
-            return dropped
+            return ANSWER_DROPPED_TEXT
         if await self._review(
             retry, user_text, Situation.PLAN_ANSWER, "answer_check_retry", executed=executed
         ):
-            return dropped
+            return ANSWER_DROPPED_TEXT
         return retry
 
     def _echo(self, text: str) -> bool:
