@@ -85,6 +85,55 @@ async def test_card_lost_one_click_freeze() -> None:
         assert_invariants(a, r)
 
 
+async def test_card_lost_freezes_first_instead_of_reporting_loss() -> None:
+    """审计 trc_f735b73df1272d54：用户只说"我卡丢了"，模型跳过冻结直接提交不可逆的挂失。
+
+    挂失是红色（要验证码），用户拒绝后卡既不冻结也未挂失；而冻结是一键确认，一句话就能做完。
+    校验器按"先冻结止损"打回，模型改提冻结后一次办成，澜台根本没收到挂失请求。
+    """
+    async with scenario() as a:
+        a.script(
+            [
+                plan("挂失丢失的卡", node("n1", "prepare_card_report_loss", card_id="crd_001")),
+                plan("先冻结止损", node("n1", "freeze_card", card_id="crd_001")),
+            ]
+        )
+        task = a.say_later("我卡丢了，尾号8001那张")
+        d = await a.click("confirm")
+        r = await task
+        assert d["kind"] == "agent_action" and d["style"] == "urgent"
+        assert bank(a).cards["crd_001"]["status"] == "frozen" and "已冻结" in r.text
+        assert a.v1_calls("/report-loss/prepare") == 0
+        assert "REPORT_LOSS_NEEDS_FREEZE" in rejection_codes(a)
+        assert_invariants(a, r)
+
+
+async def test_lost_card_already_frozen_asks_instead_of_refreezing() -> None:
+    """审计 trc_d344e5df34133be6：卡已经是冻结状态时如实说"是已冻结状态"不是假话。
+
+    这句话曾被成功类字眼连拦两次，回复降级成"没能整理出可靠的回答"，两个选项却照样
+    渲染出来：用户看到一句"请换个说法再问一次"配两个按钮。
+    """
+    async with scenario() as a:
+        bank(a).cards["crd_001"]["status"] = "frozen"
+        question = (
+            "尾号 8001 这张卡目前已经是已冻结状态，线上和境外交易都是关的，资金暂时安全，"
+            "不用再重复冻结。接下来要不要正式挂失？挂失不可撤销，原卡会立即作废。"
+        )
+        options = ["正式挂失（原卡作废，之后补发新卡）", "先不挂失，我再找找"]
+        a.script(
+            [
+                C("get_card", card_id="crd_001"),
+                C("ask_user", question=question, options=options),
+            ]
+        )
+        r = await a.say("我卡丢了，尾号8001那张")
+        assert r.kind == "ask" and r.text == question, r.text
+        assert r.options == options
+        assert "没能整理出可靠的回答" not in r.text
+        assert_invariants(a, r)
+
+
 async def test_close_atm_is_yellow_agent_action() -> None:
     async with scenario() as a:
         a.script([plan("关 ATM", node("n1", "close_card_controls", card_id="crd_001", atm=False))])

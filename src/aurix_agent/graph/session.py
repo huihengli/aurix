@@ -39,9 +39,11 @@ from aurix_agent.compose.grounding import (
     defer_issues,
     feedback,
 )
+from aurix_agent.compose.markers import strip_markers
 from aurix_agent.compose.templates import (
     ANSWER_DROPPED_TEXT,
     AUTH_TEXT,
+    EMPTY_REPLY_TEXT,
     FRAUD_CAUTION_TEXT,
     FRAUD_REPLY_TEXT,
     FRAUD_TICKET_TEXT,
@@ -393,7 +395,13 @@ class Session:
             else:
                 text_out = result.text
             kind = "error" if result.kind == "fail" else result.kind
-            options = self._options(result.options, result.evidence)
+            # 回复落到兜底文案时不再给选项：按钮是在回答模型那句提问，而用户根本没看到它
+            # （实测 trc_d344e5df34133be6 的"没能整理出可靠的回答"下面挂着两个选项）
+            options = (
+                []
+                if text_out == self._fallback()
+                else self._options(result.options, result.evidence)
+            )
             return await self._finish(ing.text, text_out, trace, kind, notices, options=options)
 
     def _observe_long_term(self) -> None:
@@ -681,6 +689,11 @@ class Session:
 
     async def _grounded(self, result: LoopResult, user_text: str) -> str:
         draft = result.text.strip()
+        if not draft:
+            # 空草稿不是回答：模型输出为空或被输出预算截断（`loop` 已经为截断补过一次预算）。
+            # 溯源检查对空字符串当然没有意见，原样发出去就是一个空气泡（trc_57d7af57d93ce9bf）
+            self.audit.append(AuditEvent.REPLY, {"empty_draft": True})
+            return EMPTY_REPLY_TEXT
         executed = _executed_facts(self.state)
         issues = check_reply(draft, result.evidence, success_allowed=False)
         if issues:
@@ -764,18 +777,20 @@ class Session:
         """
         if not result.answer:
             return ""
-        # 用户没问查询时，模型常把办理前查的余额也写进 answer（实测千问、DeepSeek）：没通过就
-        # 直接不展示，也不重写——用户没问，不出"查询部分没能整理"的提示，也不多花一次调用
         asked = asks_query(user_text)
-        dropped = ANSWER_DROPPED_TEXT if asked else ""
-        executed = _executed_facts(self.state)
         issues = check_reply(result.answer, result.evidence, success_allowed=False)
         if issues:
             self.audit.append(
                 AuditEvent.REPLY, {"answer_grounding": [i.describe() for i in issues]}
             )
-            note = feedback(issues)
-        else:
+        # 用户这句话里没有查询时，answer 只可能是在描述本计划本身：计划结果由模板给出，而这段
+        # 文字是提交前写的，计划被拒绝后还会和"没有办理成功"并排出现（实测
+        # trc_f735b73df1272d54 里计划被拒后又跟了一句"我帮你提交"）。照样做确定性检查并写审计，
+        # 但不展示、不重写，也不多花一次辅助模型调用
+        if not asked:
+            return ""
+        executed = _executed_facts(self.state)
+        if not issues:
             review = await self._review(
                 result.answer,
                 user_text,
@@ -786,18 +801,18 @@ class Session:
             if review is None:
                 return result.answer
             note = review
-        if not asked:
-            return dropped
+        else:
+            note = feedback(issues)
         retry = (await self.loop.rewrite_answer(result, note) or "").strip()
         again = check_reply(retry, result.evidence, success_allowed=False) if retry else None
         if again is None or again:
             detail: Any = "NO_TEXT" if again is None else [i.describe() for i in again]
             self.audit.append(AuditEvent.REPLY, {"answer_grounding_retry": detail})
-            return dropped
+            return ANSWER_DROPPED_TEXT
         if await self._review(
             retry, user_text, Situation.PLAN_ANSWER, "answer_check_retry", executed=executed
         ):
-            return dropped
+            return ANSWER_DROPPED_TEXT
         return retry
 
     def _echo(self, text: str) -> bool:
@@ -896,8 +911,22 @@ class Session:
         plan: dict[str, Any] | None = None,
     ) -> Reply:
         """`plan`：计划轮写进对话历史的工具调用与结果（见 `context.history_messages`）。"""
+        # 模型会把"给用户的选项，用户可以回复编号"这段注记当成回复格式抄出来（`_options_note`
+        # 给它看的那份），用户就在气泡里看到一行没用的系统注记。注记在这一步去掉，选项本身照常
+        # 以按钮 + 编号列表展示；下面的 `history` 先拼注记再写盘，所以模型下一轮仍看得到选项。
+        #
+        # 这只是清理，不是校验问题：不重跑、不改写、不换成兜底文案。注记本身没有内容，去掉之后
+        # 剩下的（提问、编号列表）就是用户该看的东西。整段只剩注记时正文换成选项本身——那也是
+        # 这一轮真实的内容，用户照样能看着编号回"1""2"，比空气泡或"没能整理出可靠的回答"都诚实。
+        text, stripped = strip_markers(text)
+        if stripped:
+            self.audit.append(AuditEvent.REPLY, {"marker_stripped": stripped}, trace_id=trace)
         rendered = render_text(text, self.state.vault)
-        body = "\n".join([*dict.fromkeys(notices), rendered.text]) if notices else rendered.text
+        shown = rendered.text
+        if stripped and not shown.strip() and options:
+            shown = _option_lines(options)
+            self.audit.append(AuditEvent.REPLY, {"marker_stripped_only": True}, trace_id=trace)
+        body = "\n".join([*dict.fromkeys(notices), shown]) if notices else shown
         # 提问的选项按钮也写进历史：用户常只回"1""2"，没有选项模型只能猜编号指的是什么。
         # 只放在助手消息里，不并进用户原话（选项里的余额等数字不能变成"用户说过的金额"）
         history = text + _options_note(options) if options else text
@@ -909,7 +938,7 @@ class Session:
             AuditEvent.REPLY,
             {
                 "kind": kind,
-                "text": rendered.text,
+                "text": shown,
                 "anomalies": [a.value for a in rendered.anomalies],
             },
             trace_id=trace,
@@ -1109,6 +1138,7 @@ ECHO_MIN_CHARS = 8
 # 系统固定文案：大模型的回复里不该原样出现
 FIXED_REPLIES = (
     GROUNDING_FALLBACK,
+    EMPTY_REPLY_TEXT,
     FRAUD_REPLY_TEXT,
     LOOP_EXHAUSTED_TEXT,
     LLM_DOWN_TEXT,
@@ -1123,8 +1153,13 @@ FIXED_CORES = ("整理出可靠的回答", "暂时无法理解你的请求")
 OPTIONS_HEAD = "\n〔给用户的选项，用户可以回复编号〕"
 
 
+def _option_lines(options: list[str]) -> str:
+    """选项按编号排成列表：前端把它渲染成 "1. 活期账户（尾号1001）" 这样的列表项。"""
+    return "\n".join(f"{i}. {o}" for i, o in enumerate(options, 1))
+
+
 def _options_note(options: list[str]) -> str:
-    return OPTIONS_HEAD + "".join(f"\n{i}. {o}" for i, o in enumerate(options, 1))
+    return f"{OPTIONS_HEAD}\n{_option_lines(options)}"
 
 
 def _squash(text: str) -> str:
