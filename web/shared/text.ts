@@ -54,6 +54,11 @@ const RULE = /^\s*([-*_])\1{2,}\s*$/;
 // 表头下的分隔行：| --- | :---: | ---: |（首尾竖线可省）
 const TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
 const MAX_TABLE_COLS = 12;
+// 系统注记：后端已经在回复出口去掉（`compose/markers.py`），这里兜住旧历史与任何漏网的一行。
+// 整行被〔〕【】包住、内容提到"选项""系统记录"的，或者单独占一行的注记原句，都不显示——
+// 它不给用户提供任何信息，只是让气泡看起来像没渲染干净。去掉这一行，其它内容一个字不动。
+const MARKER = /^\s*[〔\[【][^〔〕\[\]【】\n]{0,40}(?:选项|系统记录)[^〔〕\[\]【】\n]{0,40}[〕\]】]\s*$/;
+const MARKER_LINE = /^\s*给用户的选项[，,、]?\s*用户可以回复编号\s*$/;
 // 没写对齐方式时，整列都是金额 / 数字的右对齐，便于对位比较
 const NUMERIC = /^[-+]?[¥￥]?\d[\d,]*(\.\d+)?\s?(元|块|笔|次|%|％)?$/;
 
@@ -117,6 +122,7 @@ export function blocks(text: string): Block[] {
       continue;
     }
     const raw = lines[i] ?? "";
+    if (MARKER.test(raw) || MARKER_LINE.test(raw)) continue; // 系统注记不显示，也不留空行
     if (!raw.trim() || RULE.test(raw)) {
       gap();
       continue;

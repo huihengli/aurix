@@ -81,6 +81,16 @@ describe("文本切分", () => {
     }
   });
 
+  it("系统注记那一行不显示，其它内容一个字不动", () => {
+    // 后端在回复出口已经去掉（compose/markers.py），这里兜住旧历史与任何漏网
+    const bs = blocks("〔给用户的选项，用户可以回复编号〕\n1.活期账户（尾号1001）\n2.储蓄账户（尾号1002）");
+    expect(bs.map((b) => b.t)).toEqual(["li", "li"]);
+    const { container } = render(<PlainText text={"请选择账户：\n〔给用户的选项，用户可以回复编号〕\n1.活期账户"} />);
+    expect(container.textContent).toBe("请选择账户：1.活期账户");
+    // 句中出现的方括号占位符照常显示
+    expect(blocks("请输入〔验证码已隐藏〕。").map((b) => b.t)).toEqual(["p"]);
+  });
+
   it("引用编号渲染成标签，不还原", () => {
     expect(inlines("转给 sec_acct_01 吧")).toEqual([
       { t: "text", v: "转给 " },
