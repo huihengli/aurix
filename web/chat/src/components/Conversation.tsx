@@ -102,7 +102,15 @@ export function Conversation() {
         className="scrollbar-none flex-1 overflow-y-auto"
       >
         <div className="mx-auto max-w-[860px] space-y-5 px-6 py-6">
-          {messages.length === 0 && !pending ? <EmptyState /> : messages.map((m) => <MessageView key={m.id} m={m} />)}
+          {messages.length === 0 && !pending ? (
+            <EmptyState />
+          ) : (
+            messages.map((m, i) => (
+              // 只有最后一条的选项按钮还能点：这一轮一旦过去（有了新的用户消息或新的回复），
+              // 旧气泡上的"选账户"按钮就只是历史记录，不能再把文字发进当前对话
+              <MessageView key={m.id} m={m} current={i === messages.length - 1} />
+            ))
+          )}
           <StageBar />
         </div>
       </div>

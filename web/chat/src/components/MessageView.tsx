@@ -52,8 +52,17 @@ function FadeIn({ id, text, fresh }: { id: string; text: string; fresh: boolean 
   );
 }
 
-function Options({ options, disabled }: { options: string[]; disabled: boolean }) {
+/**
+ * 选项按钮（`reply.options`）：点了只是把选项文字作为一条用户消息发出去。
+ *
+ * `stale`：这一轮已经过去了。同一段对话里只有最后一条消息的选项还能点——用户回没回、回了
+ * 什么都算这一轮结束，旧气泡上的按钮不再可交互，免得半分钟前问"从哪个账户转出"的两个按钮
+ * 一直挂着、点下去把一段早就不用选的文字发进当前对话。
+ */
+function Options({ options, stale }: { options: string[]; stale: boolean }) {
   const send = useChat((s) => s.send);
+  const pending = useChat((s) => s.pending);
+  const locked = useChat((s) => s.locked);
   if (!options.length) return null;
   return (
     <div className="mt-3 flex flex-wrap gap-2">
@@ -61,11 +70,16 @@ function Options({ options, disabled }: { options: string[]; disabled: boolean }
         <motion.button
           key={o}
           type="button"
-          disabled={disabled}
-          whileTap={{ scale: 0.97 }}
+          disabled={stale || !!pending || locked}
+          title={stale ? "这一轮已经过去了，需要的话重新说一次" : undefined}
+          whileTap={stale ? undefined : { scale: 0.97 }}
           transition={spring.snappy}
           onClick={() => void send(o)}
-          className="rounded-chip border border-brand/30 bg-brand-soft px-3.5 py-1.5 text-[13px] text-brand-ink hover:border-brand/60 disabled:opacity-40"
+          className={`rounded-chip border px-3.5 py-1.5 text-[13px] ${
+            stale
+              ? "cursor-default border-line bg-surface text-ink-3"
+              : "border-brand/30 bg-brand-soft text-brand-ink hover:border-brand/60 disabled:opacity-40"
+          }`}
         >
           {o}
         </motion.button>
@@ -89,10 +103,10 @@ const SYSTEM_TITLE: Partial<Record<"auth" | "relink", string>> = {
   relink: "需要重新接入授权",
 };
 
-export function MessageView({ m }: { m: Msg }) {
-  const pending = useChat((s) => s.pending);
-  const locked = useChat((s) => s.locked);
+/** 一条消息卡片。`current`：这是不是对话里的最后一条（只有它的选项还能点）。 */
+export function MessageView({ m, current = false }: { m: Msg; current?: boolean }) {
   const openConfirmModal = useChat((s) => s.openConfirmModal);
+  const stale = !current;
 
   if (m.role === "user")
     return (
@@ -140,7 +154,7 @@ export function MessageView({ m }: { m: Msg }) {
             ◷ {m.tag}
           </div>
           <FadeIn id={m.id} text={m.text} fresh={m.fresh} />
-          <Options options={m.options} disabled={!!pending || locked} />
+          <Options options={m.options} stale={stale} />
         </div>
       </motion.div>
     );
@@ -167,7 +181,7 @@ export function MessageView({ m }: { m: Msg }) {
             </button>
           )}
           {/* 选项按钮只是把选项文字作为一条用户消息发出 */}
-          <Options options={m.options} disabled={!!pending || locked} />
+          <Options options={m.options} stale={stale} />
           {m.notices.length > 0 && (
             <ul className="mt-3 space-y-1 border-t border-line pt-2.5 text-[12px] text-ink-2">
               {m.notices.map((n, i) => (
