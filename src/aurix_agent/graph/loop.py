@@ -19,7 +19,12 @@ from typing import Any, Literal
 
 from aurix_agent.audit import AuditEvent, AuditLog
 from aurix_agent.compose.grounding import Evidence
-from aurix_agent.compose.templates import CLARIFY_PREFIX, LLM_DOWN_TEXT, LOOP_EXHAUSTED_TEXT
+from aurix_agent.compose.templates import (
+    CLARIFY_PREFIX,
+    EMPTY_REPLY_TEXT,
+    LLM_DOWN_TEXT,
+    LOOP_EXHAUSTED_TEXT,
+)
 from aurix_agent.graph.context import active_reservations, history_messages, system_message
 from aurix_agent.graph.gateway import ToolGateway, error_content
 from aurix_agent.graph.state import SessionState
@@ -57,6 +62,10 @@ MAX_STEPS = 8
 MAX_PLAN_REWRITES = 2
 # 回复重写时最多补算几次
 MAX_REWRITE_CALCS = 2
+# 输出被 max_tokens 截断（`stop_reason == "max_tokens"`）时的重试预算：思考型模型会把整份预算
+# 花在推理上，正文还没开始就被截断。给 4 倍预算再要一次，封顶 `MAX_REPLY_TOKENS`
+TRUNCATED_RETRY_FACTOR = 4
+MAX_REPLY_TOKENS = 8192
 _REWRITE_SPECS = {CALC_TOOL.name: CALC_TOOL}
 REWRITE_UNSEEN = "上面这份回复还没有发给用户：直接写给用户的新回复，不要提到它或它里面的内容。"
 _OPERAND = re.compile(r"\d+(?:\.\d+)?")
@@ -147,9 +156,29 @@ class AgentLoop:
         except LLMError as e:
             log.warning("强制调用工具被拒，改为不强制：%s", e)
             self.audit.append(AuditEvent.LLM_CALL, {"error": "TOOL_CHOICE_REJECTED"})
-            return await self.complete(request)
+            return await self._answer(request)
         self._audit_call(forced, resp)
         return resp
+
+    async def _answer(self, request: LLMRequest) -> LLMResponse | None:
+        """要一次文字回复；被输出预算截断时给足预算再要一次。
+
+        截断的响应（`stop_reason == "max_tokens"` 且没有工具调用）不当作答复：思考型模型会把
+        max_tokens 全花在推理上，正文为空（实测 kimi-k3，审计 trc_57d7af57d93ce9bf）；只有半句
+        正文时后半段的说明与提醒也被截掉了，同样不适合发给用户。
+        """
+        resp = await self.complete(request)
+        if resp is None or not _truncated(resp):
+            return resp
+        roomy = min(max(request.max_tokens, 1) * TRUNCATED_RETRY_FACTOR, MAX_REPLY_TOKENS)
+        if roomy <= request.max_tokens:
+            return resp
+        self.audit.append(
+            AuditEvent.LLM_CALL,
+            {"truncated": True, "max_tokens": request.max_tokens, "retry_max_tokens": roomy},
+        )
+        retry = await self.complete(request.model_copy(update={"max_tokens": roomy}))
+        return resp if retry is None else retry
 
     def _audit_call(self, request: LLMRequest, resp: LLMResponse) -> None:
         record: dict[str, Any] = {
@@ -206,24 +235,37 @@ class AgentLoop:
                     LLMRequest(system=system, messages=messages, tools=reads)
                 )
             else:
-                resp = await self.complete(
-                    LLMRequest(system=system, messages=messages, tools=tools)
-                )
+                resp = await self._answer(LLMRequest(system=system, messages=messages, tools=tools))
             if resp is None:
                 return done("fail", text=LLM_DOWN_TEXT)
             if not resp.tool_calls:
-                return done("reply", text=resp.content)
+                text = resp.content.strip()
+                if text and not _truncated(resp):
+                    return done("reply", text=text)
+                # 空正文或截断的半句话都不是回复（`_answer` 已经为截断补过一次预算）：换成固定
+                # 文案，绝不把空字符串当成回答发给用户
+                self.audit.append(AuditEvent.REPLY, {"empty_reply": resp.stop_reason})
+                return done("fail", text=EMPTY_REPLY_TEXT)
             messages.append(
                 Message(role="assistant", content=resp.content, tool_calls=resp.tool_calls)
             )
             for call in resp.tool_calls:
                 args = _clean_args(call, specs)
                 if call.name == "reply":
-                    return done("reply", text=str(args.get("text", "")))
+                    text = str(args.get("text", "")).strip()
+                    if text:
+                        return done("reply", text=text)
+                    self.audit.append(AuditEvent.REPLY, {"empty_reply": "reply"})
+                    return done("fail", text=EMPTY_REPLY_TEXT)
                 if call.name == "ask_user":
                     opts = args.get("options")
                     options = [str(o) for o in opts] if isinstance(opts, list) else []
-                    return done("ask", text=str(args.get("question", "")), options=options[:6])
+                    question = str(args.get("question", "")).strip()
+                    if not question:
+                        # 没有问题的提问按钮等于什么都没问
+                        self.audit.append(AuditEvent.REPLY, {"empty_reply": "ask_user"})
+                        return done("fail", text=EMPTY_REPLY_TEXT)
+                    return done("ask", text=question, options=options[:6])
                 if call.name == "submit_plan":
                     if not allow_write:
                         messages.append(
@@ -323,12 +365,15 @@ class AgentLoop:
     ) -> str | None:
         tools = [CALC_TOOL, REPLY, *([ASK_USER] if allow_ask else [])]
         for _ in range(MAX_REWRITE_CALCS + 1):
-            resp = await self.complete(
+            resp = await self._answer(
                 LLMRequest(system=result.system, messages=messages, tools=tools)
             )
             if resp is None:
                 return None
             if not resp.tool_calls:
+                # 截断的半句话与空正文一样不算交回文字：由调用方按兜底文案处理
+                if _truncated(resp) or not resp.content.strip():
+                    return None
                 return resp.content
             final = next((c for c in resp.tool_calls if c.name == "reply"), None)
             if final is not None:
@@ -365,10 +410,17 @@ class AgentLoop:
             "不要编造报告里没有的数字，报告里状态不是 DONE 的步骤不要说成功。"
         )
         content = f"用户原话：{user_text}\n执行报告：{json.dumps(report, ensure_ascii=False)}"
-        resp = await self.complete(
+        resp = await self._answer(
             LLMRequest(system=system, messages=[Message(role="user", content=content)], tools=[])
         )
-        return resp.content.strip() if resp is not None and resp.content.strip() else None
+        if resp is None or _truncated(resp):
+            return None  # 补充说明是可选的：没有或不全就别要了，模板已经把结果说清楚
+        return resp.content.strip() or None
+
+
+def _truncated(resp: LLMResponse) -> bool:
+    """这一轮回复被输出预算截断（思考型模型会把 max_tokens 全花在推理上，正文为空或只有半句）。"""
+    return resp.stop_reason == "max_tokens" and not resp.tool_calls
 
 
 def _clean_args(call: ToolCall, specs: Mapping[str, ToolSpec]) -> dict[str, Any]:

@@ -194,6 +194,17 @@ async def test_parses_tool_calls() -> None:
     assert resp.content == ""
 
 
+async def test_truncated_output_is_reported_as_max_tokens() -> None:
+    """思考型模型把输出预算全花在推理上：finish_reason=length、正文为空（实测 kimi-k3）。"""
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return ok({"role": "assistant", "content": ""}, finish="length")
+
+    resp = await client(handler).complete(LLMRequest(messages=[Message(role="user", content="x")]))
+    assert resp.stop_reason == "max_tokens"
+    assert resp.content == "" and resp.tool_calls == []
+
+
 @pytest.mark.parametrize(
     "response",
     [

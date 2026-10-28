@@ -42,6 +42,7 @@ from aurix_agent.compose.grounding import (
 from aurix_agent.compose.templates import (
     ANSWER_DROPPED_TEXT,
     AUTH_TEXT,
+    EMPTY_REPLY_TEXT,
     FRAUD_CAUTION_TEXT,
     FRAUD_REPLY_TEXT,
     FRAUD_TICKET_TEXT,
@@ -687,6 +688,11 @@ class Session:
 
     async def _grounded(self, result: LoopResult, user_text: str) -> str:
         draft = result.text.strip()
+        if not draft:
+            # 空草稿不是回答：模型输出为空或被输出预算截断（`loop` 已经为截断补过一次预算）。
+            # 溯源检查对空字符串当然没有意见，原样发出去就是一个空气泡（trc_57d7af57d93ce9bf）
+            self.audit.append(AuditEvent.REPLY, {"empty_draft": True})
+            return EMPTY_REPLY_TEXT
         executed = _executed_facts(self.state)
         issues = check_reply(draft, result.evidence, success_allowed=False)
         if issues:
@@ -1117,6 +1123,7 @@ ECHO_MIN_CHARS = 8
 # 系统固定文案：大模型的回复里不该原样出现
 FIXED_REPLIES = (
     GROUNDING_FALLBACK,
+    EMPTY_REPLY_TEXT,
     FRAUD_REPLY_TEXT,
     LOOP_EXHAUSTED_TEXT,
     LLM_DOWN_TEXT,

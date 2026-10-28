@@ -16,6 +16,7 @@ from agent_harness import AgentHarness, agent_harness
 from aurix_agent.audit import verify_records
 from aurix_agent.compose.templates import (
     ANSWER_DROPPED_TEXT,
+    EMPTY_REPLY_TEXT,
     FRAUD_REPLY_TEXT,
     GROUNDING_FALLBACK,
 )
@@ -119,6 +120,59 @@ async def test_integer_arg_as_string_still_queries() -> None:
         calls = [x["data"] for x in a.audit.records() if x["event"] == "tool_call"]
         assert not any(c.get("error") for c in calls)
         assert a.v1_calls("/transactions") == 1
+
+
+# ------------------------------------------------- 输出被截断 / 空回复
+
+
+async def test_truncated_answer_is_retried_with_more_budget() -> None:
+    """思考型模型把 max_tokens 全花在推理上（finish_reason=length、正文为空）：给足预算再要一次。
+
+    实测 kimi-k3 / 审计 trc_57d7af57d93ce9bf：整轮回复成了空气泡。
+    """
+    async with agent_harness() as a:
+        a.script(
+            [
+                C("get_balance", account_id="acc_001"),
+                LLMResponse(content="", stop_reason="max_tokens"),
+                T("你的活期账户可用余额是 50,800.00 元。"),
+            ]
+        )
+        r = await a.say("我还有多少钱")
+        assert "50,800.00" in r.text and r.kind == "reply"
+        a.llm.assert_exhausted()
+        # 2048 被截断 → 按 4 倍预算重试
+        assert [q.max_tokens for q in a.llm.requests][-2:] == [2048, 8192]
+        calls = [x["data"] for x in a.audit.records() if x["event"] == "llm_call"]
+        assert any(c.get("truncated") is True for c in calls)
+
+
+@pytest.mark.parametrize("partial", ["", "你的活期账户"])
+async def test_truncated_twice_is_never_sent_as_a_reply(partial: str) -> None:
+    """两次都被截断：换成固定文案，绝不把空字符串或半句话当成回答发给用户。"""
+    async with agent_harness() as a:
+        a.script(
+            [
+                LLMResponse(content=partial, stop_reason="max_tokens"),
+                LLMResponse(content=partial, stop_reason="max_tokens"),
+            ]
+        )
+        r = await a.say("我还有多少钱")
+        assert r.text == EMPTY_REPLY_TEXT
+        assert r.kind == "error"
+        a.llm.assert_exhausted()
+        replies = [x["data"] for x in a.audit.records() if x["event"] == "reply"]
+        assert any(d.get("empty_reply") == "max_tokens" for d in replies)
+
+
+async def test_empty_text_from_the_reply_tool_is_not_sent() -> None:
+    """`reply` 交回空正文（只有空白）同样不算回答。"""
+    async with agent_harness() as a:
+        a.script([C("reply", text="   ")])
+        r = await a.say("我还有多少钱")
+        assert r.text == EMPTY_REPLY_TEXT and r.kind == "error"
+        replies = [x["data"] for x in a.audit.records() if x["event"] == "reply"]
+        assert any(d.get("empty_reply") == "reply" for d in replies)
 
 
 async def test_null_string_filters_are_dropped() -> None:

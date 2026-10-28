@@ -471,6 +471,7 @@ Watcher { id, type: aa_collect | txn_alert | op_status | reservation_shortfall .
 |---|---|
 | 令牌过期/撤销 | 暂停计划，提示重新授权；恢复后计划从 checkpoint 继续，过期的操作重新 prepare（视为用户再次确认继续） |
 | 大模型调用失败/超时 | 重试 1 次 → 降级：只读问题用模板回答（比如直接列出余额），写请求提示稍后再试；**绝不在没有大模型的情况下猜测意图执行写操作** |
+| 大模型输出为空或被截断 | 短回复被 `max_tokens` 截断（`stop_reason` 为 `max_tokens`）时不当作答复：按 4 倍预算（封顶 8192）重试 1 次；仍为空或仍被截断就换成固定文案（`EMPTY_REPLY_TEXT`，`kind=error`）。`reply` / `ask_user` 交回空正文同样算空回复。**空字符串永不作为回复发给用户**（实测 kimi-k3 把预算全花在推理上，整轮回复成了空气泡，审计 `trc_57d7af57d93ce9bf`） |
 | 大模型输出无法解析 | 重新生成最多 2 次 → 转为澄清 |
 | 限频 | 按 `retry_after_seconds` 退避；手机号解析超限时改为请用户提供收款人账号 |
 | 后端 5xx | 只读接口退避重试 2 次；prepare 用同一个幂等键重试 |
