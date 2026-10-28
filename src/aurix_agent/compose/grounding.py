@@ -11,6 +11,10 @@
   能通过；输入与该对象毫无关系的照样拦。代价是"转给李四共 X"而 X 混了别人的流水时不再拦。
   门槛与时间范围（"超过 5000 元的支出""最近 90 天"）、日期分量、本人账户 / 卡的尾号也不是对象的
   金额，只要求有出处，不做归属核对；"约 96 元"这类约数，证据里有能四舍五入成它的数即可。
+- 用户省略的对象：用户自己那句话里对象和金额被逗号分开（"李四，转 50""给李四转 500……不对，转
+  50"）时，金额所在分句没写对象，就归给同一句里前面最近、且只提到这一个对象的分句。用户会省略、
+  会改口，按分句死抠会把正常提问判成归属错误（实测这种更正句整段落到兜底文案）。前面分句提到
+  多个对象、或整句没提对象时照样不猜；出处要求不变，编造的金额还是拦。
 - 状态词白名单："成功 / 已转账 / 已冻结 …"只有调用方允许时才能出现：只读回答一律不允许
   （"今日已转出 0.00 元"这类带时间范围、后面紧跟金额的统计说法不算）；
   计划结果的补充说明只在所有写节点都已执行时允许（否则大模型可能把失败的那一步也说成成功）。
@@ -172,6 +176,22 @@ def _dec(text: str) -> Decimal | None:
     return d.normalize() if d.is_finite() else None
 
 
+@dataclass(frozen=True)
+class _Clause:
+    """用户原话里的一个分句：文本与其中的数字（判断"省略的对象"用）。"""
+
+    text: str
+    numbers: frozenset[Decimal]
+
+
+def _sentences(text: str) -> list[tuple[_Clause, ...]]:
+    """按句子切分用户原话，句内再切分句。省略对象的判断只在同一句里做。"""
+    return [
+        tuple(_Clause(clause, frozenset(_numbers_in(clause))) for clause in _CLAUSE.split(sentence))
+        for sentence in _SENTENCE.split(text)
+    ]
+
+
 @dataclass
 class Evidence:
     """本轮可以引用的数字。"""
@@ -181,6 +201,8 @@ class Evidence:
     records: list[_Record] = field(default_factory=list)
     # calc 的结果 → 输入数（数字归属按输入判断）
     derived: dict[Decimal, list[frozenset[Decimal]]] = field(default_factory=dict)
+    # 用户原话的分句（逐句）。金额所在分句没写对象时，用它找同一句前面的那个对象
+    user_sentences: list[tuple[_Clause, ...]] = field(default_factory=list)
 
     def add_entity(self, name: str) -> None:
         if (e := _entity(name)) is not None:
@@ -207,6 +229,15 @@ class Evidence:
                 self.numbers.add(d)
         for mention in extract_amounts(text):
             self.numbers.add(mention.value.normalize())
+
+    def add_user_text(self, text: str) -> None:
+        """登记一条用户原话：除了照常作数字出处，还留下分句供 `together` 判断省略的对象。
+
+        用户的消息与历史里用户自己说过的话都算"用户原话"；工具返回、记忆这类数据不能当来源，
+        也不能借省略绑定把数字归给对象。
+        """
+        self.add_text(text)
+        self.user_sentences.extend(_sentences(text))
 
     def add_data(self, data: Any) -> None:
         if isinstance(data, str):
@@ -301,14 +332,38 @@ class Evidence:
         """对象与数字是否在同一条记录里出现过；证据里根本没有这个对象时返回 None（无从判断）。"""
         v = value.normalize()
         mine = [r for r in self.records if any(entity in t for t in r.texts)]
-        if not mine:
-            return None
         if any(v in r.numbers for r in mine):
             return True
+        if self.omitted_subject(entity, v):
+            return True
+        if not mine:
+            return None
         # calc 结果：至少有一个输入出现在这个对象的记录里（按类别的小计本来就跨多个对象）
         return any(
             any(o in r.numbers for r in mine) for ops in self.derived.get(v, []) for o in ops
         )
+
+    def omitted_subject(self, entity: str, value: Decimal) -> bool:
+        """用户原话里省略了对象时，金额是否归这个对象。
+
+        只看同一句：金额所在分句自己没写对象（写了就按常规核对），前面最近的一个提到对象的分句
+        只提到它——"李四，转 50""给李四转 500……不对，转 50"。前面那个分句提到多个对象、或整句
+        没提对象时不猜；金额的出处照样要在证据里（这条只放宽归属，不放宽溯源的来源）。
+        """
+        for sentence in self.user_sentences:
+            for i, clause in enumerate(sentence):
+                if value not in clause.numbers:
+                    continue
+                if any(e in clause.text for e in self.entities):
+                    continue
+                for earlier in reversed(sentence[:i]):
+                    names = {e for e in self.entities if e in earlier.text}
+                    if not names:
+                        continue
+                    if names == {entity}:
+                        return True
+                    break
+        return False
 
 
 def reply_numbers(text: str) -> list[tuple[str, Decimal]]:

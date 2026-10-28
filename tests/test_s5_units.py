@@ -356,6 +356,69 @@ def test_user_words_bind_entity_and_amount() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    "user",
+    [
+        "李四，转 50",  # 对象和金额被逗号分开
+        "给李四转 500……不对，转 50",  # 用户改口，更正后的金额单独成一个分句
+        "转给李四 500，改 50",
+        "给李四转 50",
+    ],
+)
+def test_user_omitted_subject_binds_the_amount(user: str) -> None:
+    """用户省略对象时（"李四，转 50"），金额归给同一句前面的那个对象。
+
+    实测：审计里"给李四转 500……不对，转 50"被问成"给李四转 50 元，从哪个账户扣款？"，判成归属
+    错误、重写又作废，整段落到兜底文案，用户看不到本来正确的提问。
+    """
+    ev = Evidence()
+    ev.add_user_text(user)
+    ev.add_data({"name": "李四"})
+    assert check_reply("给李四转 50 元，从哪个账户扣款？", ev, success_allowed=False) == []
+
+
+def test_omitted_subject_does_not_leak_to_another_payee() -> None:
+    """省略绑定只认前面那个分句里唯一的对象：换成别人的名字照样拦。"""
+    ev = Evidence()
+    ev.add_user_text("李四，转 50")
+    ev.add_data({"name": "李四"})
+    ev.add_data({"name": "王五", "account_no_masked": "****5678"})
+    assert [i.kind for i in check_reply("给王五转 50 元", ev, success_allowed=False)] == [
+        "misattributed_number"
+    ]
+
+
+def test_omitted_subject_is_not_guessed_across_sentences() -> None:
+    """前面分句提到多个对象、或整句没提对象时都不猜：归属错误照报。"""
+    two = Evidence()
+    two.add_user_text("李四 200，王五 300，改 50")
+    two.add_data({"name": "李四"})
+    two.add_data({"name": "王五"})
+    # 最近的分句只提到王五：50 归王五，不归李四
+    assert check_reply("给王五转 50 元", two, success_allowed=False) == []
+    assert [i.kind for i in check_reply("给李四转 50 元", two, success_allowed=False)] == [
+        "misattributed_number"
+    ]
+    none = Evidence()
+    none.add_user_text("李四 200。改 50")  # 换句了：不跨句绑定
+    none.add_data({"name": "李四"})
+    none.add_data({"name": "王五"})
+    assert [i.kind for i in check_reply("给李四转 50 元", none, success_allowed=False)] == [
+        "misattributed_number"
+    ]
+
+
+def test_omitted_subject_still_needs_the_number_itself() -> None:
+    """省略绑定只放宽归属，不放宽出处：用户没说的金额照样是编造。"""
+    ev = Evidence()
+    ev.add_user_text("李四，转 50")
+    ev.add_data({"name": "李四"})
+    # 80 没有出处：数字溯源先拦下（同一个数不重复报归属错误）
+    assert [i.kind for i in check_reply("给李四转 80 元", ev, success_allowed=False)] == [
+        "unsourced_number"
+    ]
+
+
 def _laptop() -> Evidence:
     ev = Evidence()
     ev.add_text("这一年有没有超过5000的消费")

@@ -652,9 +652,10 @@ class Session:
 
     def _evidence(self, user_text: str) -> Evidence:
         ev = Evidence()
-        ev.add_text(user_text)
+        # 用户原话单独登记：除了作数字出处，还用来判断省略的对象（"李四，转 50"）
+        ev.add_user_text(user_text)
         for t in self.state.history:
-            ev.add_text(t.user)
+            ev.add_user_text(t.user)
         ev.add_data([self.state.accounts, self.state.payees, self.state.cards])
         for name in self.state.merchants.values():
             ev.add_entity(name)
@@ -817,7 +818,7 @@ class Session:
             return None
         ev = Evidence()
         ev.add_data(report)
-        ev.add_text(run.user_text)
+        ev.add_user_text(run.user_text)
         # 走到这里说明有写节点没执行：成功类字眼一律不允许，免得把没执行的那一步也说成成功
         if check_reply(text, ev, success_allowed=False, submitted=True):
             return None  # 解释没通过溯源就不要了，模板已经说清楚结果
