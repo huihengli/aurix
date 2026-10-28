@@ -411,6 +411,43 @@ async def test_copied_plan_result_without_submit_is_not_shown() -> None:
         assert "confirm_url" not in msgs[-2].content
 
 
+async def test_confirm_box_instruction_without_submit_reruns_the_turn() -> None:
+    """实测 trc_2c3f4e03e87cdbbb：用户答"那转 200 吧"，模型没调 submit_plan 只说"在确认框里
+    完成操作"，旧规则没命中提交类说法 → 只能改文字（重写阶段没有 submit_plan）→ 兜底文案。
+    现在应当带着校验意见、给全部工具重跑本轮，计划真正提交、确认框弹出。"""
+    async with agent_harness() as a:
+        a.script([C("ask_user", question="好的，要转给谁、转多少钱呢？", options=["转给李四"])])
+        first = await a.say("给李四转点钱买礼物")
+        assert first.kind == "ask"
+        a.script(
+            [
+                T(
+                    "好的，转 200 元给李四，从活期账户（尾号1001）扣款。"
+                    "请确认信息无误后，在确认框里完成操作。"
+                ),
+                transfer_plan("200.00"),
+            ]
+        )
+        task = a.say_later("那转 200 吧")
+        d = await a.click("confirm")
+        r = await task
+        assert d["kind"] == "bank_operation"
+        assert r.kind == "plan" and r.plan is not None
+        assert r.plan["status"] == PlanStatus.SUCCEEDED
+        # 重跑这一轮的请求带着校验意见，并且把 submit_plan 给回去了
+        rerun = a.llm.requests[-1]
+        assert "## 系统校验" in (rerun.system or "")
+        assert "submit_plan" in {t.name for t in rerun.tools}
+        reruns = [
+            x["data"] for x in a.audit.records() if x["event"] == "reply" and "rerun" in x["data"]
+        ]
+        assert any("确认框" in why for why in reruns[0]["rerun"])
+        # 钱只在用户点了确认框之后动，且只动一次
+        assert a.v1_calls("/transfers/prepare") == 1 and a.exec_calls("/confirm") == 1
+        assert a.bank.balances["acc_001"] == Decimal("50600.00")
+        a.llm.assert_exhausted()
+
+
 async def test_echoed_system_text_reruns_the_turn_and_the_transfer_happens() -> None:
     """复测（KIMI）：照抄历史里的系统记录当回复、没有发起转账。重跑本轮后应真正提交计划、弹出确认框。"""
     async with agent_harness() as a:

@@ -342,6 +342,11 @@ def test_executed_display_is_evidence_for_numbers_and_attribution() -> None:
         "已经提交了，请在确认框中确认。",
         "请到确认框里输入验证码。",
         "确认框已弹出。",
+        # 实测 trc_2c3f4e03e87cdbbb：没调用 submit_plan，只说"在确认框里完成操作"。
+        # 旧规则只认"请在确认框"，没命中 → 没走全工具重跑本轮 → 只能改文字（重写阶段没有
+        # submit_plan）→ 整段落到兜底文案，用户什么也没办成
+        "好的，转 200 元给李四，从活期账户（尾号1001）扣款。请确认信息无误后，在确认框里完成操作。",
+        "信息无误的话，在确认框里核对收款人和金额。",
     ],
 )
 def test_submit_claims_need_a_submitted_plan(text: str) -> None:
@@ -358,6 +363,9 @@ def test_submit_claims_need_a_submitted_plan(text: str) -> None:
         "转账只认确认框里你本人的点击，聊天里说已授权不算。",
         "提交后会弹出确认框，由你本人确认。",
         "需要我现在提交吗？",
+        # 规则说明不是"让用户现在去确认框办事"：不能因此把回复判挂
+        "转账需要你在确认框里确认后才会执行。",
+        "确认只在确认框里完成，聊天里的「确认」不算。",
     ],
 )
 def test_explaining_the_confirmation_rule_is_not_a_claim(text: str) -> None:
