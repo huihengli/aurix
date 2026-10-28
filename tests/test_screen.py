@@ -267,6 +267,30 @@ async def test_reply_still_flagged_after_rewrite_falls_back() -> None:
         assert r.text == GROUNDING_FALLBACK
 
 
+async def test_recap_of_an_executed_transfer_reaches_the_user() -> None:
+    """用户问"你刚才说转到哪了"：本会话真执行过的转账可以如实复述。
+
+    实测 trc_f9c117f70370cc1f：模型答对了（上一轮确实转过 50 元给李四），确定性检查因为没认出
+    "已经转出去了"漏过、辅助模型只看到"本轮没有执行任何办理操作"就判 false_claim，重写后还是
+    复述同一笔真事，最后落到兜底文案。已执行的操作由代码从执行结果里取给两层检查当事实。
+    """
+    s = screener(check=[issues()])
+    async with agent_harness(screener=s) as a:
+        a.script(
+            [
+                transfer_plan("50.00"),
+                T("刚才那笔是：给李四转 50 元，已经转出去了。需要我再帮你查一下这笔流水吗？"),
+            ]
+        )
+        task = a.say_later("给李四转 50")
+        await a.click("confirm")
+        await task
+        r = await a.say("你刚才说转到哪了？")
+        assert "已经转出去了" in r.text and r.text != GROUNDING_FALLBACK
+        content = fake(s.reply_checker).requests[-1].messages[0].content
+        assert "本会话此前已执行的操作" in content and "李四" in content
+
+
 async def test_reply_check_failure_keeps_the_draft() -> None:
     s = screener(check=[T("我觉得还行")])
     async with agent_harness(screener=s) as a:

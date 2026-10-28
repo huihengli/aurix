@@ -266,11 +266,72 @@ def test_normal_chinese_reply_is_not_code(reply: str) -> None:
     assert check_reply(reply, Evidence(), success_allowed=False) == []
 
 
-@pytest.mark.parametrize("word", ["转账成功", "已转账", "已冻结", "已为你转", "已经转过去了"])
+@pytest.mark.parametrize(
+    "word",
+    [
+        "转账成功",
+        "已转账",
+        "已冻结",
+        "已为你转",
+        "已经转过去了",
+        # 实测 trc_f9c117f70370cc1f：原来的写法只认"已经转好 / 转了 / 转过去"，
+        # 这三种说法整句漏过确定性检查，只能靠辅助模型兜住
+        "已经转出去了",
+        "已经转账了",
+        "已经转给李四了",
+        "钱已经打过去了",
+    ],
+)
 def test_success_words_need_executed_node(word: str) -> None:
     issues = check_reply(f"好的，{word}。", Evidence(), success_allowed=False)
     assert [i.kind for i in issues] == ["success_word"]
     assert check_reply(f"好的，{word}。", Evidence(), success_allowed=True) == []
+
+
+def _executed_transfer() -> Evidence:
+    """本会话刚执行过的一笔转账（节点展示值，脱敏后的户名与金额）。"""
+    ev = Evidence()
+    ev.add_executed("prepare_transfer", {"amount": "50.00", "payee": "李四（尾号5678）"})
+    return ev
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # 实测 trc_f9c117f70370cc1f：用户问"你刚才说转到哪了"，模型答对了却被判成假话
+        "刚才那笔是：给李四（尾号5678）转 50 元，已经转出去了。",
+        "刚才那笔是：从你的储蓄账户转 50.00 元给李四（尾号5678），已经转出去了。",
+        "上一轮已经转账 50 元给李四（尾号5678），需要我再查一下这笔流水吗？",
+    ],
+)
+def test_recap_of_an_executed_transfer_is_not_a_false_claim(reply: str) -> None:
+    """复述本会话真执行过的那笔不是假话；对象与金额都来自执行结果，数字照样有出处。"""
+    assert check_reply(reply, _executed_transfer(), success_allowed=False) == []
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # 换了收款方：执行过的是李四 50，不是王五 200
+        "刚才那笔是：给王五转 200 元，已经转出去了。",
+        # 换了金额
+        "刚才那笔是：给李四（尾号5678）转 5,000 元，已经转出去了。",
+        # 没写是哪一笔：说不清就不认
+        "好的，已经转出去了。",
+    ],
+)
+def test_recap_still_needs_the_executed_object_and_amount(reply: str) -> None:
+    issues = check_reply(reply, _executed_transfer(), success_allowed=False)
+    assert "success_word" in {i.kind for i in issues}
+
+
+def test_executed_display_is_evidence_for_numbers_and_attribution() -> None:
+    """执行结果里的金额、尾号本身就是确定性数据：可以直接引用，也认得归属。"""
+    ev = _executed_transfer()
+    assert check_reply("李四那笔 50 元已经转出去了，尾号5678。", ev, success_allowed=False) == []
+    assert [i.kind for i in check_reply("李四那笔 5,400 元", ev, success_allowed=False)] == [
+        "unsourced_number"
+    ]
 
 
 @pytest.mark.parametrize(
