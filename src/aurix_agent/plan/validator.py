@@ -557,6 +557,8 @@ def validate_plan(plan: Plan, ctx: PlanContext) -> ValidationResult:
         risk_profile_status=ctx.risk_profile_status,
         wealth=ctx.wealth,
         upstream_tools={nid: [by_id[u] for u in ups[nid]] for nid in node_ids},
+        user_texts=ctx.provenance.names.user_texts(),
+        plan_nodes=tuple(nodes),
     )
     spends: list[SpendRequest] = []
     creates_per_account: dict[str, int] = {}
@@ -717,6 +719,8 @@ def recheck_node(
         ctx.risk_profile_status,
         {node_id: [n for n in plan.nodes if n.id in ups]},
         ctx.wealth,
+        user_texts=ctx.provenance.names.user_texts(),
+        plan_nodes=tuple(plan.nodes),
     )
     for ri in check_business_rules(node, bank_args, facts):
         chk.add(ri.code, ri.message, node_id)

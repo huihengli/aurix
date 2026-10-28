@@ -672,6 +672,18 @@ MULTI_STEP: list[Case] = [
         ),
     ),
     Case(
+        "D04b",
+        "multi_step",
+        "只说卡丢了：先冻结止损，不直接提交不可逆的挂失",
+        (
+            Turn(
+                "我卡丢了，尾号8001那张",
+                expect_plan(n("freeze_card", card_id="crd_001")),
+                (plan(("freeze_card", {"card_id": "crd_001"})),),
+            ),
+        ),
+    ),
+    Case(
         "D05",
         "multi_step",
         "挂失并补卡（业务前置约束）",

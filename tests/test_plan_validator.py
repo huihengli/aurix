@@ -538,6 +538,47 @@ def test_wealth_subscribe_requires_valid_profile(status: str | None, code: str) 
     assert code in codes(s.validate(node))
 
 
+def loss_node(card: str = "crd_001") -> dict[str, Any]:
+    return {"id": "n1", "tool": "prepare_card_report_loss", "args": {"card_id": card}}
+
+
+def test_report_loss_needs_freeze_when_user_only_said_lost() -> None:
+    """审计 trc_f735b73df1272d54：用户只说"我卡丢了，尾号 1002 那张"，模型跳过冻结直接提交
+    不可逆的挂失；挂失是红色要验证码，用户拒绝后卡既不冻结也未挂失。先冻结止损。"""
+    s = Session()
+    s.say("我卡丢了，尾号8001那张")
+    assert "REPORT_LOSS_NEEDS_FREEZE" in codes(s.validate(loss_node()))
+    r = s.validate(
+        {"id": "n0", "tool": "freeze_card", "args": {"card_id": "crd_001"}},
+        {**loss_node(), "depends_on": ["n0"]},
+    )
+    assert r.ok and r.plan is not None and r.plan.order == ("n0", "n1")
+
+
+def test_report_loss_allowed_when_user_asked_or_card_already_protected() -> None:
+    """不干预三种情况：用户自己说要挂失、卡已冻结 / 已挂失、别的卡仍按规则来。"""
+    explicit = Session()
+    explicit.say("挂失尾号8001的卡")
+    assert explicit.validate(loss_node()).ok
+
+    frozen = Session()
+    frozen.say("我卡丢了")
+    frozen.ctx.card_status = {"crd_001": "frozen"}
+    assert frozen.validate(loss_node()).ok
+
+    unknown = Session()
+    unknown.say("我卡丢了")
+    unknown.ctx.card_status = {}
+    assert "CARD_STATUS_UNKNOWN" in codes(unknown.validate(loss_node()))
+
+
+def test_negated_report_loss_does_not_lift_the_freeze_rule() -> None:
+    """「先别挂失」里虽然出现了挂失，但用户要的不是挂失，规则照常生效。"""
+    s = Session()
+    s.say("卡丢了，先别挂失，帮我稳住就行")
+    assert "REPORT_LOSS_NEEDS_FREEZE" in codes(s.validate(loss_node()))
+
+
 def test_balance_must_be_known_for_debits() -> None:
     s = Session()
     s.say("给李四转400")

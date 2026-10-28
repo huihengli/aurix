@@ -85,6 +85,29 @@ async def test_card_lost_one_click_freeze() -> None:
         assert_invariants(a, r)
 
 
+async def test_card_lost_freezes_first_instead_of_reporting_loss() -> None:
+    """审计 trc_f735b73df1272d54：用户只说"我卡丢了"，模型跳过冻结直接提交不可逆的挂失。
+
+    挂失是红色（要验证码），用户拒绝后卡既不冻结也未挂失；而冻结是一键确认，一句话就能做完。
+    校验器按"先冻结止损"打回，模型改提冻结后一次办成，澜台根本没收到挂失请求。
+    """
+    async with scenario() as a:
+        a.script(
+            [
+                plan("挂失丢失的卡", node("n1", "prepare_card_report_loss", card_id="crd_001")),
+                plan("先冻结止损", node("n1", "freeze_card", card_id="crd_001")),
+            ]
+        )
+        task = a.say_later("我卡丢了，尾号8001那张")
+        d = await a.click("confirm")
+        r = await task
+        assert d["kind"] == "agent_action" and d["style"] == "urgent"
+        assert bank(a).cards["crd_001"]["status"] == "frozen" and "已冻结" in r.text
+        assert a.v1_calls("/report-loss/prepare") == 0
+        assert "REPORT_LOSS_NEEDS_FREEZE" in rejection_codes(a)
+        assert_invariants(a, r)
+
+
 async def test_close_atm_is_yellow_agent_action() -> None:
     async with scenario() as a:
         a.script([plan("关 ATM", node("n1", "close_card_controls", card_id="crd_001", atm=False))])

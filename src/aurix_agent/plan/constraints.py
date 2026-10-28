@@ -4,6 +4,8 @@
 - 扣款节点（转账、商户支付、存定期、理财申购）的金额不超过 Aurix 可用余额；动用预留须显式
   `fund_from`，且不超过该预留剩余额（由 `reserve.check_spends` 合计判断）；
 - 补发卡之前必须已经挂失（卡片状态为 lost，或本计划里有它的上游挂失节点）；
+- 挂失前应先冻结止损：用户只说"卡丢了"时挂失是不可撤销的一步，先冻结、再让用户决定
+  （用户自己说要挂失的不干涉，卡已冻结 / 已挂失的也不用再冻一次）；
 - 理财申购前风险测评必须有效（否则不提交，引导用户去界面测评）；产品超出风险承受能力两级及以上
   直接拒绝（不 prepare，也不让大模型换个写法再交）；金额不低于起购额（S8）；
 - 存定期：产品在售、金额在起存额与单笔上限之间；赎回 / 提前支取：持有存在且进行中，赎回份额
@@ -13,6 +15,7 @@
 from __future__ import annotations
 
 import heapq
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
@@ -21,6 +24,12 @@ from aurix_agent.policy.catalog import tool_meta
 from aurix_agent.wealth.facts import PROFILE_VALID, WealthFacts, to_decimal
 
 LOST_STATUS = "lost"
+# 已经处在"止损已完成"状态的卡：不需要再冻结一次
+PROTECTED_STATUSES = frozenset({LOST_STATUS, "frozen"})
+# 用户自己说过要挂失的说法：命中就不再用"先冻结"的默认流程干预
+REPORT_LOSS_WORDS = re.compile(r"挂失|报失|销卡|注销|作废")
+# 紧挨在挂失前面否定（"先别挂失""不要挂失"）：这不算用户自己要挂失
+_NEGATED = re.compile(r"(?:不要|不用|不必|不想|先别|别|甭)\s*$")
 
 
 @dataclass(frozen=True)
@@ -37,6 +46,8 @@ class RuleFacts:
     risk_profile_status: str | None
     upstream_tools: Mapping[str, list[PlanNode]]  # 节点 id → 它的全部上游节点
     wealth: WealthFacts = field(default_factory=WealthFacts)  # 测评、产品、持仓（校验前刷新）
+    user_texts: tuple[str, ...] = ()  # 用户本会话说过的原话（判断"是不是他自己要挂失"）
+    plan_nodes: tuple[PlanNode, ...] = ()  # 本计划的全部节点（冻结这类收紧节点不必是上游）
 
 
 Rule = Callable[[PlanNode, Mapping[str, object], RuleFacts], RuleIssue | None]
@@ -59,6 +70,51 @@ def _reissue_needs_loss(
     if status != LOST_STATUS:
         return RuleIssue("REISSUE_REQUIRES_LOSS", "补发前必须先挂失这张卡")
     return None
+
+
+def _user_asked_report_loss(facts: RuleFacts) -> bool:
+    """用户自己说过要挂失（"挂失这张卡""这张卡报失"），后面的否定不算（"先别挂失"）。"""
+    for text in facts.user_texts:
+        for m in REPORT_LOSS_WORDS.finditer(text):
+            if not _NEGATED.search(text[max(0, m.start() - 4) : m.start()]):
+                return True
+    return False
+
+
+def _report_loss_needs_freeze(
+    node: PlanNode, args: Mapping[str, object], facts: RuleFacts
+) -> RuleIssue | None:
+    """用户只说"卡丢了"时，先冻结止损，挂失等他自己提。
+
+    实测 `trc_f735b73df1272d54`：用户说"我卡丢了，尾号 1002 那张"，模型跳过冻结直接把
+    不可逆的挂失提交上去，挂失是红色要验证码，用户在确认框里拒绝，结果卡既不冻结也未挂失
+    （冻结是一键确认，本来一句话就能做完）。澜台接口文档也写着"用户说卡丢了/被盗时，建议先调
+    freeze_card 立即止损，再发起本操作"。
+
+    三种情况不干预：用户自己说了挂失（他明确要的就是这一步）、本计划里已有同卡的冻结节点、
+    卡已经冻结或已挂失（没有再冻一次的必要）。冻结节点不必是挂失的上游：`execution_order`
+    本来就把收紧类排在不可逆节点之前。
+    """
+    card = args.get("card_id")
+    if not isinstance(card, str):
+        return None  # 来自上游输出，执行前再判
+    if _user_asked_report_loss(facts):
+        return None
+    if any(
+        n.id != node.id and n.tool == "freeze_card" and n.args.get("card_id") == card
+        for n in facts.plan_nodes
+    ):
+        return None
+    status = facts.card_status.get(card)
+    if status is None:
+        return RuleIssue("CARD_STATUS_UNKNOWN", "需要先查询卡片状态（get_card / list_cards）")
+    if status in PROTECTED_STATUSES:
+        return None
+    return RuleIssue(
+        "REPORT_LOSS_NEEDS_FREEZE",
+        "挂失不可撤销，而用户只说了卡丢了：请先提交 freeze_card 冻结止损"
+        "（同一个计划里，收紧类会自动排在挂失前面），挂失要等用户明确要求后再提交",
+    )
 
 
 def _profile_issue(facts: RuleFacts) -> RuleIssue | None:
@@ -159,6 +215,7 @@ def _early_withdraw(
 
 BUSINESS_RULES: Mapping[str, tuple[Rule, ...]] = {
     "prepare_card_reissue": (_reissue_needs_loss,),
+    "prepare_card_report_loss": (_report_loss_needs_freeze,),
     "prepare_wealth_subscribe": (_wealth_subscribe,),
     "prepare_deposit": (_deposit_create,),
     "prepare_wealth_redeem": (_wealth_redeem,),
