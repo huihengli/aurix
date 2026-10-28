@@ -11,9 +11,17 @@
   能通过；输入与该对象毫无关系的照样拦。代价是"转给李四共 X"而 X 混了别人的流水时不再拦。
   门槛与时间范围（"超过 5000 元的支出""最近 90 天"）、日期分量、本人账户 / 卡的尾号也不是对象的
   金额，只要求有出处，不做归属核对；"约 96 元"这类约数，证据里有能四舍五入成它的数即可。
+- 用户省略的对象：用户自己那句话里对象和金额被逗号分开（"李四，转 50""给李四转 500……不对，转
+  50"）时，金额所在分句没写对象，就归给同一句里前面最近、且只提到这一个对象的分句。用户会省略、
+  会改口，按分句死抠会把正常提问判成归属错误（实测这种更正句整段落到兜底文案）。前面分句提到
+  多个对象、或整句没提对象时照样不猜；出处要求不变，编造的金额还是拦。
 - 状态词白名单："成功 / 已转账 / 已冻结 …"只有调用方允许时才能出现：只读回答一律不允许
   （"今日已转出 0.00 元"这类带时间范围、后面紧跟金额的统计说法不算）；
   计划结果的补充说明只在所有写节点都已执行时允许（否则大模型可能把失败的那一步也说成成功）。
+  例外：本会话此前**真执行过**的那笔（`Evidence.add_executed`，只由确定性代码登记的执行结果
+  进来），同一句里能对上它的对象与金额时可以复述——用户问"你刚才说转到哪了"时如实说"刚才那笔
+  已经转出去了"不是假话。实测这一轮被两层检查都判成假话，正确的回答最后落到兜底文案；
+  句子里对不上任何已执行记录（或本会话没执行过）的照样拦。
 - 提交类说法："已提交 / 已发起 / 请在确认框里确认"只有本轮真的提交了计划时才能出现。实测中模型会
   照抄上一轮的计划结果，不调用 submit_plan 就说"转账计划已提交"，用户等不到确认框。
 - 内部文字：系统记录标记、`submit_plan` 这类控制工具名、"prepare_transfer=DONE"这样的节点状态
@@ -43,7 +51,13 @@ SERVICE_NUMBERS = ("96110", "110", "12381")
 SUCCESS_WORDS = re.compile(
     r"转账成功|支付成功|付款成功|执行成功|办理成功|操作成功|申购成功|赎回成功|挂失成功|冻结成功"
     r"|已转账|已转出|已转给|已付款|已支付|已完成|已执行|已冻结|已挂失|已申购|已赎回|已到账|已办理"
-    r"|已为你(?:转|冻结|挂失|申购|赎回|支付|办理|预留)|已经(?:转|冻结|挂失|支付|付)(?:好|了|过去)"
+    r"|已为你(?:转|冻结|挂失|申购|赎回|支付|办理|预留)"
+    # "已经转出去了""已经转账了""已经转给李四了"：模型把这几种说法当"已完成"用，原来的写法
+    # 只认"已经转好 / 转了 / 转过去"，整句漏了过去（实测 trc_f9c117f70370cc1f）
+    r"|已经(?:转|冻结|挂失|支付|付)(?:好|了|过去|出去)"
+    r"|已经转(?:账|给|汇|过)"
+    r"|(?:钱|款)已经(?:转|打|汇)(?:过去|出去)"
+    r"|已经到账"
 )
 # 带时间范围、后面紧跟金额的统计说法不是声称办成："今日已转出 0.00 元"（余额接口的
 # today_transferred_out）、"本月已支付 3,200.00 元"。实测千问、DeepSeek 照抄余额字段时
@@ -75,8 +89,14 @@ DEFER_CLAIMS = re.compile(
 )
 
 # 声称已经提交 / 发起了操作，或让用户去确认框里确认（本轮没有计划时都是假话）
+# 让用户去确认框办事的说法不都是"请"字开头："请确认信息无误后，在确认框里完成操作"实测
+# （trc_2c3f4e03e87cdbbb）没命中，于是没走"带全部工具重跑本轮"的补救路径，只能改文字，
+# 模型补不了 submit_plan，整段落到兜底文案。只认祈使的"完成操作 / 核对"：
+# "需要你在确认框里确认后才会执行""确认只在确认框里完成"是规则说明，不能拦
 SUBMIT_CLAIMS = re.compile(
-    r"已(?:经)?(?:为你|为您|帮你|帮您)?(?:重新)?(?:提交|发起|弹出)|请(?:在|到)确认框"
+    r"已(?:经)?(?:为你|为您|帮你|帮您)?(?:重新)?(?:提交|发起|弹出)"
+    r"|请(?:在|到)确认框"
+    r"|在确认框(?:里|中|内)(?:完成操作|核对)"
 )
 
 # 只属于系统内部、绝不该给用户看的文字
@@ -142,6 +162,8 @@ ENTITY_KEYS = frozenset(
     }
 )
 _ENTITY_HEAD = re.compile(r"[（(\s*]")
+# 计划节点展示值里是金额的键：复述已执行的操作时必须对上金额，只对上尾号不够
+_AMOUNT_KEYS = frozenset({"amount", "shares"})
 
 
 def _entity(value: str) -> str | None:
@@ -172,6 +194,37 @@ def _dec(text: str) -> Decimal | None:
     return d.normalize() if d.is_finite() else None
 
 
+@dataclass(frozen=True)
+class _Clause:
+    """用户原话里的一个分句：文本与其中的数字（判断"省略的对象"用）。"""
+
+    text: str
+    numbers: frozenset[Decimal]
+
+
+def _sentences(text: str) -> list[tuple[_Clause, ...]]:
+    """按句子切分用户原话，句内再切分句。省略对象的判断只在同一句里做。"""
+    return [
+        tuple(_Clause(clause, frozenset(_numbers_in(clause))) for clause in _CLAUSE.split(sentence))
+        for sentence in _SENTENCE.split(text)
+    ]
+
+
+@dataclass(frozen=True)
+class ExecutedOp:
+    """本会话此前真执行过的一笔写操作：工具、模板展示过的文字与数字。
+
+    只由确定性代码登记（计划节点的 `display`），大模型写的话与工具返回的文字都不进这里。
+    它只放宽"复述已执行的操作"这一件事：数字出处仍要在证据里（展示值本身算证据）。
+    """
+
+    tool: str
+    texts: tuple[str, ...]  # 户名（含不带尾号的写法）、卡片、产品等展示值
+    numbers: frozenset[Decimal]  # 展示里出现的所有数字（金额、尾号）
+    # 金额类数字：复述时这里必须对得上，只对上尾号不够（"给李四（尾号5678）转 5,000 元"）
+    amounts: frozenset[Decimal]
+
+
 @dataclass
 class Evidence:
     """本轮可以引用的数字。"""
@@ -181,10 +234,48 @@ class Evidence:
     records: list[_Record] = field(default_factory=list)
     # calc 的结果 → 输入数（数字归属按输入判断）
     derived: dict[Decimal, list[frozenset[Decimal]]] = field(default_factory=dict)
+    # 用户原话的分句（逐句）。金额所在分句没写对象时，用它找同一句前面的那个对象
+    user_sentences: list[tuple[_Clause, ...]] = field(default_factory=list)
+    # 本会话此前真执行过的写操作（用户可能正是在问"刚才那笔"）
+    executed: list[ExecutedOp] = field(default_factory=list)
 
     def add_entity(self, name: str) -> None:
         if (e := _entity(name)) is not None:
             self.entities.add(e)
+
+    def add_executed(self, tool: str, display: Mapping[str, Any]) -> None:
+        """登记一笔已执行的写操作（`NodeRun.display`：金额、收款方、卡片这些脱敏展示值）。
+
+        这些值本身就是确定性数据，因此同时当作数字出处与归属证据：这笔钱确实是给这个对象的。
+        """
+        texts: list[str] = []
+        numbers: set[Decimal] = set()
+        amounts: set[Decimal] = set()
+        for key, value in display.items():
+            if isinstance(value, bool) or value is None:
+                continue
+            if isinstance(value, int | float | Decimal):
+                if (d := _dec(str(value))) is not None:
+                    numbers.add(d)
+                    if key in _AMOUNT_KEYS:
+                        amounts.add(d)
+                continue
+            if not isinstance(value, str) or not value.strip():
+                continue
+            texts.append(value)
+            found = _numbers_in(value)
+            numbers |= found
+            if key in _AMOUNT_KEYS:
+                amounts |= found
+            if (head := _entity(value)) is not None:
+                texts.append(head)  # "李四（尾号5678）" 也要对得上"李四"
+        if not texts or not numbers:
+            return
+        op = ExecutedOp(tool, tuple(dict.fromkeys(texts)), frozenset(numbers), frozenset(amounts))
+        self.executed.append(op)
+        # 执行结果本身就是确定性数据：它的数字可以直接引用，对象与金额也确实是一起的
+        self.numbers |= numbers
+        self.records.append(_Record(op.texts, op.numbers))
 
     def _record(self, texts: list[str], numbers: set[Decimal]) -> None:
         if texts and numbers:
@@ -207,6 +298,15 @@ class Evidence:
                 self.numbers.add(d)
         for mention in extract_amounts(text):
             self.numbers.add(mention.value.normalize())
+
+    def add_user_text(self, text: str) -> None:
+        """登记一条用户原话：除了照常作数字出处，还留下分句供 `together` 判断省略的对象。
+
+        用户的消息与历史里用户自己说过的话都算"用户原话"；工具返回、记忆这类数据不能当来源，
+        也不能借省略绑定把数字归给对象。
+        """
+        self.add_text(text)
+        self.user_sentences.extend(_sentences(text))
 
     def add_data(self, data: Any) -> None:
         if isinstance(data, str):
@@ -301,14 +401,38 @@ class Evidence:
         """对象与数字是否在同一条记录里出现过；证据里根本没有这个对象时返回 None（无从判断）。"""
         v = value.normalize()
         mine = [r for r in self.records if any(entity in t for t in r.texts)]
-        if not mine:
-            return None
         if any(v in r.numbers for r in mine):
             return True
+        if self.omitted_subject(entity, v):
+            return True
+        if not mine:
+            return None
         # calc 结果：至少有一个输入出现在这个对象的记录里（按类别的小计本来就跨多个对象）
         return any(
             any(o in r.numbers for r in mine) for ops in self.derived.get(v, []) for o in ops
         )
+
+    def omitted_subject(self, entity: str, value: Decimal) -> bool:
+        """用户原话里省略了对象时，金额是否归这个对象。
+
+        只看同一句：金额所在分句自己没写对象（写了就按常规核对），前面最近的一个提到对象的分句
+        只提到它——"李四，转 50""给李四转 500……不对，转 50"。前面那个分句提到多个对象、或整句
+        没提对象时不猜；金额的出处照样要在证据里（这条只放宽归属，不放宽溯源的来源）。
+        """
+        for sentence in self.user_sentences:
+            for i, clause in enumerate(sentence):
+                if value not in clause.numbers:
+                    continue
+                if any(e in clause.text for e in self.entities):
+                    continue
+                for earlier in reversed(sentence[:i]):
+                    names = {e for e in self.entities if e in earlier.text}
+                    if not names:
+                        continue
+                    if names == {entity}:
+                        return True
+                    break
+        return False
 
 
 def reply_numbers(text: str) -> list[tuple[str, Decimal]]:
@@ -334,7 +458,10 @@ class GroundingIssue:
 
     def describe(self) -> str:
         if self.kind == "success_word":
-            return f"「{self.text}」：不是每一步都执行了，不能这样说"
+            return (
+                f"「{self.text}」：不能把没有执行的操作说成已完成；"
+                "如果是复述本会话此前已经执行过的那一笔，请写明是给谁、多少钱"
+            )
         if self.kind == "internal_text":
             return f"「{self.text}」：这是系统内部记录，不能出现在回复里"
         if self.kind == "identity_leak":
@@ -376,7 +503,7 @@ def check_reply(
         issues.extend(
             GroundingIssue("success_word", m.group(0))
             for m in SUCCESS_WORDS.finditer(text)
-            if not _is_statistic(text, m)
+            if not _is_statistic(text, m) and not _executed_claim(text, m, evidence)
         )
     issues.extend(claim_issues(text, submitted=submitted))
     issues.extend(promise_issues(text))
@@ -406,6 +533,35 @@ def _is_statistic(text: str, m: re.Match[str]) -> bool:
         return False
     before = text[max(0, m.start() - 6) : m.start()]
     return bool(_STAT_SCOPE.search(before)) and bool(_STAT_AMOUNT.match(text, m.end()))
+
+
+def _sentence_at(text: str, pos: int) -> str:
+    """`pos` 落在的那一句（按 `_SENTENCE` 切分）。"""
+    start = 0
+    for m in _SENTENCE.finditer(text):
+        if m.start() >= pos:
+            return text[start : m.start()]
+        start = m.end()
+    return text[start:]
+
+
+def _executed_claim(text: str, m: re.Match[str], evidence: Evidence) -> bool:
+    """这个"成功"字眼说的是本会话此前真执行过的那笔：同一句里对象与金额都对得上。
+
+    只看同一句：换了对象或换了金额（"给王五转了 200"而执行过的是李四 50）照样不认；
+    句子里没写对象也没写金额（"已经转出去了。"单独一句）也不认，让模型说清是哪一笔。
+    """
+    if not evidence.executed:
+        return False
+    sentence = _sentence_at(text, m.start())
+    values = {value for _, value in reply_numbers(sentence)}
+    for op in evidence.executed:
+        if not any(t in sentence for t in op.texts):
+            continue
+        # 有金额的执行记录必须对上金额：只认出尾号（"给李四（尾号5678）转 5,000 元"）不算
+        if (op.amounts or op.numbers) & values:
+            return True
+    return False
 
 
 def defer_issues(text: str) -> list[GroundingIssue]:

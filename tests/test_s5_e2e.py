@@ -196,6 +196,61 @@ async def test_rewrite_can_use_calc_for_a_mental_total() -> None:
         assert [t.name for t in a.llm.requests[-1].tools] == ["calc", "reply"]
 
 
+async def test_corrected_amount_question_is_shown_to_the_user() -> None:
+    """审计 trc_6a2ec3514061e28b：用户"给李四转 500……不对，转 50"，模型问"给李四转 50 元，从哪个
+    账户扣款？"被判成"这个数字不属于李四"，重写又作废，用户只看到兜底文案。用户自己改口后的金额
+    与户名分在两个分句里，同样算有归属。"""
+    async with agent_harness() as a:
+        a.script(
+            [
+                C("get_balance", account_id="acc_001"),
+                C("get_balance", account_id="acc_002"),
+                C(
+                    "ask_user",
+                    question="给李四转 50 元，从哪个账户扣款？",
+                    options=["活期账户 ****1001", "储蓄账户 ****2002"],
+                ),
+            ]
+        )
+        r = await a.say("给李四转 500……不对，转 50")
+        assert r.kind == "ask"
+        assert r.text == "给李四转 50 元，从哪个账户扣款？"
+        assert r.options == ["活期账户 ****1001", "储蓄账户 ****2002"]
+        a.llm.assert_exhausted()
+        replies = [x["data"] for x in a.audit.records() if x["event"] == "reply"]
+        assert not any("grounding" in d for d in replies)  # 一次就过，没有打回重写
+
+
+async def test_rewritten_question_is_asked_again_instead_of_falling_back() -> None:
+    """草稿本来是提问（ask_user）：重写时也给 ask_user，让模型把问题重新问一遍、选项照常交给用户。
+
+    只给 calc / reply 时，模型想重问也没有工具，交回 ask_user 会被当成"调了不该调的工具"，整段
+    重写作废（审计 grounding_retry=NO_TEXT），用户连本来正确的提问和选项都看不到。
+    """
+    async with agent_harness() as a:
+        a.script(
+            [
+                C("get_balance", account_id="acc_001"),
+                C(
+                    "ask_user",
+                    question="给李四转 5000.00 元，从哪个账户扣款？",  # 5000 没有出处：打回
+                    options=["活期账户 ****1001"],
+                ),
+                C(
+                    "ask_user",
+                    question="给李四转 200 元，从哪个账户扣款？",
+                    options=["活期账户 ****1001", "储蓄账户 ****2002"],
+                ),
+            ]
+        )
+        r = await a.say("给李四转200")
+        assert r.kind == "ask"
+        assert r.text == "给李四转 200 元，从哪个账户扣款？"
+        assert r.options == ["活期账户 ****1001", "储蓄账户 ****2002"]
+        a.llm.assert_exhausted()
+        assert {"ask_user", "calc", "reply"} <= tool_names(a.llm.requests[-1])
+
+
 def assert_tool_calls_answered(messages: list[Message]) -> None:
     """OpenAI 兼容接口的要求：每个工具调用后面（下一条助手 / 用户消息之前）都要有它的结果。"""
     for i, m in enumerate(messages):
@@ -354,6 +409,43 @@ async def test_copied_plan_result_without_submit_is_not_shown() -> None:
         assert result["plan_status"] == "SUCCEEDED" and result["nodes"][0]["status"] == "DONE"
         assert not any("办理结果" in m.content for m in msgs)
         assert "confirm_url" not in msgs[-2].content
+
+
+async def test_confirm_box_instruction_without_submit_reruns_the_turn() -> None:
+    """实测 trc_2c3f4e03e87cdbbb：用户答"那转 200 吧"，模型没调 submit_plan 只说"在确认框里
+    完成操作"，旧规则没命中提交类说法 → 只能改文字（重写阶段没有 submit_plan）→ 兜底文案。
+    现在应当带着校验意见、给全部工具重跑本轮，计划真正提交、确认框弹出。"""
+    async with agent_harness() as a:
+        a.script([C("ask_user", question="好的，要转给谁、转多少钱呢？", options=["转给李四"])])
+        first = await a.say("给李四转点钱买礼物")
+        assert first.kind == "ask"
+        a.script(
+            [
+                T(
+                    "好的，转 200 元给李四，从活期账户（尾号1001）扣款。"
+                    "请确认信息无误后，在确认框里完成操作。"
+                ),
+                transfer_plan("200.00"),
+            ]
+        )
+        task = a.say_later("那转 200 吧")
+        d = await a.click("confirm")
+        r = await task
+        assert d["kind"] == "bank_operation"
+        assert r.kind == "plan" and r.plan is not None
+        assert r.plan["status"] == PlanStatus.SUCCEEDED
+        # 重跑这一轮的请求带着校验意见，并且把 submit_plan 给回去了
+        rerun = a.llm.requests[-1]
+        assert "## 系统校验" in (rerun.system or "")
+        assert "submit_plan" in {t.name for t in rerun.tools}
+        reruns = [
+            x["data"] for x in a.audit.records() if x["event"] == "reply" and "rerun" in x["data"]
+        ]
+        assert any("确认框" in why for why in reruns[0]["rerun"])
+        # 钱只在用户点了确认框之后动，且只动一次
+        assert a.v1_calls("/transfers/prepare") == 1 and a.exec_calls("/confirm") == 1
+        assert a.bank.balances["acc_001"] == Decimal("50600.00")
+        a.llm.assert_exhausted()
 
 
 async def test_echoed_system_text_reruns_the_turn_and_the_transfer_happens() -> None:

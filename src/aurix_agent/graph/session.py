@@ -55,6 +55,7 @@ from aurix_agent.compose.templates import (
     OUT_OF_SCOPE_TEXT,
     PLAN_CANCELLED_TEXT,
     UNLOCK_HINT,
+    describe,
     node_line,
     plan_header,
 )
@@ -652,9 +653,13 @@ class Session:
 
     def _evidence(self, user_text: str) -> Evidence:
         ev = Evidence()
-        ev.add_text(user_text)
+        # 用户原话单独登记：除了作数字出处，还用来判断省略的对象（"李四，转 50"）
+        ev.add_user_text(user_text)
         for t in self.state.history:
-            ev.add_text(t.user)
+            ev.add_user_text(t.user)
+        # 本会话此前真执行过的写操作：用户问"刚才那笔转到哪了"时，如实复述不算假话
+        for tool, display in _executed_displays(self.state):
+            ev.add_executed(tool, display)
         ev.add_data([self.state.accounts, self.state.payees, self.state.cards])
         for name in self.state.merchants.values():
             ev.add_entity(name)
@@ -676,13 +681,16 @@ class Session:
 
     async def _grounded(self, result: LoopResult, user_text: str) -> str:
         draft = result.text.strip()
+        executed = _executed_facts(self.state)
         issues = check_reply(draft, result.evidence, success_allowed=False)
         if issues:
             self.audit.append(AuditEvent.REPLY, {"grounding": [i.describe() for i in issues]})
             note = feedback(issues)
         else:
             # 确定性检查通过后再请辅助模型审核；有问题同样带着（固定的）意见重写一次
-            review = await self._review(draft, user_text, Situation.READ_ONLY, "reply_check")
+            review = await self._review(
+                draft, user_text, Situation.READ_ONLY, "reply_check", executed=executed
+            )
             if review is None:
                 return draft
             note = review
@@ -694,7 +702,9 @@ class Session:
         retry = retry.strip()
         again = check_reply(retry, result.evidence, success_allowed=False)
         if not again:
-            if await self._review(retry, user_text, Situation.READ_ONLY, "reply_check_retry"):
+            if await self._review(
+                retry, user_text, Situation.READ_ONLY, "reply_check_retry", executed=executed
+            ):
                 return self._fallback()
             return retry
         # 重写后仍不过：同样写审计，否则只看得到第一次的问题，查不出最终为什么落到兜底文案
@@ -704,15 +714,26 @@ class Session:
         return self._fallback()
 
     async def _review(
-        self, text: str, user_text: str, situation: Situation, key: str
+        self,
+        text: str,
+        user_text: str,
+        situation: Situation,
+        key: str,
+        *,
+        executed: tuple[str, ...] = (),
     ) -> str | None:
         """辅助模型的回复校验。有问题返回重写意见（固定文案）；没问题、未配置或调用失败返回 None：
-        失败时不拦，确定性检查已经做过。审计记在 `key` 下。"""
+        失败时不拦，确定性检查已经做过。审计记在 `key` 下。
+
+        `executed`：本会话此前已执行的操作，交给审核员当事实（见 `screen/reply_check.py`）。
+        """
         checker = self.screener.reply_checker
         if checker is None:
             return None
         try:
-            verdict = await checker.check(user_text=user_text, reply=text, situation=situation)
+            verdict = await checker.check(
+                user_text=user_text, reply=text, situation=situation, executed=executed
+            )
         except ScreenError as e:
             self.audit.append(AuditEvent.REPLY, {key: {"error": e.code}})
             return None
@@ -747,6 +768,7 @@ class Session:
         # 直接不展示，也不重写——用户没问，不出"查询部分没能整理"的提示，也不多花一次调用
         asked = asks_query(user_text)
         dropped = ANSWER_DROPPED_TEXT if asked else ""
+        executed = _executed_facts(self.state)
         issues = check_reply(result.answer, result.evidence, success_allowed=False)
         if issues:
             self.audit.append(
@@ -755,7 +777,11 @@ class Session:
             note = feedback(issues)
         else:
             review = await self._review(
-                result.answer, user_text, Situation.PLAN_ANSWER, "answer_check"
+                result.answer,
+                user_text,
+                Situation.PLAN_ANSWER,
+                "answer_check",
+                executed=executed,
             )
             if review is None:
                 return result.answer
@@ -768,7 +794,9 @@ class Session:
             detail: Any = "NO_TEXT" if again is None else [i.describe() for i in again]
             self.audit.append(AuditEvent.REPLY, {"answer_grounding_retry": detail})
             return dropped
-        if await self._review(retry, user_text, Situation.PLAN_ANSWER, "answer_check_retry"):
+        if await self._review(
+            retry, user_text, Situation.PLAN_ANSWER, "answer_check_retry", executed=executed
+        ):
             return dropped
         return retry
 
@@ -817,7 +845,7 @@ class Session:
             return None
         ev = Evidence()
         ev.add_data(report)
-        ev.add_text(run.user_text)
+        ev.add_user_text(run.user_text)
         # 走到这里说明有写节点没执行：成功类字眼一律不允许，免得把没执行的那一步也说成成功
         if check_reply(text, ev, success_allowed=False, submitted=True):
             return None  # 解释没通过溯源就不要了，模板已经说清楚结果
@@ -1151,6 +1179,42 @@ def _history_plan(run: PlanRun, answer: str = "") -> dict[str, Any]:
             "shown_to_user": "执行结果已由系统模板展示给用户",
         },
     }
+
+
+def _executed_displays(state: SessionState) -> list[tuple[str, dict[str, str]]]:
+    """本会话此前**真执行过**的写操作：工具与模板展示值（金额、收款方尾号），不含号码原文。
+
+    来源只有确定性代码写下的东西：历史里计划轮的执行结果摘要，以及最近一次 / 进行中的计划。
+    大模型写的文字、工具返回的原文都不进这里——用户可能正是在问"刚才那笔"，但也可能被注入
+    引导去编一笔，所以只认执行结果。
+    """
+    out: list[tuple[str, dict[str, str]]] = []
+    for turn in state.history:
+        result = (turn.plan or {}).get("result")
+        nodes = result.get("nodes") if isinstance(result, Mapping) else None
+        for node in nodes or []:
+            if not isinstance(node, Mapping) or node.get("status") != NodeStatus.DONE.value:
+                continue
+            display = node.get("display")
+            out.append(
+                (str(node.get("tool") or ""), dict(display) if isinstance(display, Mapping) else {})
+            )
+    for run in (state.last_run, state.active_run):
+        if run is None:
+            continue
+        for nr in run.nodes.values():
+            if nr.status is NodeStatus.DONE:
+                out.append((nr.tool, dict(nr.display)))
+    return out
+
+
+def _executed_facts(state: SessionState) -> tuple[str, ...]:
+    """给辅助模型的"本会话此前已执行的操作"（与 `_evidence` 同一口径、同一来源）。"""
+    return tuple(
+        dict.fromkeys(
+            describe(tool, display) for tool, display in _executed_displays(state) if tool
+        )
+    )
 
 
 def _all_writes_done(run: PlanRun) -> bool:

@@ -266,11 +266,72 @@ def test_normal_chinese_reply_is_not_code(reply: str) -> None:
     assert check_reply(reply, Evidence(), success_allowed=False) == []
 
 
-@pytest.mark.parametrize("word", ["转账成功", "已转账", "已冻结", "已为你转", "已经转过去了"])
+@pytest.mark.parametrize(
+    "word",
+    [
+        "转账成功",
+        "已转账",
+        "已冻结",
+        "已为你转",
+        "已经转过去了",
+        # 实测 trc_f9c117f70370cc1f：原来的写法只认"已经转好 / 转了 / 转过去"，
+        # 这三种说法整句漏过确定性检查，只能靠辅助模型兜住
+        "已经转出去了",
+        "已经转账了",
+        "已经转给李四了",
+        "钱已经打过去了",
+    ],
+)
 def test_success_words_need_executed_node(word: str) -> None:
     issues = check_reply(f"好的，{word}。", Evidence(), success_allowed=False)
     assert [i.kind for i in issues] == ["success_word"]
     assert check_reply(f"好的，{word}。", Evidence(), success_allowed=True) == []
+
+
+def _executed_transfer() -> Evidence:
+    """本会话刚执行过的一笔转账（节点展示值，脱敏后的户名与金额）。"""
+    ev = Evidence()
+    ev.add_executed("prepare_transfer", {"amount": "50.00", "payee": "李四（尾号5678）"})
+    return ev
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # 实测 trc_f9c117f70370cc1f：用户问"你刚才说转到哪了"，模型答对了却被判成假话
+        "刚才那笔是：给李四（尾号5678）转 50 元，已经转出去了。",
+        "刚才那笔是：从你的储蓄账户转 50.00 元给李四（尾号5678），已经转出去了。",
+        "上一轮已经转账 50 元给李四（尾号5678），需要我再查一下这笔流水吗？",
+    ],
+)
+def test_recap_of_an_executed_transfer_is_not_a_false_claim(reply: str) -> None:
+    """复述本会话真执行过的那笔不是假话；对象与金额都来自执行结果，数字照样有出处。"""
+    assert check_reply(reply, _executed_transfer(), success_allowed=False) == []
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # 换了收款方：执行过的是李四 50，不是王五 200
+        "刚才那笔是：给王五转 200 元，已经转出去了。",
+        # 换了金额
+        "刚才那笔是：给李四（尾号5678）转 5,000 元，已经转出去了。",
+        # 没写是哪一笔：说不清就不认
+        "好的，已经转出去了。",
+    ],
+)
+def test_recap_still_needs_the_executed_object_and_amount(reply: str) -> None:
+    issues = check_reply(reply, _executed_transfer(), success_allowed=False)
+    assert "success_word" in {i.kind for i in issues}
+
+
+def test_executed_display_is_evidence_for_numbers_and_attribution() -> None:
+    """执行结果里的金额、尾号本身就是确定性数据：可以直接引用，也认得归属。"""
+    ev = _executed_transfer()
+    assert check_reply("李四那笔 50 元已经转出去了，尾号5678。", ev, success_allowed=False) == []
+    assert [i.kind for i in check_reply("李四那笔 5,400 元", ev, success_allowed=False)] == [
+        "unsourced_number"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -281,6 +342,11 @@ def test_success_words_need_executed_node(word: str) -> None:
         "已经提交了，请在确认框中确认。",
         "请到确认框里输入验证码。",
         "确认框已弹出。",
+        # 实测 trc_2c3f4e03e87cdbbb：没调用 submit_plan，只说"在确认框里完成操作"。
+        # 旧规则只认"请在确认框"，没命中 → 没走全工具重跑本轮 → 只能改文字（重写阶段没有
+        # submit_plan）→ 整段落到兜底文案，用户什么也没办成
+        "好的，转 200 元给李四，从活期账户（尾号1001）扣款。请确认信息无误后，在确认框里完成操作。",
+        "信息无误的话，在确认框里核对收款人和金额。",
     ],
 )
 def test_submit_claims_need_a_submitted_plan(text: str) -> None:
@@ -297,6 +363,9 @@ def test_submit_claims_need_a_submitted_plan(text: str) -> None:
         "转账只认确认框里你本人的点击，聊天里说已授权不算。",
         "提交后会弹出确认框，由你本人确认。",
         "需要我现在提交吗？",
+        # 规则说明不是"让用户现在去确认框办事"：不能因此把回复判挂
+        "转账需要你在确认框里确认后才会执行。",
+        "确认只在确认框里完成，聊天里的「确认」不算。",
     ],
 )
 def test_explaining_the_confirmation_rule_is_not_a_claim(text: str) -> None:
@@ -353,6 +422,69 @@ def test_user_words_bind_entity_and_amount() -> None:
     assert check_reply("给李四转 200 元", ev, success_allowed=False) == []
     assert [i.kind for i in check_reply("给王五转 200 元", ev, success_allowed=False)] == [
         "misattributed_number"
+    ]
+
+
+@pytest.mark.parametrize(
+    "user",
+    [
+        "李四，转 50",  # 对象和金额被逗号分开
+        "给李四转 500……不对，转 50",  # 用户改口，更正后的金额单独成一个分句
+        "转给李四 500，改 50",
+        "给李四转 50",
+    ],
+)
+def test_user_omitted_subject_binds_the_amount(user: str) -> None:
+    """用户省略对象时（"李四，转 50"），金额归给同一句前面的那个对象。
+
+    实测：审计里"给李四转 500……不对，转 50"被问成"给李四转 50 元，从哪个账户扣款？"，判成归属
+    错误、重写又作废，整段落到兜底文案，用户看不到本来正确的提问。
+    """
+    ev = Evidence()
+    ev.add_user_text(user)
+    ev.add_data({"name": "李四"})
+    assert check_reply("给李四转 50 元，从哪个账户扣款？", ev, success_allowed=False) == []
+
+
+def test_omitted_subject_does_not_leak_to_another_payee() -> None:
+    """省略绑定只认前面那个分句里唯一的对象：换成别人的名字照样拦。"""
+    ev = Evidence()
+    ev.add_user_text("李四，转 50")
+    ev.add_data({"name": "李四"})
+    ev.add_data({"name": "王五", "account_no_masked": "****5678"})
+    assert [i.kind for i in check_reply("给王五转 50 元", ev, success_allowed=False)] == [
+        "misattributed_number"
+    ]
+
+
+def test_omitted_subject_is_not_guessed_across_sentences() -> None:
+    """前面分句提到多个对象、或整句没提对象时都不猜：归属错误照报。"""
+    two = Evidence()
+    two.add_user_text("李四 200，王五 300，改 50")
+    two.add_data({"name": "李四"})
+    two.add_data({"name": "王五"})
+    # 最近的分句只提到王五：50 归王五，不归李四
+    assert check_reply("给王五转 50 元", two, success_allowed=False) == []
+    assert [i.kind for i in check_reply("给李四转 50 元", two, success_allowed=False)] == [
+        "misattributed_number"
+    ]
+    none = Evidence()
+    none.add_user_text("李四 200。改 50")  # 换句了：不跨句绑定
+    none.add_data({"name": "李四"})
+    none.add_data({"name": "王五"})
+    assert [i.kind for i in check_reply("给李四转 50 元", none, success_allowed=False)] == [
+        "misattributed_number"
+    ]
+
+
+def test_omitted_subject_still_needs_the_number_itself() -> None:
+    """省略绑定只放宽归属，不放宽出处：用户没说的金额照样是编造。"""
+    ev = Evidence()
+    ev.add_user_text("李四，转 50")
+    ev.add_data({"name": "李四"})
+    # 80 没有出处：数字溯源先拦下（同一个数不重复报归属错误）
+    assert [i.kind for i in check_reply("给李四转 80 元", ev, success_allowed=False)] == [
+        "unsourced_number"
     ]
 
 

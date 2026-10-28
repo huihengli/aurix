@@ -24,6 +24,7 @@ from aurix_agent.graph.context import active_reservations, history_messages, sys
 from aurix_agent.graph.gateway import ToolGateway, error_content
 from aurix_agent.graph.state import SessionState
 from aurix_agent.graph.tools import (
+    ASK_USER,
     CONTROL_TOOLS,
     REPLY,
     build_tools,
@@ -292,11 +293,15 @@ class AgentLoop:
         只给 `calc` 与 `reply`：自己心算出的合计（"4 笔共 0.04"）在重写时可以补算，算出的数登记进
         同一份证据；改好的回答可以直接写成文字，也可以像平常一样经 `reply` 交回（实测 KIMI 补算后
         用 reply 交回，没提供 reply 时被当成调用了不该调的工具，整段重写作废）。其它工具一律不给。
+
+        草稿本来是一个提问（`ask_user` 交回的问题）时额外给 `ask_user`：模型被打回后的直觉是"这句
+        话本来就是要问用户"，它把 ask_user 交回来，整段就作废，用户连本来正确的提问和选项都看不到
+        （实测"50"被误判成归属错误后落到兜底文案）。重问交回的问题和选项照常过溯源（`_options`）。
         """
         messages = _close_pending_calls(result.messages, draft)
         # 草稿没有发给用户：不说明的话，模型会写"之前回复里的数字不可靠，请忽略"
         messages.append(Message(role="user", content=f"（系统校验）{feedback}\n{REWRITE_UNSEEN}"))
-        return await self._rewrite_loop(messages, result)
+        return await self._rewrite_loop(messages, result, allow_ask=result.kind == "ask")
 
     async def rewrite_answer(self, result: LoopResult, feedback: str) -> str | None:
         """计划里的查询回答（`submit_plan.answer`）没通过溯源：只重写回答，计划不受影响。
@@ -313,10 +318,13 @@ class AgentLoop:
         messages.append(Message(role="user", content=f"{note}\n{feedback}"))
         return await self._rewrite_loop(messages, result)
 
-    async def _rewrite_loop(self, messages: list[Message], result: LoopResult) -> str | None:
+    async def _rewrite_loop(
+        self, messages: list[Message], result: LoopResult, *, allow_ask: bool = False
+    ) -> str | None:
+        tools = [CALC_TOOL, REPLY, *([ASK_USER] if allow_ask else [])]
         for _ in range(MAX_REWRITE_CALCS + 1):
             resp = await self.complete(
-                LLMRequest(system=result.system, messages=messages, tools=[CALC_TOOL, REPLY])
+                LLMRequest(system=result.system, messages=messages, tools=tools)
             )
             if resp is None:
                 return None
@@ -325,6 +333,17 @@ class AgentLoop:
             final = next((c for c in resp.tool_calls if c.name == "reply"), None)
             if final is not None:
                 return str(strip_nulls(final.arguments).get("text", "")) or None
+            ask = (
+                next((c for c in resp.tool_calls if c.name == "ask_user"), None)
+                if allow_ask
+                else None
+            )
+            if ask is not None:
+                args = strip_nulls(ask.arguments)
+                opts = args.get("options")
+                # 选项同样是大模型写的：交回会话后逐个溯源（`Session._options`），通不过的丢掉
+                result.options = [str(o) for o in opts][:6] if isinstance(opts, list) else []
+                return str(args.get("question", "")) or None
             if any(c.name != "calc" for c in resp.tool_calls):
                 return None
             messages.append(
