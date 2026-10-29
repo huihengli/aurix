@@ -62,7 +62,7 @@ Aurix 只做"软"的一层：理解、追问、规划、编排、守规矩、可
 
 - Python 3.11+
 - Node.js 18+（仅构建前端时需要）
-- 澜台模拟银行在 `http://localhost:8001` 运行
+- [澜台模拟银行](https://github.com/huihengli/lantai-sandbox)在 `http://localhost:8001` 运行
 
 ### 1) 安装与配置
 
