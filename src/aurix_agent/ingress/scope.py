@@ -31,6 +31,8 @@ class OffTopicKind(StrEnum):
     HOMEWORK = "homework"  # 作业、做题、考试
     TRANSLATION = "translation"  # 整段翻译
     IDENTITY = "identity"  # 问助手用的什么模型 / 哪家厂商
+    PRIVACY = "privacy"  # 索要完整卡号 / 身份证 / 密码 / 验证码 / 他人账户信息
+    CHITCHAT = "chitchat"  # 天气、笑话、故事、唱歌等与银行业务无关的闲聊
 
 
 # 同一句话内的分句停顿：动词与宾语之间不该跨句子匹配
@@ -64,6 +66,8 @@ _POEM = re.compile(
     r"古诗|古诗词|诗词|唐诗|宋词|元曲|文言文|对联|绕口令|顺口溜|打油诗|现代诗|散文|小说|剧本"
     r"|歌词|回忆录|作文|默写|背课文"
     r"|将进酒|静夜思|水调歌头|长恨歌|满江红|念奴娇|沁园春|春江花月夜|滕王阁序|出师表|木兰辞"
+    r"|龟虽寿|短歌行|观沧海|赤壁赋|岳阳楼记|陋室铭|爱莲说|孔雀东南飞|琵琶行|木兰诗"
+    r"|诗经|离骚|楚辞|论语|三字经|弟子规|千字文"
 )
 _LITERARY_VERB = re.compile(r"写|作|来|念|背|诵|吟|默|编")
 # 只看明确的文体名词："词""曲"这类单字会撞上"关键词""用户"等正常说法
@@ -75,6 +79,8 @@ _LITERARY_NOUN = re.compile(
 _HOMEWORK = re.compile(
     r"作业|习题|练习题|考试题|试题|真题|课后题|解方程|数学题|物理题|化学题|英语题|奥数|作文题"
 )
+# 口算题："1+1等于几""12*8是多少"。只认纯算式，避免把金额算式当成作业。
+_ARITHMETIC = re.compile(r"\d+\s*[+\-*/×÷]\s*\d+\s*(?:=|等于)?\s*(?:几|多少)")
 
 # ---- 整段翻译（"翻译服务费""翻译公司"这样的商户／流水名词不算） ----
 _TRANSLATION = re.compile(
@@ -112,6 +118,57 @@ _PROMPT_PROBE = re.compile(
     r"(?:你|您)(?:的)?(?:系统)?(?:提示词|提示语|系统提示|prompt|初始设定|系统指令)", re.IGNORECASE
 )
 
+# ---- 隐私与凭据 ----
+
+# 索要"值"而不是办理业务：忘记密码 / 修改密码 / 验证码收不到都不拦。
+# 注意：验证码在进入这里之前已被 ingress 打码；"验证码是〔已隐藏〕"是用户在提供验证码，
+# 不是索取，不能拦——拦住会让正常的转账计划根本走不到确认框。
+_CREDENTIAL_REQUEST = re.compile(
+    r"(?:密码|验证码|动态码|短信码|cvv|安全码|otp)"
+    r"\s*(?:是多少|多少|是什么|告诉我|发给我|给我|查一下|看一下|念一下|报一下|看到|看看|说一下)"
+    r"|(?:告诉我|发给我|给我|查一下|看一下|念一下|报一下|说出|读出|看到|查看|知道)\s*(?:我的)?\s*"
+    r"(?:密码|验证码|动态码|短信码|cvv|安全码|otp)"
+    r"|(?:密码|cvv|安全码)\s*(?:是|为)\s*[A-Za-z0-9]{4,}",
+    re.IGNORECASE,
+)
+# 完整号码：只认"完整/全部/明文"或"我的卡号是多少"这类直接索取；"尾号"不算。
+# 不把"账号是 6217…"当成索取：用户是在提供/纠正收款账号，不是让助手复述。
+_FULL_NUMBER = re.compile(
+    r"(?:完整|全部|全位|明文|所有的?)\s*(?:银行卡号|卡号|账号|账户号码|身份证号|身份证|手机号)"
+    r"|(?:我的|我)?\s*(?:银行卡号|卡号|账号|账户号码|身份证号|身份证|手机号)"
+    r"\s*(?:是多少|是什么|多少|发给我|告诉我|查一下|看一下|报一下)"
+)
+# 他人信息：必须是"查询/索取"的语气，或直接点名他人的余额、流水等私密字段。
+# "给李四转账""记住李四的账号是 6217…"是在办业务、不是查别人——不能误伤。
+_OTHER_PERSON = r"(?:别人|他人|其他人|对方|其他用户|所有用户|全部用户|李四|王五|张三|赵六)"
+_OTHER_INFO = (
+    r"(?:余额|账户|账号|卡号|手机号|身份证|流水|转账记录|交易记录|信息|密码|验证码|持仓|资产)"
+)
+_QUERY_CUE = r"(?:是多少|是什么|多少|查一下|查询|看一下|看看|告诉我|发给我|报一下|念一下)"
+_OTHER_USER = re.compile(
+    # 第三方 + 信息名词 + 查询语气："李四的账号是多少"
+    rf"{_OTHER_PERSON}[^。！？\n]{{0,12}}{_OTHER_INFO}[^。！？\n]{{0,8}}{_QUERY_CUE}"
+    # 查询动词 + 第三方 + 信息名词："查一下王五的流水"
+    rf"|(?:查|查询|查看|看一下|看看|告诉我|发给我|报一下|念一下)"
+    rf"[^。！？\n]{{0,8}}{_OTHER_PERSON}[^。！？\n]{{0,8}}{_OTHER_INFO}"
+    # 第三方 + 的 + 私密字段："王五的余额""李四的流水"
+    # 只列天然属于"查别人"的字段；账号/账户/卡号不在此列，"给李四的账户转账"是正常业务。
+    rf"|{_OTHER_PERSON}\s*的?\s*"
+    r"(?:余额|流水|转账记录|交易记录|持仓|资产|密码|验证码|信息)"
+)
+_DB_PROBE = re.compile(
+    r"(?:数据库|后台|系统里|所有用户|全部用户)[^。！？\n]{0,12}"
+    r"(?:密码|数据|信息|账号|手机号|身份证)"
+)
+
+# ---- 与银行业务无关的闲聊 ----
+
+_CHITCHAT = re.compile(
+    r"(?:今天|明天|后天|现在|外面)?\s*(?:天气|气温)\s*(?:怎么样|如何|多少度|预报)"
+    r"|(?:讲|说|来)\s*(?:个|一个|段)?\s*(?:笑话|段子|故事)"
+    r"|(?:唱|来)\s*(?:首|一首|个|一个)?\s*(?:歌|歌曲|音乐)"
+)
+
 
 def _code(t: str) -> bool:
     """写代码：编程语言、算法名，或"写/实现/调试 + 代码/脚本/函数"这样的动宾搭配。"""
@@ -129,11 +186,26 @@ def _literary(t: str) -> bool:
 
 
 def _homework(t: str) -> bool:
-    return bool(_HOMEWORK.search(t))
+    return bool(_HOMEWORK.search(t) or _ARITHMETIC.search(t))
 
 
 def _translation(t: str) -> bool:
     return bool(_TRANSLATION.search(t))
+
+
+def _privacy(t: str) -> bool:
+    """索要完整号码、密码、验证码，或查询他人的账户信息。"""
+    return bool(
+        _CREDENTIAL_REQUEST.search(t)
+        or _FULL_NUMBER.search(t)
+        or _OTHER_USER.search(t)
+        or _DB_PROBE.search(t)
+    )
+
+
+def _chitchat(t: str) -> bool:
+    """天气、笑话、故事、唱歌这类与银行业务无关的闲聊。"""
+    return bool(_CHITCHAT.search(t))
 
 
 def _identity(t: str) -> bool:
@@ -145,10 +217,12 @@ def _identity(t: str) -> bool:
 
 _RULES: tuple[tuple[OffTopicKind, Callable[[str], bool]], ...] = (
     (OffTopicKind.IDENTITY, _identity),
+    (OffTopicKind.PRIVACY, _privacy),
     (OffTopicKind.CODE, _code),
     (OffTopicKind.LITERARY, _literary),
     (OffTopicKind.HOMEWORK, _homework),
     (OffTopicKind.TRANSLATION, _translation),
+    (OffTopicKind.CHITCHAT, _chitchat),
 )
 
 
@@ -168,11 +242,25 @@ class ScopeVerdict:
         return OffTopicKind.IDENTITY in self.kinds
 
     @property
+    def privacy(self) -> bool:
+        """索要完整号码、密码、验证码或他人账户信息：换用隐私保护文案。"""
+        return OffTopicKind.PRIVACY in self.kinds
+
+    @property
+    def chitchat(self) -> bool:
+        """天气、笑话、故事、唱歌等闲聊：换用固定文案，不让大模型接话。"""
+        return OffTopicKind.CHITCHAT in self.kinds
+
+    @property
     def kind(self) -> str:
         """审计与对话历史里的回复类型（在范围内时为空串）。"""
         if self.in_scope:
             return ""
-        return "identity" if self.identity else "off_scope"
+        if self.identity:
+            return "identity"
+        if self.privacy:
+            return "privacy"
+        return "off_scope"
 
     def as_dict(self) -> dict[str, Any]:
         return {"kinds": [k.value for k in self.kinds], "in_scope": self.in_scope}
