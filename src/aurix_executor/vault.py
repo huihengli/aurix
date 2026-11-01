@@ -42,6 +42,18 @@ class Binding:
     def usable(self, now: datetime) -> bool:
         return self.invalid_reason is None and now < self.expires_at
 
+    def link_state(self, now: datetime) -> str:
+        """这次绑定还能不能用：`ok` / `invalid`（收到过 `AUTH_*`）/ `expired`（到期）。
+
+        运行时探活（`GET /health`）据此判断"确认链路还通不通"：绑定已经作废时再说 `ok`，
+        聊天页就会一直以为能弹确认框。
+        """
+        if self.invalid_reason is not None:
+            return "invalid"
+        if now >= self.expires_at:
+            return "expired"
+        return "ok"
+
 
 class CredentialVault:
     def __init__(self, clock: Clock) -> None:
@@ -77,10 +89,17 @@ class CredentialVault:
             return None
         return b._token
 
-    def invalidate(self, grant_id: str, reason: str) -> None:
+    def invalidate(self, grant_id: str, reason: str) -> bool:
+        """作废这次绑定。返回本次是否**新**作废（第一次发现失效时才值得一提 / 记审计）。"""
         b = self._bindings.get(grant_id)
-        if b is not None and b.invalid_reason is None:
-            b.invalid_reason = reason
+        if b is None or b.invalid_reason is not None:
+            return False
+        b.invalid_reason = reason
+        return True
+
+    def grant_ids(self) -> list[str]:
+        """当前持有绑定的授权编号（授权探活逐个核对，不碰令牌本身）。"""
+        return list(self._bindings)
 
     def remove(self, grant_id: str) -> None:
         self._bindings.pop(grant_id, None)

@@ -16,6 +16,7 @@ import httpx
 from pydantic import SecretStr
 
 from aurix_agent.confirm_client.health import ExecutorHealth
+from aurix_agent.confirm_client.models import OutcomeStatus
 from aurix_agent.runtime.app import create_app
 from aurix_agent.runtime.credentials import AgentIdentity, CredentialStore
 from aurix_common.clock import FixedClock
@@ -194,3 +195,65 @@ async def test_status_reports_probe_result() -> None:
     finally:
         await rt.aclose()
         await health.aclose()
+
+
+# ---------------------------------------------------------------- 执行器侧的授权探活
+
+
+async def test_probe_reports_unlinked_for_invalid_or_expired_binding() -> None:
+    """执行器已经发现令牌失效（`invalid`）或绑定到期（`expired`）：都不再是"链路还通"。"""
+    for link in ("invalid", "expired"):
+        health = ExecutorHealth(
+            "http://executor",
+            await authorized_store(),
+            transport=httpx.MockTransport(FakeExecutor(link=link)),
+            interval=0.01,
+        )
+        try:
+            await health.check()
+            snap = health.snapshot()
+            assert snap.online is True and snap.linked is False, link
+        finally:
+            await health.aclose()
+
+
+async def test_executor_health_reports_link_state() -> None:
+    """`/health` 的 `link` 要区分"没见过这枚密钥"与"绑定已经失效"。"""
+    async with harness() as h:
+        cred = h.credentials.current()
+        assert cred is not None
+        headers = {"Authorization": f"Bearer {cred.executor_key.get_secret_value()}"}
+        assert (await h.executor_http.get("/health", headers=headers)).json()["link"] == "ok"
+        h.executor.vault.invalidate(GRANT_ID, "AUTH_REVOKED")
+        assert (await h.executor_http.get("/health", headers=headers)).json()["link"] == "invalid"
+        # 执行器自己的确认应用也不再认为已授权（授权接入页会重新出现）
+        assert (await h.user.get("/ui/session")).json()["authorized"] is False
+
+
+async def test_executor_probe_invalidates_binding_and_closes_dialog() -> None:
+    """执行器定期向澜台核对：令牌被撤销后，框里的「确认」不再留着骗用户。"""
+    async with harness() as h:
+        op = h.bank.add_op(summary={"amount": "200.00", "payee_name": "李四"})
+        h.register(op)
+        task = h.start(op)
+        await h.dialog()
+        h.bank.auth_error = "AUTH_REVOKED"  # 用户在澜台撤销了授权
+        await h.executor.probe_bank()
+        out = await task
+        assert out.status is OutcomeStatus.AUTH_REVOKED
+        binding = h.executor.vault.get(GRANT_ID)
+        assert binding is not None and binding.invalid_reason == "AUTH_REVOKED"
+        assert (await h.user.get("/ui/dialogs")).json()["dialogs"] == []
+        # 探活不会替用户点确认：银行侧一次动作类调用都没有（只剩加载完整视图的 GET）
+        assert h.bank.exec_calls("/confirm") == []
+        assert h.bank.exec_calls("/verify-otp") == []
+
+
+async def test_executor_probe_keeps_binding_when_bank_is_unreachable() -> None:
+    """连不上澜台不是"授权没了"：这一轮没有结论，绑定照旧。"""
+    async with harness() as h:
+        h.bank.fail_before["/api/exec/me"] = 1
+        await h.executor.probe_bank()
+        binding = h.executor.vault.get(GRANT_ID)
+        assert binding is not None and binding.invalid_reason is None
+        assert h.executor.vault.token(GRANT_ID) is not None

@@ -140,6 +140,31 @@ class ExecutorState:
             for s in self.store.load():
                 self.bank.restore(s)
 
+    async def probe_bank(self) -> None:
+        """用执行器令牌向澜台核对：这次授权还在不在（`GET /api/exec/me`）。
+
+        为什么需要：令牌只在内存里，用户在澜台撤销授权后它不会自己消失。不核对的话，执行器
+        要到用户点确认那一刻才发现，而 `/ui/session` 之前一直报"已授权"、确认框照弹。
+
+        只看结论：`AUTH_*` → 作废绑定并关掉这次授权下的确认框（那个"确认"点了也只会失败）；
+        网络错误、限频、5xx → 这一轮没有结论，**不作废**任何绑定，下一轮再试。
+        """
+        for grant_id in self.vault.grant_ids():
+            token = self.vault.token(grant_id)
+            if token is None:
+                continue  # 已作废或到期：没有可核对的东西
+            try:
+                await self.exec_client.whoami(token)
+            except ExecError as e:
+                if e.is_auth_error and self.vault.invalidate(grant_id, e.code):
+                    self.audit.append("probe", grant_id=grant_id, ok=False, code=e.code)
+                    log.warning(
+                        "澜台判定执行器令牌失效（%s）：本次授权作废，等用户重新接入", e.code
+                    )
+                    await self.bank.revoke_grant(grant_id, e.code)
+            except Exception:  # 单次探活异常不能停掉循环，也不能作废绑定
+                log.exception("授权探活异常")
+
 
 def _error(status: int, code: str, message: str) -> JSONResponse:
     return JSONResponse({"ok": False, "code": code, "message": message}, status_code=status)
@@ -173,9 +198,13 @@ def create_app(
     runtime_link: RuntimeLink | None = None,
     data_dir: Path | None = None,
     sweep_interval: float | None = SWEEP_INTERVAL_SECONDS,
+    bank_probe_seconds: float | None = None,
     monotonic: Monotonic = time.monotonic,
 ) -> FastAPI:
-    """`data_dir` 为 None 时确认会话与审计只在内存里（测试用）；`__main__` 传入配置的数据目录。"""
+    """`data_dir` 为 None 时确认会话与审计只在内存里（测试用）；`__main__` 传入配置的数据目录。
+
+    `bank_probe_seconds` 为 None 时用 `settings.bank_probe_seconds`，设 0 关闭授权探活。
+    """
     settings = settings or ExecutorSettings()
     clk: Clock = clock or BackendSyncedClock(settings.bank_tz)
     state = ExecutorState(
@@ -194,14 +223,19 @@ def create_app(
 
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        task: asyncio.Task[None] | None = None
+        sweeper: asyncio.Task[None] | None = None
+        prober: asyncio.Task[None] | None = None
         if sweep_interval:
-            task = asyncio.create_task(_sweeper(state, sweep_interval))
+            sweeper = asyncio.create_task(_sweeper(state, sweep_interval))
+        probe = settings.bank_probe_seconds if bank_probe_seconds is None else bank_probe_seconds
+        if probe > 0:
+            prober = asyncio.create_task(_bank_prober(state, probe))
         try:
             yield
         finally:
-            if task is not None:
-                task.cancel()
+            for task in (sweeper, prober):
+                if task is not None:
+                    task.cancel()
             state.audit.checkpoint("shutdown")
             await state.exec_client.aclose()
             if state.store is not None:
@@ -265,13 +299,23 @@ def create_app(
         """运行时探活：每几秒调一次，判断"确认链路还通不通"（`aurix_agent.confirm_client.health`）。
 
         不带通道密钥时只说明进程活着（与 `/healthz` 一样），不带任何授权信息。带上授权接入时
-        发给运行时的通道密钥时多回一个 `link`：`ok` 表示执行器还认这次授权接入；`unknown`
-        表示它没见过这枚密钥——执行器重启后内存里的绑定就没了（令牌不落盘、进程也不保存），
-        只能由用户重新粘贴令牌，运行时据此提示用户重新接入。
+        发给运行时的通道密钥时多回一个 `link`：
+
+        - `ok`：执行器还认这次授权接入；
+        - `unknown`：它没见过这枚密钥——执行器重启后内存里的绑定就没了（令牌不落盘、进程也不
+          保存），只能由用户重新粘贴令牌；
+        - `invalid`：绑定还在，但它已经发现这次授权的令牌被澜台判为失效（授权探活，`AUTH_*`）；
+        - `expired`：绑定到期了。
+
+        这个接口本身**不访问澜台**（无副作用、不带凭据进出），失效是执行器自己的探活循环
+        提前问出来的，这里只是把已知结论报出去。
         """
         body: dict[str, Any] = {"status": "ok", "service": "executor"}
         if request.headers.get("authorization"):
-            body["link"] = "ok" if runtime_binding(request) is not None else "unknown"
+            binding = runtime_binding(request)
+            body["link"] = (
+                binding.link_state(state.clock.now()) if binding is not None else "unknown"
+            )
         return JSONResponse(body)
 
     # ---------------- 运行时通道：银行操作确认 ----------------
@@ -545,3 +589,16 @@ async def _sweeper(state: ExecutorState, interval: float) -> None:
             state.agent.sweep()
         except Exception:  # 定时器不能因单次异常停掉
             log.exception("确认到期检查失败")
+
+
+async def _bank_prober(state: ExecutorState, interval: float) -> None:
+    """授权探活循环：定期向澜台核对执行器令牌（`ExecutorState.probe_bank`）。
+
+    与 `_sweeper` 分开：到期检查每秒一次，问澜台没必要这么勤——这是要一直打在银行上的请求。
+    """
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await state.probe_bank()
+        except Exception:  # 定时器不能因单次异常停掉
+            log.exception("授权探活失败")
