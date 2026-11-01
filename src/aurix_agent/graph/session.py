@@ -164,6 +164,7 @@ class Session:
         screener: Screener | None = None,
         memory: MemoryStore | None = None,
         triggers: TriggerStore | None = None,
+        on_auth_invalid: Callable[[str], None] | None = None,
     ) -> None:
         self.state = SessionState(
             session_id=session_id,
@@ -188,6 +189,7 @@ class Session:
         self._history = history
         self._guard = guard
         self._grant_id = grant_id or (lambda: None)
+        self._on_auth_invalid = on_auth_invalid
         self.screener = screener or Screener()
         self.gateway = ToolGateway(self.state, bank, audit)
         self.executor = PlanExecutor(
@@ -199,6 +201,7 @@ class Session:
             witness=witness,
             checkpoint=self.save,
             on_locked=self._on_locked,
+            on_auth_invalid=self._auth_invalid,
         )
         self.loop = AgentLoop(
             state=self.state,
@@ -316,7 +319,9 @@ class Session:
             self.gateway.begin_turn()
             try:
                 await self.gateway.bootstrap()
-            except BankError:
+            except BankError as e:
+                if e.is_auth_error:
+                    self._auth_invalid(e.code)
                 return await self._finish(ing.text, AUTH_TEXT, trace, "auth", notices)
 
             run = st.active_run
@@ -1018,6 +1023,17 @@ class Session:
         self.audit.append(AuditEvent.BREAKER, {"event": event, "level": level.name})
         if self.state.cb.locked and not was_locked:
             await self._on_locked(f"runtime breaker: {event.value}")
+
+    def _auth_invalid(self, code: str) -> None:
+        """澜台在业务接口上回了 `AUTH_*`：请授权探活立刻向澜台核对一次。
+
+        这里**不**作废授权：一次业务调用的 401 也可能只是那个接口自己的问题，真把用户踢下线
+        的代价比"晚几十秒才发现"大得多。`runtime.auth_probe.AuthProbe` 用 `GET /api/v1/me`
+        确认之后才会让 `GET /status` 报"授权已失效"、顶栏才会翻成"去接入"（缺口 #15）。
+        """
+        self.audit.append(AuditEvent.AUTH, {"code": code, "probe": "requested"})
+        if self._on_auth_invalid is not None:
+            self._on_auth_invalid(code)
 
     async def _on_locked(self, reason: str) -> None:
         """会话熔断升到锁定：执行器锁住本会话与本次授权；用户级锁定该用户所有会话并开工单。"""

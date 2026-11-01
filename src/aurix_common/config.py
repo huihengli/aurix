@@ -77,6 +77,10 @@ class RuntimeSettings(CommonSettings):
     # 执行器探活间隔（秒）：内存里的令牌不会因为执行器退出而失效，`/status` 靠探活报出
     # "确认链路还通不通"。设为 0 关闭探活（测试用）
     executor_probe_seconds: float = 3.0
+    # 授权探活间隔（秒）：用 Agent 令牌定期调澜台 GET /api/v1/me，核对这次授权还在不在。
+    # 用户在澜台撤销授权后内存里的令牌不会消失，不探活界面就会一直显示"已授权"。
+    # 设为 0 关闭探活（测试用）。别调得太小：这是要一直打在澜台上的只读请求
+    auth_probe_seconds: float = 30.0
 
     # 澜台 /api/v1 客户端
     # Agent 令牌（lt_a_ 前缀）：开发期由用户在澜台"助手授权"页签发后手动填入 .env。
@@ -155,6 +159,9 @@ class ExecutorSettings(CommonSettings):
     runtime_url: str = "http://127.0.0.1:8100"
     # /api/exec 请求超时
     exec_timeout_seconds: float = 10.0
+    # 执行器向澜台核对执行器令牌的间隔（秒）：用 GET /api/exec/me 确认这次授权还在不在，
+    # 澜台判定失效就作废绑定、关掉这次授权下的确认框。设为 0 关闭（测试用）
+    bank_probe_seconds: float = 30.0
     # 执行器本地数据目录：确认会话（不含令牌与验证码）、审计链
     executor_data_dir: str = "var/executor"
 

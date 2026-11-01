@@ -129,9 +129,11 @@ async def agent_harness(
     model: LLMClient | None = None,
     bank_factory: Callable[[FixedClock], FakeLantaiV1] = FakeLantaiV1,
     screener: Screener | None = None,
+    on_auth_invalid: Callable[[str], None] | None = None,
 ) -> AsyncIterator[AgentHarness]:
     """`model` 给出时会话用它代替脚本化的 FakeLLM（S5a 评测接真实模型）；
-    `bank_factory` 换假澜台的数据；`screener` 是辅助模型的注入分类与回复校验（默认不启用）。
+    `bank_factory` 换假澜台的数据；`screener` 是辅助模型的注入分类与回复校验（默认不启用）；
+    `on_auth_invalid` 模拟运行时的授权探活入口（银行回 AUTH_* 时被叫醒）。
     """
     async with harness(bank_factory=bank_factory) as h:
         bank = h.bank
@@ -187,6 +189,7 @@ async def agent_harness(
                 screener=screener,
                 memory=memory,
                 triggers=triggers,
+                on_auth_invalid=on_auth_invalid,
             )
 
         try:

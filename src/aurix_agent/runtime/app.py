@@ -6,7 +6,7 @@
   （计划经事件同步推进的结果）与用户级 `GET /outbox`（提醒、异常、预留缺口）；
 - 审计回放的只读接口：`GET /audit/anchor`（外部锚定：执行器公钥指纹与最新检查点）、
   `GET /audit/trace/{trace_id}`（按 trace 回放一轮的决策链路）；
-- 状态 `GET /status`（银行时间、授权有效期、执行器探活），聊天页顶栏与安全控制台用；
+- 状态 `GET /status`（银行时间、授权有效期、授权探活结论、执行器探活），聊天页顶栏与安全控制台用；
   `GET /sessions/{id}/state`（是否有确认在等用户，只有类型），聊天页阶段条用；
 - 对话历史（只读回看）：`GET /sessions`（最近几段对话）与 `GET /sessions/{id}/history`
   （一段对话里用户当时看到的文字）。只返回当前授权用户自己的记录，不含号码原文与凭据；
@@ -34,6 +34,7 @@ from aurix_agent.bank import BankClient, BankError
 from aurix_agent.confirm_client.health import ExecutorHealth
 from aurix_agent.graph.history import MAX_TURNS
 from aurix_agent.llm import LLMClient
+from aurix_agent.runtime.auth_probe import AuthProbe
 from aurix_agent.runtime.credentials import (
     AgentIdentity,
     CredentialError,
@@ -127,6 +128,39 @@ def create_app(
     clk: Clock = clock or BackendSyncedClock(settings.bank_tz)
     credentials = CredentialStore(clk)
     runtime: AgentRuntime | None = None
+
+    async def validate(token: SecretStr) -> AgentIdentity:
+        """用这枚令牌调 GET /api/v1/me：确认是 Agent 令牌，取得用户、权限、授权编号与时间。
+
+        授权接入时用它核验用户粘贴的令牌，`AuthProbe` 也用它定期核对同一个问题。
+        """
+        async with BankClient(
+            settings.bank_base_url,
+            token,
+            timeout_seconds=settings.bank_timeout_seconds,
+            transport=bank_transport,
+        ) as bank:
+            try:
+                me = (await bank.call("get_me")).data
+            except BankError as e:
+                if e.outcome_unknown:  # 连不上澜台，不是令牌的问题
+                    raise CredentialError(e.code, "无法连接澜台，请确认澜台已启动") from None
+                raise CredentialError(e.code, "澜台未通过该 Agent 令牌") from None
+        if not isinstance(me, dict) or me.get("token_kind") != "agent_token":
+            raise CredentialError("TOKEN_KIND_INVALID", "不是 Agent 令牌")
+        try:
+            return AgentIdentity(
+                user_id=str(me["user_id"]),
+                scopes=tuple(str(s) for s in me.get("scopes", [])),
+                expires_at=datetime.fromisoformat(str(me["token_expires_at"])),
+                grant_id=str(me["grant_id"]),
+                issued_at=datetime.fromisoformat(str(me["token_issued_at"])),
+            )
+        except (KeyError, ValueError):
+            raise CredentialError("BAD_RESPONSE", "澜台返回格式不正确") from None
+
+    # 授权探活：内存里的令牌不会因为用户撤销而消失，`/status` 靠它把"授权已失效"报出去
+    auth_probe = AuthProbe(credentials, validate, interval=settings.auth_probe_seconds)
     # 执行器探活：内存里的令牌不会因为执行器退出而失效，`/status` 靠它把"链路不通"报出去
     executor_health = ExecutorHealth(
         settings.executor_url,
@@ -148,6 +182,7 @@ def create_app(
                 executor_transport=executor_transport,
                 data_dir=data_dir,
                 explain=explain,
+                on_auth_invalid=auth_probe.poke,
             )
             app.state.runtime = runtime
         return runtime
@@ -156,17 +191,20 @@ def create_app(
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         poller: asyncio.Task[None] | None = None
         prober: asyncio.Task[None] | None = None
+        auth: asyncio.Task[None] | None = None
         if event_poll_seconds is not None:
             poller = asyncio.create_task(_poll(event_poll_seconds))
         if settings.executor_probe_seconds > 0:
             prober = asyncio.create_task(executor_health.run())
+        if settings.auth_probe_seconds > 0:
+            auth = asyncio.create_task(auth_probe.run())
         try:
             yield
         finally:
-            if poller is not None:
-                poller.cancel()
-            if prober is not None:
-                prober.cancel()
+            for task in (poller, prober, auth):
+                if task is not None:
+                    task.cancel()
+            await auth_probe.aclose()
             await executor_health.aclose()
             if runtime is not None:
                 await runtime.aclose()
@@ -185,6 +223,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.credentials = credentials
+    app.state.auth_probe = auth_probe
     app.state.executor_health = executor_health
     app.state.runtime = None
     # 聊天页可以把执行器的确认应用当弹窗嵌进 iframe，所以 frame-src 只放行执行器那一个源；
@@ -215,33 +254,6 @@ def create_app(
     install_local_guards(app, settings.runtime_allowed_hosts)
     link_key = settings.internal_link_key
     verifier = LinkVerifier(link_key, wall=wall) if link_key is not None else None
-
-    async def validate(token: SecretStr) -> AgentIdentity:
-        """用这枚令牌调 GET /api/v1/me：确认是 Agent 令牌，取得用户、权限、授权编号与时间。"""
-        async with BankClient(
-            settings.bank_base_url,
-            token,
-            timeout_seconds=settings.bank_timeout_seconds,
-            transport=bank_transport,
-        ) as bank:
-            try:
-                me = (await bank.call("get_me")).data
-            except BankError as e:
-                if e.outcome_unknown:  # 连不上澜台，不是令牌的问题
-                    raise CredentialError(e.code, "无法连接澜台，请确认澜台已启动") from None
-                raise CredentialError(e.code, "澜台未通过该 Agent 令牌") from None
-        if not isinstance(me, dict) or me.get("token_kind") != "agent_token":
-            raise CredentialError("TOKEN_KIND_INVALID", "不是 Agent 令牌")
-        try:
-            return AgentIdentity(
-                user_id=str(me["user_id"]),
-                scopes=tuple(str(s) for s in me.get("scopes", [])),
-                expires_at=datetime.fromisoformat(str(me["token_expires_at"])),
-                grant_id=str(me["grant_id"]),
-                issued_at=datetime.fromisoformat(str(me["token_issued_at"])),
-            )
-        except (KeyError, ValueError):
-            raise CredentialError("BAD_RESPONSE", "澜台返回格式不正确") from None
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -314,12 +326,20 @@ def create_app(
 
     @app.get("/status")
     async def status(request: Request) -> JSONResponse:
-        """银行时间、授权状态与确认执行器探活（`docs/前端设计.md` §6 缺口 #7、#14）。
+        """银行时间、授权状态与两个探活结论（`docs/前端设计.md` §6 缺口 #7、#14、#16）。
 
-        不含令牌与通道密钥。`executor_online` / `executor_linked` 是探活结论：执行器进程
-        退出后运行时内存里的令牌不会失效，只报 `authorized` 会让顶栏一直显示"已授权"，
-        而实际上确认框根本弹不出来；`executor_linked` 为假说明执行器重启过、这次授权接入
-        的通道已经不在它手里了（只能由用户重新粘贴令牌）。
+        不含令牌与通道密钥。
+
+        `auth_state` / `auth_error` 是**授权探活**结论（运行时每 `AUTH_PROBE_SECONDS` 用 Agent 令牌
+        调一次澜台 `GET /api/v1/me`）：用户在澜台撤销授权后，内存里的令牌不会自己消失，只看
+        `authorized` 会让顶栏一直显示"已授权 · 剩余…"，而实际上任何业务调用都会被拒绝。
+        失效后 `authorized` 同时变假，`auth_state` 说明原因（`revoked` / `expired` / `invalid`）；
+        `unknown` 只表示"还没核对过或澜台暂时连不上"，仍算已授权。
+
+        `executor_online` / `executor_linked` 是**执行器探活**结论：执行器进程退出后运行时内存里的
+        令牌不会失效，只报 `authorized` 会让顶栏一直显示"已授权"，而实际上确认框根本弹不出来；
+        `executor_linked` 为假说明执行器重启过、或者它自己已经发现这次授权的令牌失效了
+        （只能由用户重新粘贴令牌）。
 
         `vault_key_ephemeral`：本次启动用的是临时加密密钥（`.env` 没配 `REF_VAULT_KEY`），
         重启后历史对话与断点恢复都读不出来——聊天页据此提醒用户，免得以为"历史莫名其妙没了"。
@@ -334,6 +354,11 @@ def create_app(
                 "authorized": cred is not None,
                 "grant_id": cred.grant_id if cred else None,
                 "expires_at": cred.expires_at.isoformat() if cred else None,
+                "auth_state": credentials.state().value,
+                "auth_error": credentials.error,
+                "auth_checked_at": (
+                    credentials.checked_at.isoformat() if credentials.checked_at else None
+                ),
                 "executor_online": health.online,
                 "executor_linked": health.linked,
                 "vault_key_ephemeral": settings.ref_vault_key is None,
