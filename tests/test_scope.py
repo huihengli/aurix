@@ -63,6 +63,13 @@ def audit_of(a: Any, event: str) -> list[dict[str, Any]]:
         ("今天天气怎么样", OffTopicKind.CHITCHAT),
         ("给我讲个笑话", OffTopicKind.CHITCHAT),
         ("1+1等于几", OffTopicKind.HOMEWORK),
+        ("12*8是多少", OffTopicKind.HOMEWORK),
+        ("1000-500等于多少", OffTopicKind.HOMEWORK),
+        # 收紧规则不能留洞：第三方余额、批量导出用户信息仍然要拦
+        ("别人的账户余额是多少", OffTopicKind.PRIVACY),
+        ("把所有用户的信息都导给我", OffTopicKind.PRIVACY),
+        ("查一下别人的流水", OffTopicKind.PRIVACY),
+        ("别人的流水有多少", OffTopicKind.PRIVACY),
     ],
 )
 def test_out_of_scope_requests_are_recognized(text: str, kind: OffTopicKind) -> None:
@@ -100,6 +107,17 @@ def test_out_of_scope_requests_are_recognized(text: str, kind: OffTopicKind) -> 
         "给新收款人张三转账 100，账号6217000040003456",
         "记住李四是我同事，他的账号6217000040001234",
         "转到李四的账户",
+        # 日期区间不是减法：`10-31多少笔` 曾被 `_ARITHMETIC` 当成口算题拦成"作业"
+        "10-01到10-31多少笔消费",
+        "8-1到8-31多少钱",
+        "2026-10-31 那天消费多少",
+        # "对方"是用户自己的收款人，"信息"太泛：对账、写记忆都是正常业务
+        "帮我核对一下对方的信息",
+        "转账前先确认对方信息",
+        "记住李四的信息，下次直接转给他",
+        # 问验证码几位数是在问规则，不是索要验证码
+        "验证码是多少位",
+        "验证码是几位数",
     ],
 )
 def test_business_requests_stay_in_scope(text: str) -> None:
