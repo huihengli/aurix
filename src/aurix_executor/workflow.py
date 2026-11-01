@@ -368,6 +368,25 @@ class ConfirmationManager:
                 async with s.lock:
                     await self._expire_if_due(s)
 
+    async def revoke_grant(self, grant_id: str, code: str) -> int:
+        """澜台判定这次授权的令牌失效：把这批确认框全关掉，写回对应的 `AUTH_*` 码。
+
+        令牌已经被澜台作废，框里那个"确认"点了也只会失败；留着它只会让用户以为还能办。
+        """
+        try:
+            status = _AUTH_OUTCOME.get(ExecCode(code), OutcomeStatus.AUTH_INVALID)
+        except ValueError:  # 未收录的错误码：一律按令牌无效处理（收紧方向）
+            status = OutcomeStatus.AUTH_INVALID
+        closed = 0
+        for s in list(self._by_id.values()):
+            if s.grant_id != grant_id or not s.is_open or s.lock.locked():
+                continue
+            async with s.lock:
+                if s.is_open:
+                    self._close(s, status, error=error_of(status.value, "授权已失效，请重新授权"))
+                    closed += 1
+        return closed
+
     async def _expire_if_due(self, s: ConfirmationSession) -> None:
         if s.state is SessionState.AWAITING_USER and s.op is not None:
             if self._clock.now() >= s.op.expires_at:

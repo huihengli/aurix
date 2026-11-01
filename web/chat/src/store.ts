@@ -3,6 +3,7 @@ import { create } from "zustand";
 import {
   api,
   ApiError,
+  authLost,
   type Anchor,
   type Conversation,
   type HistoryTurn,
@@ -379,9 +380,12 @@ export const useChat = create<State>((set, get) => ({
       set({ status, statusAt: Date.now(), statusError: false });
       // 刚刚变成"已授权"：不管 iframe 那边有没有报消息，都算授权完成（授权弹窗据此收起）
       if (!(was?.authorized ?? false) && status.authorized) set({ authorizeFinished: Date.now() });
-      // 之前已授权、现在不是了：多半是运行时重启后内存里的令牌丢了（执行器的授权记录还在，
-      // 但它从不保存 Agent 令牌，没法替你重送）。直接说清楚下一步该做什么
+      // 之前已授权、现在不是了。两种原因要说清楚，因为它们下一步做的事不同：
+      // - 澜台判定授权失效（撤销 / 过期 / 无效）：得去澜台重新签发，旧令牌再也用不了；
+      // - 运行时重启过、内存里的令牌丢了（执行器的授权记录还在，但它从不保存 Agent 令牌，
+      //   没法替你重送）：重新粘贴同一组令牌即可，授权编号不用改。
       if ((was?.authorized ?? false) && !status.authorized) {
+        const lost = authLost(status);
         set((st) => ({
           messages: [
             ...st.messages,
@@ -389,7 +393,15 @@ export const useChat = create<State>((set, get) => ({
               id: uid(),
               role: "system",
               kind: "auth",
-              text: "运行时重启过，内存里的令牌已经丢失（执行器那边仍显示有授权）。请重新打开授权接入弹窗，粘贴同一组令牌；授权编号不用改。",
+              text: lost
+                ? `澜台已经判定这次授权失效（${
+                    status.auth_state === "revoked"
+                      ? "授权被撤销"
+                      : status.auth_state === "expired"
+                        ? "令牌已过期"
+                        : "令牌无效"
+                  }）：内存里的旧令牌再也用不了。请在澜台重新签发授权，再点顶栏的「授权已失效」把两枚新令牌粘贴进授权接入页。`
+                : "运行时重启过，内存里的令牌已经丢失（执行器那边仍显示有授权）。请重新打开授权接入弹窗，粘贴同一组令牌；授权编号不用改。",
             },
           ],
         }));

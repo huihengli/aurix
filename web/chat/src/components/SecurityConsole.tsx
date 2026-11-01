@@ -7,6 +7,7 @@ import { bankClock, duration, shortHash } from "@shared/format";
 import { spring } from "@shared/motion";
 import { isTier, TierChip } from "@shared/Tier";
 import type { Anchor } from "../api";
+import { authLost } from "../api";
 import { bankNow, useChat } from "../store";
 import { NODE_STATUS, PLAN_STATUS, REQUIRED_LABEL, toolLabel } from "../tools";
 import { useNow } from "../useNow";
@@ -66,8 +67,25 @@ export function SecurityConsole() {
             <Section title="授权与会话">
               <dl className="space-y-1.5 text-[12px]">
                 <Row k="授权状态">
-                  {status?.authorized ? <span className="text-green">有效</span> : <span className="text-yellow">未授权</span>}
+                  {status?.authorized ? (
+                    <span className="text-green">有效</span>
+                  ) : authLost(status) ? (
+                    <span className="font-medium text-red">已失效 · 去接入</span>
+                  ) : (
+                    <span className="text-yellow">未授权</span>
+                  )}
                 </Row>
+                {/* 探活发现失效时把澜台的错误码写出来：撤销、过期、无效的下一步不一样 */}
+                {status?.auth_error && (
+                  <Row k="失效原因">
+                    <span className="font-mono text-red">{status.auth_error}</span>
+                  </Row>
+                )}
+                {status?.auth_checked_at && (
+                  <Row k="最近核对">
+                    <span className="font-mono">{bankClock(status.auth_checked_at)}</span>
+                  </Row>
+                )}
                 {status?.grant_id && <Row k="授权编号"><span className="font-mono">{status.grant_id}</span></Row>}
                 {status?.expires_at && <Row k="到期（银行时间）"><span className="font-mono">{bankClock(status.expires_at)}</span></Row>}
                 {left != null && left > 0 && <Row k="剩余"><span className="font-mono">{duration(left)}</span></Row>}

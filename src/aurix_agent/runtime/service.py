@@ -73,6 +73,7 @@ class AgentRuntime:
         data_dir: str | Path | None = None,
         explain: bool = True,
         screener: Screener | None = None,
+        on_auth_invalid: Callable[[str], None] | None = None,
     ) -> None:
         self.settings = settings
         self.clock = clock
@@ -81,6 +82,8 @@ class AgentRuntime:
         self._llm_factory = llm_factory or (lambda: create_llm_client(settings))
         self._bank_transport = bank_transport
         self.explain = explain
+        # 银行回 AUTH_* 时叫醒授权探活（见 runtime.auth_probe）：作废授权只由探活判定
+        self.on_auth_invalid = on_auth_invalid
         self.screener = screener if screener is not None else _screener_from(settings)
         root = Path(data_dir if data_dir is not None else settings.data_dir)
         root.mkdir(parents=True, exist_ok=True)
@@ -252,6 +255,7 @@ class AgentRuntime:
             grant_id=self._current_grant,
             memory=self.memory,
             triggers=self.triggers,
+            on_auth_invalid=self.on_auth_invalid,
         )
 
     def _current_grant(self) -> str | None:

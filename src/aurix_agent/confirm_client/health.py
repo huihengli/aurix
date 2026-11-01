@@ -93,8 +93,9 @@ class ExecutorHealth:
             return
         self._failures = 0
         self._last_ok = self._monotonic()
-        # 执行器重启后内存里的绑定就没了：它认不出这枚通道密钥，只能由用户重新接入
-        self._linked = data.get("link") != "unknown"
+        # 执行器重启后内存里的绑定就没了（`unknown`）；它自己也可能已经发现这枚令牌被澜台
+        # 判为失效（`invalid`）或绑定到期（`expired`）。三种都不再是"链路还通"。
+        self._linked = str(data.get("link") or "ok") == "ok"
 
     async def run(self) -> None:
         """探活循环，由 lifespan 创建并在关闭时取消。"""

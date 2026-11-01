@@ -57,6 +57,7 @@ class FakeLantai:
     drop_response: dict[str, int] = field(default_factory=dict)  # 处理后丢掉响应（网络中断）
     fail_before: dict[str, int] = field(default_factory=dict)  # 处理前就连接失败
     auth_error: str | None = None  # 让 /api/exec 返回 AUTH_*
+    agent_auth_error: str | None = None  # 让 /api/v1 的令牌核验返回 AUTH_*（用户撤销授权）
     token_expires_at: datetime | None = None
     token_issued_at: datetime | None = None  # 默认取创建时的银行时间
     exec_identity_override: dict[str, Any] = field(default_factory=dict)  # 篡改 /api/exec/me
@@ -168,6 +169,8 @@ class FakeLantai:
         if path == "/api/v1/me":
             if token != AGENT_TOKEN:
                 return _fail(401, "AUTH_INVALID", "令牌无效")
+            if self.agent_auth_error:
+                return _fail(401, self.agent_auth_error, "授权已失效")
             return _ok(
                 {
                     "user_id": USER_ID,

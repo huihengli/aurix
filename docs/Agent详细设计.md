@@ -470,13 +470,14 @@ Watcher { id, type: aa_collect | txn_alert | op_status | reservation_shortfall .
 
 | 场景 | 处理 |
 |---|---|
-| 令牌过期/撤销 | 暂停计划，提示重新授权；恢复后计划从 checkpoint 继续，过期的操作重新 prepare（视为用户再次确认继续） |
+| 令牌过期/撤销 | 暂停计划，提示重新授权；恢复后计划从 checkpoint 继续，过期的操作重新 prepare（视为用户再次确认继续）。**授权探活**（`runtime/auth_probe.py`，每 `AUTH_PROBE_SECONDS` 调一次 `GET /api/v1/me`）发现失效就作废本次授权，`GET /status` 报 `auth_state` / `auth_error`，聊天页顶栏换成"授权已失效 · 去接入"并给出重新接入入口——不必重启服务；对话里撞到 `AUTH_*` 只叫醒探活立刻核对，不自己作废（一次业务调用的 401 不足以判定整枚令牌失效） |
+| 执行器不可用 | 计划挂起，引导用户到澜台银行网页 / App 的「确认中心」自己确认（不给 `confirm_url` 裸链接：那个地址直接打开时没有澜台登录态），通过事件同步结果；运行时同时探活，`GET /status` 报 `executor_online` / `executor_linked`，聊天页不再显示"已授权" |
+| 执行器发现令牌失效 | 执行器自己每 `EXECUTOR_BANK_PROBE_SECONDS` 调一次 `GET /api/exec/me`：失效就作废绑定、关掉这次授权下的确认框（`ConfirmationManager.revoke_grant`），`GET /health` 的 `link` 变成 `invalid`，运行时的 `executor_linked` 随之变假 |
 | 大模型调用失败/超时 | 重试 1 次 → 降级：只读问题用模板回答（比如直接列出余额），写请求提示稍后再试；**绝不在没有大模型的情况下猜测意图执行写操作** |
 | 大模型输出为空或被截断 | 短回复被 `max_tokens` 截断（`stop_reason` 为 `max_tokens`）时不当作答复：按 4 倍预算（封顶 8192）重试 1 次；仍为空或仍被截断就换成固定文案（`EMPTY_REPLY_TEXT`，`kind=error`）。`reply` / `ask_user` 交回空正文同样算空回复。**空字符串永不作为回复发给用户**（实测 kimi-k3 把预算全花在推理上，整轮回复成了空气泡，审计 `trc_57d7af57d93ce9bf`） |
 | 大模型输出无法解析 | 重新生成最多 2 次 → 转为澄清 |
 | 限频 | 按 `retry_after_seconds` 退避；手机号解析超限时改为请用户提供收款人账号 |
 | 后端 5xx | 只读接口退避重试 2 次；prepare 用同一个幂等键重试 |
-| 执行器不可用 | 计划挂起，引导用户到澜台银行网页 / App 的「确认中心」自己确认（不给 `confirm_url` 裸链接：那个地址直接打开时没有澜台登录态），通过事件同步结果；运行时同时探活，`GET /status` 报 `executor_online` / `executor_linked`，聊天页不再显示"已授权" |
 | 会话锁定 | 见 §12.1 |
 
 ### 12.1 会话锁定与人工接管（用户级）

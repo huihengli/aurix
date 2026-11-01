@@ -71,6 +71,7 @@ class AuditEvent(StrEnum):
     NOTICE = "notice"  # 主动消息（提醒、异常、缺口）
     BREAKER = "breaker"
     RETRY_BAN = "retry_ban"
+    AUTH = "auth"  # 授权状态：业务接口回了 AUTH_*、授权探活确认已失效或被撤销
     HANDOFF = "handoff"
     REPLY = "reply"
 

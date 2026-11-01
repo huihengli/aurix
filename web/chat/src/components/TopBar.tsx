@@ -1,6 +1,7 @@
 // 顶栏：品牌、银行时间、可信徽章、会话与主操作。信息降噪，把状态做成一眼可读的徽章。
 import { AURIX_LOGO_URL } from "@shared/logo";
 import { bankClock, duration } from "@shared/format";
+import { authLost } from "../api";
 import { bankNow, useChat } from "../store";
 import { useNow } from "../useNow";
 
@@ -137,13 +138,23 @@ export function TopBar() {
       ) : status && !status.executor_online ? (
         // 执行器进程不在了：运行时内存里的令牌还在，但确认框弹不出来，不能说"已授权"
         <TrustBadge state="danger" label="执行器未运行" />
+      ) : status && authLost(status) ? (
+        // 澜台判定这次授权失效（撤销 / 过期 / 无效）：内存里的令牌再好也没用了，只能重新接入。
+        // 这里的入口是必须的——没有它，用户只能重启运行时才能重新粘贴令牌（缺口 #16）
+        <TrustBadge
+          state="danger"
+          label="授权已失效 · 去接入"
+          onClick={() => openConfirmModal("authorize")}
+        />
       ) : status?.authorized && !status.executor_linked ? (
-        // 执行器重启过，这次授权接入的通道它已经不认了：重新粘贴同一组令牌即可
+        // 执行器重启过，这次授权接入的通道它已经不认了（或它自己已发现令牌失效）：重新粘贴令牌即可
         <TrustBadge state="danger" label="需重新接入" onClick={() => openConfirmModal("authorize")} />
       ) : status?.authorized ? (
+        // 已授权也能点开授权接入页：换一枚令牌不该只有"失效之后"才做得到
         <TrustBadge
           state="ok"
           label={left != null && left > 0 ? `已授权 · 剩余 ${duration(left)}` : "已授权"}
+          onClick={() => openConfirmModal("authorize")}
         />
       ) : (
         <TrustBadge state="warn" label="未授权 · 去接入" onClick={() => openConfirmModal("authorize")} />

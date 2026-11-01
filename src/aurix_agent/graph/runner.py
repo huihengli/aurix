@@ -137,8 +137,11 @@ class PlanExecutor:
         witness: AuditWitness | None = None,
         checkpoint: Callable[[], None] | None = None,
         on_locked: Callable[[str], Awaitable[None]] | None = None,
+        on_auth_invalid: Callable[[str], None] | None = None,
     ) -> None:
         self.on_locked = on_locked  # 熔断升到会话锁定时由会话层处理（执行器锁定 + 用户级锁定）
+        # 银行说这枚令牌失效了：交给会话层叫醒授权探活（探活才是有权作废授权的地方）
+        self.on_auth_invalid = on_auth_invalid
         self.state = state
         self.bank = bank
         self.confirm = confirm
@@ -175,6 +178,7 @@ class PlanExecutor:
         except BankError as e:
             if not e.is_auth_error:
                 raise
+            self._auth_invalid(e.code)
             self._suspend(run, SuspendReason.AUTH)
         finally:
             self._executing.discard(run.plan_id)
@@ -399,6 +403,16 @@ class PlanExecutor:
         run.status = PlanStatus.SUSPENDED
         run.suspend_reason = reason
         self._checkpoint()
+
+    def _auth_invalid(self, code: str) -> None:
+        """澜台在业务接口上回了 `AUTH_*`：告诉会话层。
+
+        这里**不**直接作废授权：一次业务调用的 401 也可能只是那个接口自己的问题。
+        真正有资格判定"这次授权还在不在"的是澜台的 `GET /api/v1/me`，由授权探活核对
+        （`runtime.auth_probe`）——所以这里只叫醒它，立刻探一次，不等下一个周期。
+        """
+        if self.on_auth_invalid is not None:
+            self.on_auth_invalid(code)
 
     def _opened(self, run: PlanRun, kind: str, cid: str) -> None:
         run.open_confirmation = (kind, cid)
@@ -677,6 +691,7 @@ class PlanExecutor:
         elif st in _AUTH:
             nr.status = NodeStatus.SUSPENDED
             nr.message = "银行授权失效"
+            self._auth_invalid(outcome.error.code if outcome.error else "AUTH_INVALID")
             self._suspend(run, SuspendReason.AUTH)
         else:
             self._fail(
@@ -744,6 +759,7 @@ class PlanExecutor:
         if e.is_auth_error:
             nr.status = NodeStatus.SUSPENDED
             nr.message = "银行授权失效"
+            self._auth_invalid(e.code)
             self._suspend(run, SuspendReason.AUTH)
             return
         self._fail(nr, e.code, e.message)
