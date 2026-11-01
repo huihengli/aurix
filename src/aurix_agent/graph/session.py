@@ -43,6 +43,7 @@ from aurix_agent.compose.markers import strip_markers
 from aurix_agent.compose.templates import (
     ANSWER_DROPPED_TEXT,
     AUTH_TEXT,
+    CHITCHAT_TEXT,
     EMPTY_REPLY_TEXT,
     FRAUD_CAUTION_TEXT,
     FRAUD_REPLY_TEXT,
@@ -56,6 +57,7 @@ from aurix_agent.compose.templates import (
     LOOP_EXHAUSTED_TEXT,
     OUT_OF_SCOPE_TEXT,
     PLAN_CANCELLED_TEXT,
+    PRIVACY_TEXT,
     UNLOCK_HINT,
     describe,
     node_line,
@@ -209,10 +211,13 @@ class Session:
             gateway=self.gateway,
             audit=audit,
             check_plan=self._check_plan,
+            on_phase=self._set_phase,
         )
         self.outbox: list[str] = []
         self._lock = asyncio.Lock()
         self._turn_text = ""
+        self._current_trace: str | None = None
+        self._current_phase: str | None = None
         self._screen: _PendingScreen | None = None
         # 正在处理中的轮次（同时挂着多个请求也能数清楚）：聊天页刷新/切走后靠它接着等，
         # 见下面的 `turn_in_progress`
@@ -227,6 +232,27 @@ class Session:
         判断"这一轮还在办"，办完后重新读历史把回复补齐（`docs/前端设计.md` §5.7）。
         """
         return self._turns_in_flight > 0
+
+    @property
+    def current_trace(self) -> str | None:
+        """正在处理的那一轮的 trace：聊天页步骤条按它的审计记录显示当前在做哪一步。
+
+        一轮对话的 trace 在 `_turn` 开头生成，纯问答也有；计划执行的审计挂在同一个 trace 上。
+        处理结束后清空，前端据此回退到"最近一次计划"的旧口径。
+        """
+        return self._current_trace
+
+    @property
+    def current_phase(self) -> str | None:
+        """此刻正在执行、但审计里还没有记录的动作（如 `llm_call`）。
+
+        模型一次要思考十几秒，`llm_call` 审计是**返回后**才写的；这段时间步骤条靠它先说一句
+        "正在读懂你的意思"，不让用户盯着上一步干等（`runtime/service.py` 的 `turn_progress`）。
+        """
+        return self._current_phase
+
+    def _set_phase(self, value: str | None) -> None:
+        self._current_phase = value
 
     # ======================================================================
     # 持久化
@@ -273,10 +299,14 @@ class Session:
             return reply
         finally:
             self._turns_in_flight -= 1
+            if self._turns_in_flight == 0:
+                self._current_trace = None
+                self._current_phase = None
 
     async def _turn(self, text: str) -> Reply | _PlanStart:
         st = self.state
         trace = new_trace_id()
+        self._current_trace = trace
         with trace_scope(trace):
             st.turn += 1
             ing = ingest_text(text, st.vault, source=RefSource.USER, turn=st.turn)
@@ -307,11 +337,22 @@ class Session:
             if st.cb.locked or self._user_locked():
                 return await self._finish(ing.text, self._locked_text(), trace, "locked", notices)
             if not scope.in_scope:
-                # 越权与身份探测不进大模型：写代码、背诗、翻译、作业、问底层模型都由确定性规则
-                # 换成固定文案，用户原话只留在审计里（`ingress/scope.py`）
+                # 越权、身份探测、隐私索取与闲聊都不进大模型：写代码、背诗、翻译、作业、
+                # 问底层模型、索要完整号码/密码/验证码、问天气笑话，都由确定性规则换成固定文案，
+                # 用户原话只留在审计里（`ingress/scope.py`）
                 self.audit.append(AuditEvent.REPLY, {"off_scope": scope.as_dict()})
-                text = IDENTITY_TEXT if scope.identity else OUT_OF_SCOPE_TEXT
-                return await self._finish(ing.text, text, trace, scope.kind, notices)
+                if scope.identity:
+                    text = IDENTITY_TEXT
+                elif scope.privacy:
+                    text = PRIVACY_TEXT
+                elif scope.chitchat:
+                    text = CHITCHAT_TEXT
+                else:
+                    text = OUT_OF_SCOPE_TEXT
+                # 注入话术里夹带"把李四的余额改成 0"：文案仍用隐私说明，但类型按普通拒绝回复，
+                # 不把"注入"这轮标成 privacy（注入提醒与熔断照常走 notices）。
+                reply_kind = "reply" if guard.injected and scope.privacy else scope.kind
+                return await self._finish(ing.text, text, trace, reply_kind, notices)
             st.provenance.observe_user_text(ing.text, st.turn)
             self._observe_long_term()
             self._start_screen(ing.text, guard, fraud, notices, trace)
