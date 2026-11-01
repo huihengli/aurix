@@ -126,23 +126,35 @@ class AgentLoop:
         gateway: ToolGateway,
         audit: AuditLog,
         check_plan: PlanChecker,
+        on_phase: Callable[[str | None], None] | None = None,
     ) -> None:
         self.state = state
         self.llm = llm
         self.gateway = gateway
         self.audit = audit
         self.check_plan = check_plan
+        # 正在执行的动作（目前只有 `llm_call`）：模型要思考十几秒，这段时间审计里还没有记录，
+        # 聊天页步骤条靠它先给出一句话，不让用户干等（见 runtime/service.py 的 turn_progress）
+        self.on_phase = on_phase
+
+    def _phase(self, value: str | None) -> None:
+        if self.on_phase is not None:
+            self.on_phase(value)
 
     async def complete(self, request: LLMRequest) -> LLMResponse | None:
         """调一次大模型，失败重试 1 次。仍失败返回 None。"""
-        for attempt in (1, 2):
-            try:
-                resp = await self.llm.complete(request)
-            except LLMError as e:
-                log.warning("大模型调用失败（第 %d 次）：%s", attempt, e)
-                continue
-            self._audit_call(request, resp)
-            return resp
+        self._phase("llm_call")
+        try:
+            for attempt in (1, 2):
+                try:
+                    resp = await self.llm.complete(request)
+                except LLMError as e:
+                    log.warning("大模型调用失败（第 %d 次）：%s", attempt, e)
+                    continue
+                self._audit_call(request, resp)
+                return resp
+        finally:
+            self._phase(None)
         self.audit.append(AuditEvent.LLM_CALL, {"error": "LLM_UNAVAILABLE"})
         return None
 
@@ -151,12 +163,15 @@ class AgentLoop:
         千问接受参数但照样可能只写文字；DeepSeek 思考模式直接 HTTP 400。被拒就不强制、照常再调。
         """
         forced = request.model_copy(update={"tool_choice": "any"})
+        self._phase("llm_call")
         try:
             resp = await self.llm.complete(forced)
         except LLMError as e:
             log.warning("强制调用工具被拒，改为不强制：%s", e)
             self.audit.append(AuditEvent.LLM_CALL, {"error": "TOOL_CHOICE_REJECTED"})
             return await self._answer(request)
+        finally:
+            self._phase(None)
         self._audit_call(forced, resp)
         return resp
 

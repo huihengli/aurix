@@ -8,6 +8,7 @@ from pathlib import Path
 import httpx
 from pydantic import SecretStr
 
+from aurix_agent.llm.client import LLMRequest, LLMResponse
 from aurix_agent.llm.fake import FakeLLM
 from aurix_agent.runtime.app import create_app
 from aurix_agent.runtime.credentials import AgentIdentity
@@ -17,10 +18,24 @@ from fake_lantai import AGENT_TOKEN, GRANT_ID, USER_ID
 from fake_lantai_v1 import FakeLantaiV1
 
 
+class GateLLM:
+    """可以挂住一次调用的假模型：用来观察"大模型还没返回"时聊天页拿到的进度。"""
+
+    def __init__(self, inner: FakeLLM) -> None:
+        self.inner = inner
+        self.gate: asyncio.Event | None = None
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        gate, self.gate = self.gate, None  # 只挂住一次，后面的调用照常返回
+        if gate is not None:
+            await gate.wait()
+        return await self.inner.complete(request)
+
+
 async def test_chat_endpoint_end_to_end(tmp_path: Path) -> None:
     async with harness(bank_factory=FakeLantaiV1) as h:
         assert h.exec_transport is not None
-        llm = FakeLLM(
+        script = FakeLLM(
             [
                 FakeLLM.call("get_balance", account_id="acc_001"),
                 FakeLLM.call("reply", text="活期账户可用余额 50800.00 元。"),
@@ -39,8 +54,10 @@ async def test_chat_endpoint_end_to_end(tmp_path: Path) -> None:
                         }
                     ],
                 ),
+                FakeLLM.call("reply", text="好的，我记下了。"),
             ]
         )
+        llm = GateLLM(script)
         app = create_app(
             RuntimeSettings(  # type: ignore[call-arg]
                 _env_file=None,
@@ -122,6 +139,31 @@ async def test_chat_endpoint_end_to_end(tmp_path: Path) -> None:
             assert anchor["checkpoint_hash"] and anchor["runtime_size"] >= len(trace)
             assert (await rt.get("/sessions/s1/outbox")).json() == {"messages": []}
             assert (tmp_path / "audit.jsonl").exists()
+
+            # 纯问答轮没有计划：进度必须来自**这一轮**自己的审计，而不是上一轮的"已回复"。
+            # 挂住大模型调用，停在"已经写进审计、还没拿到回复"的那一刻取一次状态。
+            gate = asyncio.Event()
+            llm.gate = gate
+            slow = asyncio.create_task(
+                rt.post("/chat", json={"session_id": "s2", "text": "今天账户有什么变化"})
+            )
+            steps: list[dict[str, object]] = []
+            for _ in range(100):
+                state = (await rt.get("/sessions/s2/state")).json()
+                steps = state.get("progress") or []
+                if state["turn_in_progress"] and steps:
+                    break
+                await asyncio.sleep(0.02)
+            assert steps, "大模型还没返回时也要有进度"
+            events = [s["event"] for s in steps]
+            assert events[0] == "user_message" and "ingress" in events
+            assert "reply" not in events  # 不是上一轮结尾那条
+            # 模型还在思考（审计里还没写下 llm_call）：这时步骤条也得说出"正在理解"
+            assert events[-1] == "llm_call"
+            assert "正在读懂你的意思" in str(steps[-1]["detail"])
+            assert "acc_001" not in str(steps) and "lt_a_" not in str(steps)
+            gate.set()
+            assert "好的" in (await slow).json()["reply"]
 
             # 本机入口防护：非 JSON 写请求、错误的会话编号
             r = await rt.post("/chat", content="hi", headers={"content-type": "text/plain"})

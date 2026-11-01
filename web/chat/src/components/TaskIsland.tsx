@@ -4,6 +4,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { duration } from "@shared/format";
 import { enter, spring } from "@shared/motion";
 import { useChat } from "../store";
+import { currentStep, stepText } from "../steps";
 import { useNow } from "../useNow";
 
 type IslandTone = {
@@ -23,13 +24,17 @@ export function TaskIsland() {
   const working = !!pending && !pending.awaiting;
   const show = awaiting || working || locked;
 
+  // 副标题跟随步骤条：让用户一眼看到"现在具体在干什么"，不再是一句固定的"校验中"
+  const step = currentStep(pending?.progress);
+  const workingSub = step ? stepText(step) : "正在读懂你的意思";
+
   let tone: IslandTone = {
     bar: "before:bg-brand",
     chip: "bg-brand-soft text-brand-ink",
     icon: "bg-brand/15 text-brand",
   };
   let title = "正在处理";
-  let sub = "理解与规划 · 校验中，请稍候";
+  let sub = workingSub;
 
   if (awaiting) {
     tone = {

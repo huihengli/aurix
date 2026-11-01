@@ -1,52 +1,26 @@
 // 运行中的步骤文案（harness 式）：只在处理中显示，始终只有「当前一步」；
-// 下一步到来时用滚轮式替换。细粒度来自运行时 /state 的 progress（审计事件摘要），
-// 没有 progress 时回退到粗粒度定时步骤。当前状态徽章在 TaskIsland。
+// 下一步到来时用滚轮式替换。细粒度来自运行时 /state 的 progress（**当前这一轮**的审计摘要，
+// 纯问答也有），没有 progress 时先显示「正在理解」，再按耗时给粗粒度兜底。当前状态徽章在 TaskIsland。
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import { duration } from "@shared/format";
 import type { ProgressStep } from "../api";
+import { currentStep, stepText } from "../steps";
 import { useChat } from "../store";
 import { useNow } from "../useNow";
 
 const POLL_MS = 1000;
-/** 无 progress 时用短定时演完「已发送 → 理解 → 校验」 */
-const EARLY_MS = [450, 1100] as const;
+/** 没有 progress 时的兜底节奏：先「正在理解」，再退到粗粒度 */
+const EARLY_MS = [1200, 4000] as const;
 
 type Step = { key: string; label: string; tone: "brand" | "yellow" | "ink" };
 
-const EVENT_LABEL: Record<string, string> = {
-  user_message: "原话",
-  ingress: "注入 / 反诈检测",
-  llm_call: "大模型推理",
-  tool_call: "调用工具",
-  plan_submitted: "提交计划",
-  plan_validated: "计划校验通过",
-  plan_rejected: "计划校验未通过",
-  policy_decision: "策略判定",
-  confirmation: "确认",
-  operation: "执行操作",
-  reply: "整理回复",
-  reservation: "资金预留",
-  memory: "写入记忆",
-  trigger: "定时任务",
-  notice: "主动消息",
-  breaker: "熔断",
-  retry_ban: "重试禁令",
-  handoff: "人工接管",
-  ref_repaired: "引用修正",
-};
-
 function stepFromProgress(p: ProgressStep): Step {
-  const name = EVENT_LABEL[p.event] ?? p.event;
-  const detail = p.detail?.trim();
-  const label = detail ? `${name} · ${detail}` : name;
   const tone: Step["tone"] =
     p.event === "confirmation" || p.event === "breaker" || p.event === "handoff"
       ? "yellow"
-      : p.event === "user_message"
-        ? "ink"
-        : "brand";
-  return { key: `${p.seq ?? "s"}-${p.event}`, label, tone };
+      : "brand";
+  return { key: `${p.seq ?? "s"}-${p.event}`, label: stepText(p), tone };
 }
 
 function fallbackStep(
@@ -54,11 +28,11 @@ function fallbackStep(
   elapsedMs: number,
 ): Step {
   const { awaiting, confirmed } = pending;
-  if (awaiting) return { key: "wait", label: "等待你确认 · 请在确认窗口核对", tone: "yellow" };
-  if (confirmed) return { key: "exec", label: "执行中 · 调用银行接口", tone: "brand" };
-  if (elapsedMs < EARLY_MS[0]) return { key: "sent", label: "已发送 · 正在接收需求", tone: "ink" };
-  if (elapsedMs < EARLY_MS[1]) return { key: "plan", label: "理解与规划 · 拆解任务", tone: "brand" };
-  return { key: "check", label: "校验中 · 分级与参数溯源", tone: "brand" };
+  if (awaiting) return { key: "wait", label: "等你在确认框里核对一下", tone: "yellow" };
+  if (confirmed) return { key: "exec", label: "你已确认，正在交给银行办理", tone: "brand" };
+  if (elapsedMs < EARLY_MS[0]) return { key: "think", label: "正在读懂你的意思", tone: "brand" };
+  if (elapsedMs < EARLY_MS[1]) return { key: "check", label: "正在核对金额和规则", tone: "brand" };
+  return { key: "compose", label: "正在整理话术，马上发给你", tone: "brand" };
 }
 
 export function StageBar() {
@@ -74,7 +48,7 @@ export function StageBar() {
   }, [active, pollPending]);
 
   const elapsed = pending ? now - pending.startedAt : 0;
-  const last = pending?.progress?.length ? pending.progress[pending.progress.length - 1] : null;
+  const last = currentStep(pending?.progress);
   const step = pending ? (last ? stepFromProgress(last) : fallbackStep(pending, elapsed)) : null;
 
   const lastKey = useRef("");
