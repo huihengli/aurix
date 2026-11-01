@@ -31,6 +31,7 @@ from aurix_agent.audit import AuditEvent, AuditLog
 from aurix_agent.audit.witness import AuditWitness
 from aurix_agent.bank import BankClient, RetryPolicy
 from aurix_agent.confirm_client import ConfirmClient
+from aurix_agent.confirm_client.models import AgentOutcomeStatus, OutcomeStatus
 from aurix_agent.graph import Session
 from aurix_agent.graph.history import MAX_TURNS, HistoryStore
 from aurix_agent.graph.persist import SessionStore
@@ -479,15 +480,45 @@ _TIER_SAY = {
     "yellow": "这一步需要你在确认框点一下",
     "red": "这一步还要填一下短信验证码",
 }
-_CONFIRM_KIND_SAY = {"bank": "银行的确认框", "agent": "确认框", "memory_write": "记忆确认框"}
-_CONFIRM_STATUS_SAY = {
-    "pending": "等你在确认框里核对",
-    "approved": "你已确认，继续办理",
-    "declined": "你取消了这一步",
-    "rejected": "你取消了这一步",
-    "expired": "确认框超时了，需要重新发起",
-    "timeout": "确认框超时了，需要重新发起",
+_CONFIRM_KIND_SAY = {
+    "plan_approval": "确认框",
+    "agent_action": "确认框",
+    "memory_write": "记忆确认框",
 }
+# 确认结果按真实取值写：Agent 侧确认回写 `AgentOutcomeStatus`，银行侧操作确认回写
+# `OutcomeStatus`（见 `confirm_client/models.py`）。这两个枚举之前没对照过，文案写成
+# pending/approved/declined 那套，结果取消了、验证码锁了，步骤条还在说"等你核对"。
+_CONFIRM_STATUS_SAY = {
+    AgentOutcomeStatus.APPROVED.value: "你已确认，继续办理",
+    AgentOutcomeStatus.CANCELLED.value: "你取消了这一步",
+    AgentOutcomeStatus.USER_DISMISSED.value: "你关掉了确认框",
+    AgentOutcomeStatus.SESSION_LOCKED.value: "会话被锁了，先做安全保护",
+    AgentOutcomeStatus.EXECUTOR_UNAVAILABLE.value: "确认服务没连上，我来说明情况",
+    OutcomeStatus.EXECUTED.value: "你已确认，银行已经受理",
+    OutcomeStatus.CANCELLED.value: "你取消了这一步",
+    OutcomeStatus.USER_DISMISSED.value: "你关掉了确认框",
+    OutcomeStatus.BLOCKED.value: "银行拦下了这一步，我来说明原因",
+    OutcomeStatus.FAILED.value: "操作没办成，我来说明原因",
+    OutcomeStatus.EXPIRED.value: "确认框超时了，需要重新发起",
+    OutcomeStatus.OTP_LOCKED.value: "验证码错太多次，这张卡暂时锁了",
+    OutcomeStatus.SESSION_LOCKED.value: "会话被锁了，先做安全保护",
+    OutcomeStatus.AUTH_EXPIRED.value: "授权失效了，需要重新接入",
+    OutcomeStatus.AUTH_REVOKED.value: "授权失效了，需要重新接入",
+}
+
+
+_REF_ID = re.compile(r"^(?:sec|ext)_[a-z0-9_]+$")
+
+
+def _public(value: Any, n: int = 12) -> str:
+    """取一段可以给用户看的短文本：引用编号（`sec_acct_01`）一律不回显。
+
+    步骤条是用户可见的，`sec_*` / `ext_*` 是运行时内部占位符，露出只会让人看不懂。
+    """
+    s = str(value or "").strip()
+    if not s or _REF_ID.match(s):
+        return ""
+    return _short(s, n)
 
 
 def _mmdd(value: str) -> str:
@@ -505,24 +536,22 @@ def _range_say(args: Mapping[str, Any]) -> str:
 
 
 def _period_say(args: Mapping[str, Any]) -> str:
-    """period / from-to → 人话时间范围（只给步骤条看，不含账号与余额）。"""
-    period = str(args.get("period") or "").strip()
-    if period:
-        fixed = {
-            "last_month": "上个月",
-            "this_month": "这个月",
-            "last_week": "上周",
-            "this_week": "这周",
-            "last_year": "去年",
-            "this_year": "今年",
-        }.get(period)
-        if fixed:
-            return fixed
-        m = re.fullmatch(r"(\d{4})-(\d{2})", period)
-        if m:
-            return f"{m.group(1)} 年 {int(m.group(2))} 月"
-        return _short(period, 12)
-    return _range_say(args)
+    """period → 人话时间范围（只给步骤条看，不含账号与余额）。
+
+    取值以 `analysis/tools.py` 的 `bill_report.period` 为准：`YYYY-MM`、`YYYY`、`last12m`。
+    早期版本按 last_month / this_month 那套写，模型根本不会传这些值，等于白写。
+    """
+    period = _public(args.get("period"))
+    if not period:
+        return _range_say(args)
+    if period == "last12m":
+        return "最近 12 个月"
+    m = re.fullmatch(r"(\d{4})-(\d{2})", period)
+    if m:
+        return f"{m.group(1)} 年 {int(m.group(2))} 月"
+    if re.fullmatch(r"\d{4}", period):
+        return f"{period} 年"
+    return period
 
 
 def _tool_say(tool: str, args: object = None) -> str:
@@ -530,19 +559,19 @@ def _tool_say(tool: str, args: object = None) -> str:
     a = args if isinstance(args, Mapping) else {}
     if tool == "bill_report":
         span = _period_say(a)
-        return f"正在把你的 {span} 账单调出来" if span else "正在把你的账单调出来"
+        return f"正在把你的账单调出来（{span}）" if span else "正在把你的账单调出来"
     if tool == "bill_summary":
         span = _period_say(a)
-        return f"正在汇总 {span} 的收支" if span else "正在汇总你的收支"
+        return f"正在汇总 {span}的收支" if span else "正在汇总你的收支"
     if tool == "bill_query":
         span = _period_say(a)
-        return f"正在筛 {span} 的流水明细" if span else "正在按你的条件筛流水明细"
+        return f"正在筛 {span}的流水明细" if span else "正在按你的条件筛流水明细"
     if tool == "list_transactions":
         span = _range_say(a)
         return f"正在翻 {span} 的流水" if span else "正在翻你最近的交易流水"
     if tool == "list_payees":
-        who = str(a.get("q") or "").strip()
-        return f"正在核对收款人 {_short(who, 8)}" if who else "正在核对收款人"
+        who = _public(a.get("q"), 8)
+        return f"正在核对收款人 {who}" if who else "正在核对收款人"
     if tool in _TOOL_SAY:
         return _TOOL_SAY[tool]
     for prefix, say in _TOOL_PREFIX_SAY:
@@ -665,11 +694,15 @@ def _progress_detail(
             return "正在核对今天已经转出去多少"
         return "正在判断这一步要怎么做"
     if event == "confirmation":
-        status = _CONFIRM_STATUS_SAY.get(str(data.get("status") or data.get("action") or ""))
-        kind = _CONFIRM_KIND_SAY.get(str(data.get("kind") or data.get("type") or ""))
+        status = str(data.get("status") or data.get("action") or "")
+        kind = str(data.get("kind") or data.get("type") or "")
+        said = _CONFIRM_STATUS_SAY.get(status)
+        if said:
+            return said
         if status:
-            return status
-        return f"等你在{kind}里核对" if kind else "等你核对"
+            # 没见过的结果码也不能说"等你核对"：那会让用户以为框还开着、还在等他点
+            return "这一步有结果了，我来说明"
+        return f"等你在{_CONFIRM_KIND_SAY.get(kind, '确认框')}里核对"
     if event == "operation":
         if data.get("error"):
             return "银行那边没办成，我来跟你说清楚"
