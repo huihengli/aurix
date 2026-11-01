@@ -87,6 +87,11 @@ const StatusSchema = z.object({
   authorized: z.boolean(),
   grant_id: z.string().nullable(),
   expires_at: z.string().nullable(),
+  // 授权探活（运行时每三十秒用 Agent 令牌向澜台核对一次"这枚令牌还认不认"）：用户在澜台撤销
+  // 授权后内存里的令牌不会消失，只看 authorized 会一直显示"已授权"。下面这三个值都表示澜台已判定失效。
+  auth_state: z.enum(["ok", "unknown", "expired", "revoked", "invalid"]).default("unknown"),
+  auth_error: z.string().nullable().default(null),
+  auth_checked_at: z.string().nullable().default(null),
   // 确认执行器探活（运行时每几秒探一次）：进程在不在、它还认不认这次授权接入。
   // 缺省按"在"处理（旧运行时没有这两个字段）：顶栏不该因为拿不到字段就说执行器挂了
   executor_online: z.boolean().default(true),
@@ -95,6 +100,13 @@ const StatusSchema = z.object({
   vault_key_ephemeral: z.boolean().default(false),
 });
 export type Status = z.infer<typeof StatusSchema>;
+export type AuthState = Status["auth_state"];
+
+/** 澜台已经判定这次授权失效（撤销 / 过期 / 无效）：只能重新接入，不能靠"再试一次"。 */
+export function authLost(status: Pick<Status, "auth_state"> | null | undefined): boolean {
+  const s = status?.auth_state;
+  return s === "revoked" || s === "expired" || s === "invalid";
+}
 
 const UserOutboxSchema = z.object({
   messages: z.array(

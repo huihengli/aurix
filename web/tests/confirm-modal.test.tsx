@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, type Status } from "../chat/src/api";
 import { ConfirmModal } from "../chat/src/components/ConfirmModal";
+import { TopBar } from "../chat/src/components/TopBar";
 import { readConfirmMessage } from "../chat/src/iframeMessages";
 import { useChat } from "../chat/src/store";
 
@@ -13,6 +14,9 @@ const statusOf = (over: Partial<Status> = {}): Status => ({
   authorized: true,
   grant_id: "grt_x",
   expires_at: null,
+  auth_state: "ok",
+  auth_error: null,
+  auth_checked_at: null,
   executor_online: true,
   executor_linked: true,
   vault_key_ephemeral: false,
@@ -319,6 +323,28 @@ describe("确认结束后自动收起的两条独立信号", () => {
     expect(last && "text" in last ? last.text : "").toContain("运行时重启过");
     expect(useChat.getState().status?.authorized).toBe(false);
   });
+
+  it("澜台撤销授权时说的是「重新签发」，不是「重启过」（探活 #16）", async () => {
+    // 内存里的令牌还在，但澜台已经不认了：探活（GET /api/v1/me）把它揭出来
+    useChat.setState({ messages: [], status: statusOf() });
+    vi.spyOn(api, "status").mockResolvedValue(
+      statusOf({ authorized: false, grant_id: null, auth_state: "revoked", auth_error: "AUTH_REVOKED" }),
+    );
+    await useChat.getState().refreshStatus();
+    const last = useChat.getState().messages.at(-1);
+    const text = last && "text" in last ? last.text : "";
+    expect(text).toContain("授权被撤销");
+    expect(text).toContain("重新签发");
+    expect(text).not.toContain("运行时重启过");
+    expect(useChat.getState().status?.auth_state).toBe("revoked");
+  });
+
+  it("探活只是连不上澜台时（unknown）不算失效：仍显示已授权、不弹提示", async () => {
+    useChat.setState({ messages: [], status: statusOf({ auth_state: "unknown" }) });
+    vi.spyOn(api, "status").mockResolvedValue(statusOf({ auth_state: "unknown" }));
+    await useChat.getState().refreshStatus();
+    expect(useChat.getState().messages).toHaveLength(0);
+  });
   it("状态从未授权变成已授权也算授权完成（不依赖 iframe 消息）", async () => {
     useChat.setState({
       messages: [],
@@ -384,6 +410,26 @@ describe("确认结束后自动收起的两条独立信号", () => {
     vi.mocked(api.status).mockResolvedValue(statusOf());
     await useChat.getState().refreshStatus();
     expect(useChat.getState().relinkNotified).toBe(false);
+  });
+});
+
+describe("顶栏授权徽章", () => {
+  it("澜台判定授权失效时，徽章给出重新接入的入口（缺口 #16）", () => {
+    useChat.setState({
+      status: statusOf({ authorized: false, grant_id: null, auth_state: "revoked" }),
+      confirmModal: null,
+    });
+    const { getByText } = render(<TopBar />);
+    const badge = getByText("授权已失效 · 去接入");
+    fireEvent.click(badge);
+    expect(useChat.getState().confirmModal).toBe("authorize");
+  });
+
+  it("已授权时徽章也能打开授权接入页：换一枚令牌不必等它失效", () => {
+    useChat.setState({ status: statusOf(), confirmModal: null });
+    const { getByText } = render(<TopBar />);
+    fireEvent.click(getByText("已授权"));
+    expect(useChat.getState().confirmModal).toBe("authorize");
   });
 });
 
