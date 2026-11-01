@@ -879,6 +879,53 @@ def test_non_excluded_entity_in_the_same_clause_is_still_checked() -> None:
     assert [i.kind for i in issues] == ["misattributed_number"]
 
 
+def _today_total() -> Evidence:
+    """余额接口的统计字段（`today_transferred_out`）＋ 当日一笔流水。"""
+    ev = _ev(
+        {
+            "id": "acc_001",
+            "account_no_masked": "****1001",
+            "available": "50800.00",
+            "today_transferred_out": "305.00",
+        }
+    )
+    ev.add_data({"items": [{"counterparty": "李四", "amount": "5.00"}]})
+    ev.add_calc([Decimal("305.00"), Decimal("5.00")], [Decimal("300.00")])
+    return ev
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "今日累计转出：**305.00 元**（含刚才转给李四的 5.00 元）",
+        "今日累计转出 305.00 元（其中转给李四 5.00 元）",
+        "今日累计转出 305.00 元（包括转给李四的 5.00 元）",
+    ],
+)
+def test_parenthetical_component_does_not_own_the_total(reply: str) -> None:
+    """审计 trc_7b02ed45fc3d00f0：括号里说的是合计的组成部分，305.00 却被判成不属于李四，
+    整段本来正确的核对结果落到兜底文案。"""
+    assert check_reply(reply, _today_total(), success_allowed=False) == []
+
+
+def test_entity_before_the_parenthetical_is_still_checked() -> None:
+    """括号只让"括号里的对象"不认领外层金额：外层分句里写了对象，照常核对。"""
+    issues = check_reply(
+        "转给李四 305.00 元（含本次 5.00 元）", _today_total(), success_allowed=False
+    )
+    assert [i.kind for i in issues] == ["misattributed_number"]
+
+
+def test_number_inside_the_parenthetical_is_still_checked() -> None:
+    """括号里的数字照常溯源：给李四编一笔金额照样拦。"""
+    issues = check_reply(
+        "今日累计转出 305.00 元（含刚才转给李四的 99.00 元）",
+        _today_total(),
+        success_allowed=False,
+    )
+    assert [i.kind for i in issues] == ["unsourced_number"]
+
+
 @pytest.mark.parametrize(
     "reply",
     [
