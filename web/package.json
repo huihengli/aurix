@@ -1,7 +1,7 @@
 {
   "name": "aurix-web",
   "private": true,
-  "version": "0.1.0",
+  "version": "2.7.0",
   "type": "module",
   "scripts": {
     "watch:chat": "vite build --config vite.chat.config.ts --watch",
