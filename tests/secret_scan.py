@@ -5,6 +5,11 @@
 把它强行加进仓库，它就成了已追踪文件，照样会被扫到（`actions/checkout` 也会把它检出到
 CI 的工作区）。按路径写死的白名单做不到这一点。
 
+**每个文件都扫，不打折扣**：逐行流式读取，所以没有"文件太大就不扫"的上限；解码用
+`errors="replace"`，所以二进制文件与非 UTF-8 文件里的 ASCII 内容同样参与匹配（把密钥藏在
+一个二进制文件里不是绕过办法）；真读不了（权限、IO 错误）就报错，绝不当作"没问题"——
+把"没读到"当成"干净"是这个门禁最容易犯、也最致命的错。
+
 **假令牌只认精确值**：`tests/` 里成批写着故意用的假令牌，这些值逐条登记在 `FIXTURE_VALUES`。
 不按"名字里带 test/fake"之类的特征放过——测试环境的凭据同样能访问测试资源，`sk-test-…`
 这种写法并不能证明它安全，靠它放行等于给扫描器留了后门。
@@ -22,6 +27,7 @@ OpenAI 兼容 `sk-`、Bearer、PEM、AWS、JWT、密钥赋值），配上显式�
 
 from __future__ import annotations
 
+import io
 import re
 import subprocess
 import sys
@@ -123,8 +129,6 @@ FIXTURE_VALUES: frozenset[str] = frozenset(
     }
 )
 
-MAX_BYTES = 2_000_000
-
 
 @dataclass(frozen=True)
 class Finding:
@@ -146,16 +150,22 @@ def _is_fixture(value: str) -> bool:
     return value in FIXTURE_VALUES
 
 
-def scan_text(text: str, path: str = "<text>") -> list[Finding]:
+def scan_line(line: str, path: str, lineno: int) -> list[Finding]:
     findings: list[Finding] = []
     for rule in RULES:
-        for lineno, line in enumerate(text.splitlines(), start=1):
-            for match in rule.pattern.finditer(line):
-                # 有捕获组时只看组 1（信的值本身），否则看整段匹配
-                value = match.group(1) if rule.pattern.groups else match.group(0)
-                if _is_fixture(value):
-                    continue
-                findings.append(Finding(rule.name, path, lineno, mask(value)))
+        for match in rule.pattern.finditer(line):
+            # 有捕获组时只看组 1（信的值本身），否则看整段匹配
+            value = match.group(1) if rule.pattern.groups else match.group(0)
+            if _is_fixture(value):
+                continue
+            findings.append(Finding(rule.name, path, lineno, mask(value)))
+    return findings
+
+
+def scan_text(text: str, path: str = "<text>") -> list[Finding]:
+    findings: list[Finding] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        findings.extend(scan_line(line, path, lineno))
     return findings
 
 
@@ -189,20 +199,20 @@ def repo_files(root: Path = ROOT) -> list[str]:
     return sorted(name for name in data.decode("utf-8", "surrogateescape").split("\0") if name)
 
 
-def _read_text(path: Path) -> str | None:
-    """只返回能当文本读的内容；二进制、超大文件返回 None。"""
-    try:
-        if path.stat().st_size > MAX_BYTES:
-            return None
-        raw = path.read_bytes()
-    except OSError:
-        return None  # 已删除但仍在索引里的文件
-    if b"\x00" in raw:
-        return None
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
+def iter_lines(path: Path) -> Iterator[tuple[int, str]]:
+    """逐行产出（行号，行文本）：大文件不整块读进内存，也就没有"太大所以不扫"这回事。
+
+    解码用 `errors="replace"`：读不懂的字节变成替换字符，其中的 ASCII 部分照常参与匹配。
+    二进制文件一样扫——为了藏一个密钥顺手把文件二进制化，不该成为绕过门禁的办法。
+    带 BOM 的 UTF-16 按 UTF-16 读（编辑器"另存为"很容易得到这种文件，不认等于留一条绕过路）。
+    """
+    with path.open("rb") as fh:
+        head = fh.read(2)
+        fh.seek(0)
+        encoding = "utf-16" if head in (b"\xff\xfe", b"\xfe\xff") else "utf-8"
+        text = io.TextIOWrapper(fh, encoding=encoding, errors="replace")
+        for lineno, line in enumerate(text, start=1):
+            yield lineno, line.rstrip("\r\n")
 
 
 def iter_files(root: Path = ROOT) -> Iterator[tuple[str, Path]]:
@@ -213,10 +223,14 @@ def iter_files(root: Path = ROOT) -> Iterator[tuple[str, Path]]:
 def scan_repo(root: Path = ROOT) -> list[Finding]:
     findings: list[Finding] = []
     for rel, path in iter_files(root):
-        text = _read_text(path)
-        if text is None:
-            continue
-        findings.extend(scan_text(text, rel))
+        try:
+            for lineno, line in iter_lines(path):
+                findings.extend(scan_line(line, rel, lineno))
+        except FileNotFoundError:
+            continue  # 索引里有、工作树里已删除：没有内容可扫
+        except OSError as e:
+            # 读不了就是"不知道"，不能当成"没问题"：报错让人来看
+            raise RuntimeError(f"无法读取 {rel}：{e}") from e
     return findings
 
 

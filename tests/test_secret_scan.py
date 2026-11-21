@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -207,18 +208,66 @@ def test_tracked_files_are_scanned_even_if_now_ignored(tmp_path: Path) -> None:
     assert [f.path for f in scan_repo(tmp_path)] == ["old.env", "old.env"]
 
 
-def test_binary_and_non_utf8_files_are_skipped(tmp_path: Path) -> None:
+def test_large_files_are_scanned_to_the_end(tmp_path: Path) -> None:
+    """没有"文件太大就不扫"的上限：把密钥塞在大文件末尾同样要被抓到。"""
     make_repo(tmp_path)
-    (tmp_path / "bin.dat").write_bytes(b"\x00\x01sk-" + b"9f2c8b41ad7e6035c1d2a7")
-    (tmp_path / "gbk.txt").write_bytes("账号=lt_a_真实令牌占位".encode("gbk"))
+    padding = "p" * 3_000_000  # 远大于任何按大小跳过的阈值
+    (tmp_path / "big.txt").write_text(
+        f"{padding}\n{joined('LLM_API_KEY=sk-', '9f2c8b41ad7e6035c1d2a7')}\n", encoding="utf-8"
+    )
+    assert [f.line for f in scan_repo(tmp_path)] == [2, 2]
+
+
+def test_binary_files_are_still_scanned(tmp_path: Path) -> None:
+    """把文件二进制化不是绕过办法：里面的 ASCII 内容照样参与匹配。"""
+    make_repo(tmp_path)
+    (tmp_path / "bin.dat").write_bytes(
+        b"\x00\x01\x02" + joined("LLM_API_KEY=sk-", "9f2c8b41ad7e6035c1d2a7").encode() + b"\x00"
+    )
     (tmp_path / "ok.txt").write_text("nothing here", encoding="utf-8")
-    assert scan_repo(tmp_path) == []
+    # 行首有二进制字节，env_secret_assignment 的整行匹配不成立，但 sk- 形状照样命中
+    assert [f.path for f in scan_repo(tmp_path)] == ["bin.dat"]
 
 
-def test_oversized_files_are_skipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_non_utf8_files_do_not_crash_the_scan(tmp_path: Path) -> None:
+    """读不懂的字节替换掉继续扫，不中断、也不因此放过别的文件。"""
     make_repo(tmp_path)
-    monkeypatch.setattr(secret_scan, "MAX_BYTES", 8)
-    (tmp_path / "big.txt").write_text(joined("LLM_API_KEY=sk-", "9f2c8b41ad7e6035c1d2a7"))
+    (tmp_path / "gbk.txt").write_bytes("账号=真实号码占位".encode("gbk"))
+    (tmp_path / "leak.txt").write_text(joined("lt_a_", "Q3x9mT2vLp8ZkR4w"), encoding="utf-8")
+    assert [f.path for f in scan_repo(tmp_path)] == ["leak.txt"]
+
+
+def test_utf16_files_are_decoded_not_skipped(tmp_path: Path) -> None:
+    """另存成 UTF-16 也是绕不过去的：带 BOM 就按 UTF-16 读。"""
+    make_repo(tmp_path)
+    (tmp_path / "wide.txt").write_text(
+        joined("LLM_API_KEY=sk-", "9f2c8b41ad7e6035c1d2a7"), encoding="utf-16"
+    )
+    assert [f.path for f in scan_repo(tmp_path)] == ["wide.txt", "wide.txt"]
+
+
+def test_unreadable_file_is_an_error_not_a_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """读不了就是"不知道"：报错，不能因为没读到就当它干净。"""
+    make_repo(tmp_path)
+    (tmp_path / "locked.txt").write_text("x", encoding="utf-8")
+
+    def boom(path: Path) -> Iterator[tuple[int, str]]:
+        raise PermissionError("拒绝访问")
+
+    monkeypatch.setattr(secret_scan, "iter_lines", boom)
+    with pytest.raises(RuntimeError, match="无法读取"):
+        scan_repo(tmp_path)
+
+
+def test_file_deleted_from_the_worktree_is_skipped(tmp_path: Path) -> None:
+    """索引里还有、工作树里已删除的文件没有内容可扫，不该因此报错。"""
+    make_repo(tmp_path)
+    gone = tmp_path / "gone.txt"
+    gone.write_text("x", encoding="utf-8")
+    git(tmp_path, "add", "gone.txt")
+    gone.unlink()
     assert scan_repo(tmp_path) == []
 
 
