@@ -953,6 +953,65 @@ def test_dash_after_the_total_count_splits_like_a_colon() -> None:
     assert check_reply(reply, ev, success_allowed=False) == []
 
 
+def _october_bill() -> Evidence:
+    """trc_721dbf26df393e3f 的账单形状：按类别的小计与占比，以及各类别里的单笔流水。"""
+    return _ev(
+        {
+            "total": "22365.74",
+            "groups": [
+                {"category": "理财申购", "total": "10200.00", "count": 3, "share": "45.6"},
+                {"category": "转账", "total": "8285.15", "count": 52, "share": "37.0"},
+                {"category": "消费", "total": "3865.59", "count": 6, "share": "17.3"},
+            ],
+            "largest": [
+                {"merchant": "均衡混合基金 B", "amount": "10000.00", "date": "2026-10-11"},
+                {"counterparty": "李四", "amount": "1500.00", "date": "2026-10-18"},
+                {"merchant": "GLOBAL GIFTS LTD", "amount": "3200.00", "date": "2026-10-02"},
+            ],
+        }
+    )
+
+
+_OCTOBER_REPLY = (
+    "- 理财申购 10,200.00 元（3 笔，占 45.6%）——最大一笔是 10 月 11 日申购「均衡混合基金 B」"
+    "10,000 元\n"
+    "- 转账 8,285.15 元（52 笔，占 37.0%）——其中 10 月 18 日给李四转了三笔各 1,500 元\n"
+    "- 消费 3,865.59 元（6 笔，占 17.3%）——最大一笔是 10 月 2 日境外消费 GLOBAL GIFTS LTD "
+    "3,200 元"
+)
+
+
+def test_dash_after_share_splits_category_from_the_example() -> None:
+    """类别占比 + 破折号 + 举例的那一笔：占比不归举例里的对象（trc_721dbf26df393e3f）。"""
+    assert check_reply(_OCTOBER_REPLY, _october_bill(), success_allowed=False) == []
+
+
+def test_dash_after_calc_share_splits_category_from_the_example() -> None:
+    """同一段话改用 calc 算出的占比（重写那一稿）也放行。"""
+    ev = _october_bill()
+    for part, share in (("10200.00", "45.61"), ("8285.15", "37.04"), ("3865.59", "17.28")):
+        ev.add_calc([Decimal(part), Decimal("22365.74"), Decimal(100)], [Decimal(share)])
+    reply = (
+        _OCTOBER_REPLY.replace("占 45.6%", "约占 45.61%")
+        .replace("占 37.0%", "约占 37.04%")
+        .replace("占 17.3%", "约占 17.28%")
+    )
+    assert check_reply(reply, ev, success_allowed=False) == []
+
+
+@pytest.mark.parametrize(
+    ("reply", "wrong"),
+    [
+        # 破折号后面举例的那一笔金额写错了对象：照样拦
+        ("理财申购 10,200.00 元（3 笔）——其中给李四 10,000 元", "10,000"),
+        ("转账占 37.0%——给李四 3,200 元", "3,200"),
+    ],
+)
+def test_dash_split_still_checks_the_example_clause(reply: str, wrong: str) -> None:
+    issues = check_reply(reply, _october_bill(), success_allowed=False)
+    assert [(i.kind, i.text) for i in issues] == [("misattributed_number", wrong)]
+
+
 @pytest.mark.parametrize("number", ["96110", "110", "12381"])
 def test_public_service_numbers_are_citable(number: str) -> None:
     from aurix_agent.compose.grounding import SERVICE_NUMBERS
