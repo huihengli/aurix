@@ -200,7 +200,7 @@ class ToolGateway:
                 AuditEvent.BREAKER, {"event": "INJECTION", "source": name, "fields": flagged}
             )
         else:
-            self.cards.add(name, result.data)
+            self.cards.add(name, result.data, self._account_of(report.args))
         cleaned = ingest_data(result.data, self.state.vault, turn=self.state.turn)
         clean = _trim(name, label_hints(cleaned))
         self.audit.append(
@@ -272,7 +272,7 @@ class ToolGateway:
                 AuditEvent.BREAKER, {"event": "INJECTION", "source": name, "fields": flagged}
             )
         else:
-            self.cards.add(name, run.data)
+            self.cards.add(name, run.data, self._account_of(args))
         clean = ingest_data(run.data, self.state.vault, turn=self.state.turn)
         self.audit.append(
             AuditEvent.TOOL_CALL,
@@ -326,6 +326,11 @@ class ToolGateway:
             self.state.cb.record(BreakerEvent.RATE_LIMITED)
 
     # ---------------- 事实登记 ----------------
+
+    def _account_of(self, args: Mapping[str, Any]) -> Mapping[str, Any] | None:
+        """工具参数里的账户在本会话 list_accounts 里的记录（给服务卡片标账户用）。"""
+        account = args.get("account_id")
+        return self.state.accounts.get(account) if isinstance(account, str) else None
 
     def observe(self, tool: str, data: Any, args: Mapping[str, Any] | None = None) -> None:
         """工具返回 → 金额/户名来源、账户卡片等事实。只读原始数据，不改变它。"""

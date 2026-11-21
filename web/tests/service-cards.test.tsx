@@ -71,4 +71,15 @@ describe("卡片渲染", () => {
     expect(text).toContain("统计不完整");
     expect(container.querySelector("table")?.textContent).toContain("2026-09");
   });
+
+  it("同一期间两个账户各一张账单卡，各自标出账户", () => {
+    const bill = { type: "bill" as const, period: "2026-10", income: "0.00", categories: [] };
+    const cards: ServiceCard[] = [
+      { ...bill, account_tail: "1001", account_name: "活期账户", expense: "22365.74" },
+      { ...bill, account_tail: "1002", account_name: "储蓄账户", expense: "5.00" },
+    ];
+    const { getByLabelText } = render(<ServiceCards cards={cards} />);
+    expect(getByLabelText("2026 年 10 月账单 · 活期账户 · 尾号 1001").textContent).toContain("22,365.74");
+    expect(getByLabelText("2026 年 10 月账单 · 储蓄账户 · 尾号 1002").textContent).toContain("5.00");
+  });
 });

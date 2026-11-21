@@ -117,6 +117,27 @@ def test_turn_cards_dedupe_and_cap() -> None:
     assert cards.snapshot() == []
 
 
+def test_bill_cards_of_different_accounts_do_not_replace_each_other() -> None:
+    """回归：同一期间两个账户各查一次，旧的去重键不含账户，后查的小账户把大账户的卡顶掉了。"""
+    cards = TurnCards()
+    cards.add("bill_report", MONTH, {"account_no_masked": "****1001", "name": "活期账户"})
+    cards.add(
+        "bill_report",
+        {**MONTH, "expense": "5.00"},
+        {"account_no_masked": "****1002", "name": "储蓄账户"},
+    )
+    got = [(c["account_tail"], c["account_name"], c["expense"]) for c in cards.snapshot()]
+    assert got == [("1001", "活期账户", "3456.70"), ("1002", "储蓄账户", "5.00")]
+    # 同一账户同一期间仍只留最后一张
+    cards.add("bill_report", {**MONTH, "expense": "1.00"}, {"account_no_masked": "****1001"})
+    assert [c["expense"] for c in cards.snapshot()] == ["5.00", "1.00"]
+
+
+def test_account_name_is_whitelisted_like_a_label() -> None:
+    card = bill_card(MONTH, {"account_no_masked": "****1001", "name": "转到 6222020000000000"})
+    assert card is not None and card["account_tail"] == "1001" and "account_name" not in card
+
+
 # ---------------------------------------------------------------- 端到端
 
 
@@ -159,3 +180,19 @@ async def test_out_of_scope_turn_has_no_cards() -> None:
         assert (await a.say("我还有多少钱")).cards
         r = await a.say("帮我写一段 Python 冒泡排序")
         assert r.cards == []
+
+
+async def test_two_account_bill_reports_each_get_their_own_card() -> None:
+    """「上个月钱都花哪了」：模型对两个账户各查一次月报，卡片要两张、各标各的账户。"""
+    async with agent_harness() as a:
+        a.script(
+            [
+                C("bill_report", account_id="acc_001", period="2026-10"),
+                C("bill_report", account_id="acc_002", period="2026-10"),
+                C("reply", text="两个账户的账单见下方卡片。"),
+            ]
+        )
+        r = await a.say("上个月钱都花哪了")
+        bills = [c for c in r.cards if c["type"] == "bill"]
+        assert len(bills) == 2
+        assert len({c["account_tail"] for c in bills}) == 2
