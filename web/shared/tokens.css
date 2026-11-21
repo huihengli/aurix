@@ -5,21 +5,25 @@
   --font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Mono", "Consolas", ui-monospace, monospace;
 
-  /* 画布偏冷纸面蓝灰，降低纯白 App 感 */
-  --color-canvas: #f2f4f8;
+  /* 画布：中性纸面（v2 去冷蓝，参考 Claude 的克制底色） */
+  --color-canvas: #f7f8fa;
   --color-surface: #ffffff;
-  --color-sunken: #e8ecf2;
-  --color-line: #e0e5ed;
+  --color-sunken: #eff1f4;
+  --color-line: #e7e9ee;
   --color-line-strong: #c5ccd8;
-  --color-ink: #0f1420;
-  --color-ink-2: #3f4858;
-  --color-ink-3: #7b8494;
+  --color-ink: #141821;
+  --color-ink-2: #434a57;
+  --color-ink-3: #646b78;
 
   /* 品牌深空蓝：行动与可信 */
   --color-brand: #2b4fd8;
   --color-brand-soft: #e8eefc;
   --color-brand-ink: #1a3aB5;
   --color-brand-glow: #3d8bfd;
+
+  /* v2：用户消息浅底（替代饱和蓝）、统一悬停底 */
+  --color-user-bubble: #eef1f6;
+  --color-hover: rgb(20 24 33 / 0.04);
 
   /* 风险三色：绿 = 自动执行，黄 = 用户确认，红 = 强验证（机构感，去糖果） */
   --color-green: #178a55;
