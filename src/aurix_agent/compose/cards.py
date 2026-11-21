@@ -44,7 +44,21 @@ def _tail(v: Any) -> str | None:
     return digits[-4:] if len(digits) >= 4 else None
 
 
-def balance_card(data: Any) -> dict[str, Any] | None:
+def _account(card: dict[str, Any], account: Mapping[str, Any] | None) -> None:
+    """标出卡片属于哪个账户：尾号与账户名（名称来自 list_accounts，如「活期账户」）。
+
+    一轮里常对每个账户各查一次（"上个月钱都花哪了"会把两个账户都查一遍），不标账户的话
+    两张卡看起来一样，去重时还会互相覆盖。
+    """
+    if account is None:
+        return
+    if "account_tail" not in card and (tail := _tail(account.get("account_no_masked"))):
+        card["account_tail"] = tail
+    if (name := _label(account.get("name"))) is not None:
+        card["account_name"] = name
+
+
+def balance_card(data: Any, account: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
     """`get_balance` → 余额卡。余额只来自本轮 get_balance（AGENTS.md §4.6）。"""
     if not isinstance(data, Mapping):
         return None
@@ -54,6 +68,7 @@ def balance_card(data: Any) -> dict[str, Any] | None:
     card: dict[str, Any] = {"type": "balance"}
     if tail := _tail(data.get("account_no_masked")):
         card["account_tail"] = tail
+    _account(card, account)
     for key in ("balance", "available", "today_transferred_out", "daily_remaining", "daily_limit"):
         if (v := _money(data.get(key))) is not None:
             card[key] = v
@@ -77,7 +92,7 @@ def _categories(groups: Any) -> list[dict[str, str]]:
     return out
 
 
-def bill_card(data: Any) -> dict[str, Any] | None:
+def bill_card(data: Any, account: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
     """`bill_report` → 账单卡（月报或年度 / 近 12 个月）。"""
     if not isinstance(data, Mapping):
         return None
@@ -88,6 +103,7 @@ def bill_card(data: Any) -> dict[str, Any] | None:
     if not isinstance(period, str) or not _PERIOD.match(period):
         return None
     card: dict[str, Any] = {"type": "bill", "period": period, "income": income, "expense": expense}
+    _account(card, account)
     for key in ("from", "to"):
         if isinstance(v := data.get(key), str) and _DATE.match(v):
             card[key] = v
@@ -123,16 +139,19 @@ def bill_card(data: Any) -> dict[str, Any] | None:
 _BUILDERS = {"get_balance": balance_card, "bill_report": bill_card}
 
 
-def card_from_tool(tool: str, data: Any) -> dict[str, Any] | None:
+def card_from_tool(
+    tool: str, data: Any, account: Mapping[str, Any] | None = None
+) -> dict[str, Any] | None:
     builder = _BUILDERS.get(tool)
-    return builder(data) if builder is not None else None
+    return builder(data, account) if builder is not None else None
 
 
 def card_key(card: Mapping[str, Any]) -> str:
-    """同一轮里同一账户的余额、同一期间的账单只留最后一张。"""
+    """同一轮里同一账户的余额、同一账户同一期间的账单只留最后一张（不同账户各留各的）。"""
+    tail = card.get("account_tail", "")
     if card.get("type") == "balance":
-        return f"balance:{card.get('account_tail', '')}"
-    return f"bill:{card.get('period', '')}:{card.get('from', '')}"
+        return f"balance:{tail}"
+    return f"bill:{tail}:{card.get('period', '')}:{card.get('from', '')}"
 
 
 class TurnCards:
@@ -144,8 +163,8 @@ class TurnCards:
     def clear(self) -> None:
         self._cards.clear()
 
-    def add(self, tool: str, data: Any) -> None:
-        card = card_from_tool(tool, data)
+    def add(self, tool: str, data: Any, account: Mapping[str, Any] | None = None) -> None:
+        card = card_from_tool(tool, data, account)
         if card is None:
             return
         key = card_key(card)

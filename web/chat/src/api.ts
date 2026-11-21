@@ -83,6 +83,7 @@ const Percent = z.string().regex(/^-?\d{1,5}(\.\d)?%$/);
 export const BalanceCardSchema = z.object({
   type: z.literal("balance"),
   account_tail: z.string().regex(/^\d{4}$/).optional(),
+  account_name: z.string().max(12).optional(),
   balance: Money.optional(),
   available: Money.optional(),
   today_transferred_out: Money.optional(),
@@ -92,6 +93,8 @@ export const BalanceCardSchema = z.object({
 
 export const BillCardSchema = z.object({
   type: z.literal("bill"),
+  account_tail: z.string().regex(/^\d{4}$/).optional(),
+  account_name: z.string().max(12).optional(),
   period: z.string(),
   from: z.string().optional(),
   to: z.string().optional(),
