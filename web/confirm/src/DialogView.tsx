@@ -185,7 +185,11 @@ export function DialogView({
       <div className={embedded ? "space-y-2.5" : "space-y-3.5 px-6 py-5"}>
         {(() => {
           const amountRow = dialog.rows.find((r) => !r.free_text && isAmountLabel(r.label));
-          const restRows = amountRow ? dialog.rows.filter((r) => r !== amountRow) : dialog.rows;
+          // 付款账户 / 付款卡排在金额正下方（参考支付宝收银台的"付款方式"），值是澜台 summary 原文
+          const payerRow = amountRow
+            ? dialog.rows.find((r) => !r.free_text && /^付款(账户|卡)$/.test(r.label))
+            : undefined;
+          const restRows = dialog.rows.filter((r) => r !== amountRow && r !== payerRow);
           return (
             <>
               {amountRow && (
@@ -194,6 +198,13 @@ export function DialogView({
                 >
                   <div className="text-[11px] font-medium tracking-wide text-ink-3">{amountRow.label}</div>
                   <div className={`aurix-amount-hero mt-1 ${embedded ? "" : "is-large"}`}>{amountRow.value}</div>
+                  {payerRow && (
+                    <div className={`mt-2 border-t border-line pt-2 text-ink-2 ${embedded ? "text-[12.5px]" : "text-[13.5px]"}`}>
+                      <span className="text-ink-3">{payerRow.label}</span>
+                      <span className="mx-1.5 text-ink-3">·</span>
+                      {payerRow.value}
+                    </div>
+                  )}
                 </div>
               )}
               <Rows rows={restRows} compact={embedded} />
