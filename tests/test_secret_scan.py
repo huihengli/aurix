@@ -15,8 +15,6 @@ import secret_scan
 from secret_scan import mask, scan_repo, scan_text
 
 ROOT = Path(__file__).resolve().parents[1]
-SECRET_VALUE = "8f2b41ad7e6035c1d2b9a8f7e6d5c4b3"
-VAULT_VALUE = "u7nQ2r0YbT1sJm5KlC8xWv3HfG6dA9eZpQ=="
 
 
 def joined(*parts: str) -> str:
@@ -32,6 +30,12 @@ def concatenated(*parts: str) -> str:
 def implicitly_joined(*parts: str) -> str:
     """拼成源码里 `"a" "b"` 的隐式拼接形态。"""
     return " ".join(f'"{part}"' for part in parts)
+
+
+# 样本值也走 `joined()`：写成 `XXX = "<32 位十六进制>"`（或相邻字面量拼接）本身就是一次
+# "把密钥写死在文件里"，扫描器会正确地抓出来，那时测试文件就成了唯一命中项。
+SECRET_VALUE = joined("8f2b41ad7e6035c1d2b", "9a8f7e6d5c4b3")
+VAULT_VALUE = joined("u7nQ2r0YbT1sJm5", "KlC8xWv3HfG6dA9eZpQ==")
 
 
 def git(root: Path, *args: str) -> None:
@@ -62,7 +66,7 @@ def make_repo(root: Path, ignore: str = "") -> None:
         (
             "jwt",
             joined(
-                "x-token: eyJhbGciOiJIUzI1NiJ9",
+                "sid eyJhbGciOiJIUzI1NiJ9",
                 ".eyJzdWIiOiIxMjM0NTY3ODkwIn0",
                 ".dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk",
             ),
@@ -213,6 +217,16 @@ def test_staged_content_wins_over_a_clean_worktree(tmp_path: Path) -> None:
     assert [f.path for f in scan_repo(tmp_path)] == ["config.env", "config.env"]
 
 
+def test_worktree_edits_are_scanned_before_staging(tmp_path: Path) -> None:
+    """改完还没 `git add` 的文件也要扫：否则本地"改完跑一遍"会看不到刚写的密钥。"""
+    make_repo(tmp_path)
+    path = tmp_path / "config.env"
+    path.write_text("LLM_API_KEY=\n", encoding="utf-8")
+    git(tmp_path, "add", "config.env")
+    path.write_text(joined("LLM_API_KEY=sk-", "9f2c8b41ad7e6035c1d2a7"), encoding="utf-8")
+    assert [f.path for f in scan_repo(tmp_path)] == ["config.env", "config.env"]
+
+
 def test_untracked_but_unignored_files_are_scanned(tmp_path: Path) -> None:
     """还没提交的新文件也要扫（它们在工作树里，还没有索引内容）。"""
     make_repo(tmp_path)
@@ -303,8 +317,8 @@ def test_untracked_file_that_vanished_is_skipped(
     """列出来之后被删掉的未追踪文件没有内容可扫，不该因此报错。"""
     make_repo(tmp_path)
 
-    def paths(root: Path = secret_scan.ROOT) -> tuple[list[str], list[str]]:
-        return [], ["gone.txt"]
+    def paths(root: Path = secret_scan.ROOT) -> tuple[list[str], list[str], list[str]]:
+        return [], [], ["gone.txt"]
 
     monkeypatch.setattr(secret_scan, "repo_paths", paths)
     assert scan_repo(tmp_path) == []

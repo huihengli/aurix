@@ -2,7 +2,8 @@
 
 **扫的是"将要提交的内容"**：已追踪的路径读 git 索引里的 blob（不是工作树），未追踪的新文件读
 工作树。只看工作树会漏掉最常见的一种意外——先 `git add` 一个带密钥的文件、再把工作树改回干净值，
-`git status` 看着没事，提交里却带着密钥。
+`git status` 看着没事，提交里却带着密钥。反过来只看索引也不行：本地刚改完还没 `git add` 的文件
+就会看不见，所以工作树里"改过但没进索引"的文件也会再扫一遍。
 
 **扫描范围由 git 决定**：索引里的路径 + 尚未被 `.gitignore` 排除的新文件。这件事只有 git
 分得清——开发者本机的 `.env` 被 `.gitignore` 排除，所以不在范围内；而一旦有人 `git add -f`
@@ -306,10 +307,14 @@ def _ls_files(root: Path, *args: str) -> list[str]:
         return _split_z(out.read_bytes())
 
 
-def repo_paths(root: Path = ROOT) -> tuple[list[str], list[str]]:
-    """（索引里的路径, 未被忽略的新文件）。取不到清单就报错，不当作"没问题"。"""
+def repo_paths(root: Path = ROOT) -> tuple[list[str], list[str], list[str]]:
+    """（索引里的路径, 索引之外还改过的工作树文件, 未被忽略的新文件）。
+
+    取不到清单就报错，不当作"没问题"。
+    """
     return (
         _ls_files(root, "--cached"),
+        _ls_files(root, "--modified", "--exclude-standard"),
         _ls_files(root, "--others", "--exclude-standard"),
     )
 
@@ -332,20 +337,28 @@ def index_blobs(root: Path, paths: list[str]) -> Iterator[tuple[str, bytes]]:
 
 
 def scan_repo(root: Path = ROOT) -> list[Finding]:
-    tracked, untracked = repo_paths(root)
-    findings: list[Finding] = []
+    tracked, modified, untracked = repo_paths(root)
+    findings: dict[tuple[str, str, int, str], Finding] = {}
+
+    def add(items: list[Finding]) -> None:
+        for item in items:
+            findings.setdefault((item.rule, item.path, item.line, item.masked), item)
+
+    # 索引里的内容：提交之后仓库里有的就是它
     for rel, data in index_blobs(root, tracked):
-        findings.extend(scan_bytes(data, rel))
-    for rel in untracked:
+        add(scan_bytes(data, rel))
+    # 工作树里还没进索引的内容：改过但没 add 的文件、以及新文件。
+    # 少扫这一段，本地"改完就跑一遍"会看不到刚写的密钥（CI 里索引与工作树一致，看不出来）。
+    for rel in dict.fromkeys([*modified, *untracked]):
         try:
             with (root / rel).open("rb") as fh:
-                findings.extend(scan_stream(fh, rel))
+                add(scan_stream(fh, rel))
         except FileNotFoundError:
             continue  # 列出来之后被删了，没有内容可扫
         except OSError as e:
             # 读不了就是"不知道"，不能当成"没问题"：报错让人来看
             raise RuntimeError(f"无法读取 {rel}：{e}") from e
-    return findings
+    return list(findings.values())
 
 
 def main() -> int:
