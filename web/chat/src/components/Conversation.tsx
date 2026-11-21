@@ -31,14 +31,14 @@ export function Conversation() {
   }, [messages.length, pending, follow]);
 
   return (
-    <main className="flex min-w-0 flex-1 flex-col">
+    <main className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div
         ref={scroller}
         onScroll={(e) => {
           const el = e.currentTarget;
           setFollow(el.scrollHeight - el.scrollTop - el.clientHeight < 48);
         }}
-        className="scrollbar-none flex-1 overflow-y-auto"
+        className="scrollbar-none min-h-0 flex-1 overflow-y-auto"
       >
         <div className="mx-auto max-w-[720px] space-y-6 px-6 py-6">
           {empty ? (
