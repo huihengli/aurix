@@ -108,8 +108,25 @@ _VIEW_TO_NODE: Mapping[OperationStatus, NodeStatus] = {
     OperationStatus.FAILED: NodeStatus.FAILED,
     OperationStatus.OTP_LOCKED: NodeStatus.FAILED,
 }
+# 澜台接口文档 §4.2.1 的 result 白名单里，下游 `$` 引用、回复与结果卡用得到的字段；余额一律不留
 _RESULT_KEYS = frozenset(
-    {"transaction_id", "executed_at", "fee", "holding_id", "card_id", "order_ref", "status"}
+    {
+        "transaction_id",
+        "executed_at",
+        "fee",
+        "holding_id",
+        "card_id",
+        "order_ref",
+        "status",
+        "status_text",
+        "maturity_date",
+        "principal",
+        "interest",
+        "shares",
+        "nav",
+        "amount",
+        "pnl",
+    }
 )
 
 
