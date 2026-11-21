@@ -4,22 +4,23 @@
 import { AnimatePresence, motion } from "motion/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { bankClock, shortHash } from "@shared/format";
+import { Icon, type IconName } from "@shared/Icon";
 import { spring } from "@shared/motion";
 import { TierChip } from "@shared/Tier";
 import { api, ApiError, type Anchor, type AuditRecord } from "../api";
 import { useChat } from "../store";
 import { PlanDag } from "./PlanDag";
 
-const MAIN: Record<string, { label: string; icon: string }> = {
-  user_message: { label: "原话", icon: "❝" },
-  ingress: { label: "注入 / 反诈检测", icon: "⛨" },
-  plan_submitted: { label: "计划提交", icon: "▦" },
-  plan_validated: { label: "计划校验通过", icon: "✓" },
-  plan_rejected: { label: "计划校验未通过", icon: "✕" },
-  policy_decision: { label: "策略判定（分级、日累计）", icon: "⚖" },
-  confirmation: { label: "确认", icon: "☑" },
-  operation: { label: "操作结果", icon: "⚙" },
-  reply: { label: "回复", icon: "✉" },
+const MAIN: Record<string, { label: string; icon: IconName }> = {
+  user_message: { label: "原话", icon: "quote" },
+  ingress: { label: "注入 / 反诈检测", icon: "shield" },
+  plan_submitted: { label: "计划提交", icon: "clipboard" },
+  plan_validated: { label: "计划校验通过", icon: "circleCheck" },
+  plan_rejected: { label: "计划校验未通过", icon: "circleX" },
+  policy_decision: { label: "策略判定（分级、日累计）", icon: "scale" },
+  confirmation: { label: "确认", icon: "squareCheck" },
+  operation: { label: "操作结果", icon: "landmark" },
+  reply: { label: "回复", icon: "message" },
 };
 
 const MINOR: Record<string, string> = {
@@ -203,9 +204,10 @@ export function AuditReplay() {
                   type="button"
                   onClick={play}
                   disabled={!gs.length}
-                  className="rounded-lg bg-ink px-3 py-1.5 text-[12px] font-medium text-white disabled:opacity-40"
+                  className="flex items-center gap-1.5 rounded-lg bg-ink px-3 py-1.5 text-[12px] font-medium text-white disabled:opacity-40"
                 >
-                  ▶ 演示：逐步播放
+                  <Icon name="play" size={12} strokeWidth={2} />
+                  演示：逐步播放
                 </button>
                 <button type="button" onClick={closeReplay} className="rounded-lg border border-line px-3 py-1.5 text-[12px] hover:bg-canvas">
                   关闭
@@ -264,7 +266,11 @@ export function AuditReplay() {
                               bad ? "border-red/30 bg-red-soft text-red" : "border-line bg-surface text-ink-2"
                             }`}
                           >
-                            {meta?.icon ?? "·"}
+                            {meta ? (
+                              <Icon name={meta.icon} size={14} strokeWidth={1.75} />
+                            ) : (
+                              <span className="size-1 rounded-full bg-current" />
+                            )}
                           </span>
                           {r && (
                             <button
@@ -291,7 +297,8 @@ export function AuditReplay() {
                             <div className="mt-1.5">
                               <button
                                 type="button"
-                                className="text-[11px] text-ink-3 hover:text-ink-2"
+                                className="flex items-center gap-1 text-[11px] text-ink-3 hover:text-ink-2"
+                                aria-expanded={expanded.has(i)}
                                 onClick={() =>
                                   setExpanded((s) => {
                                     const n = new Set(s);
@@ -301,7 +308,8 @@ export function AuditReplay() {
                                   })
                                 }
                               >
-                                {expanded.has(i) ? "▾" : "▸"} 细节 {g.minor.length} 条（
+                                <Icon name={expanded.has(i) ? "chevronDown" : "chevronRight"} size={12} strokeWidth={2} />
+                                细节 {g.minor.length} 条（
                                 {[...new Set(g.minor.map((m) => MINOR[m.event] ?? m.event))].join("、")}）
                               </button>
                               {expanded.has(i) && (

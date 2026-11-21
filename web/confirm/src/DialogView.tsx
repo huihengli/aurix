@@ -2,6 +2,7 @@
 // 运行时或大模型的文字。这里的保护只是展示层的，真正的防线是 nonce 与执行器的判定。
 import { useEffect, useRef, useState } from "react";
 import { duration } from "@shared/format";
+import { Icon, type IconName } from "@shared/Icon";
 import { api, ApiError, contentKey, type Dialog, type Row } from "./api";
 
 const LOCK_MS = 800;
@@ -31,11 +32,11 @@ const SEVERITY: Record<string, string> = {
   中: "border-yellow/40 bg-yellow-soft text-[#8a5d00]",
   低: "border-line bg-sunken text-ink-2",
 };
-const SEVERITY_ICON: Record<string, string> = {
-  拦截: "!",
-  高: "!",
-  中: "!",
-  低: "i",
+const SEVERITY_ICON: Record<string, IconName> = {
+  拦截: "octagonX",
+  高: "alert",
+  中: "alert",
+  低: "info",
 };
 
 /** 金额类行的标签（中英文）：抽成 hero 行，视觉权重最高 */
@@ -148,8 +149,8 @@ export function DialogView({
     const ok = s === "EXECUTED" || s === "APPROVED";
     return (
       <section className={`aurix-fade text-center ${embedded ? "" : "rounded-2xl border border-line bg-paper p-8"}`}>
-        <div className={`mx-auto grid size-11 place-items-center rounded-full text-lg ${ok ? "bg-green-soft text-green" : "bg-sunken text-ink-2"}`}>
-          {ok ? "✓" : "—"}
+        <div className={`mx-auto grid size-11 place-items-center rounded-full ${ok ? "bg-green-soft text-green" : "bg-sunken text-ink-2"}`}>
+          <Icon name={ok ? "check" : "minus"} size={20} strokeWidth={2.25} />
         </div>
         <div className="mt-2.5 text-[15px] font-semibold">{dialog.title}</div>
         <div className="mt-1 text-[13px] text-ink-2">{CLOSED[s] ?? `已结束（${s || "未知状态"}）`}</div>
@@ -220,12 +221,12 @@ export function DialogView({
                 className={`flex gap-2.5 rounded-xl border leading-relaxed ${embedded ? "px-3 py-2 text-[12.5px]" : "px-4 py-3 text-[14px]"} ${SEVERITY[r.severity] ?? SEVERITY["中"]}`}
               >
                 <span
-                  className={`mt-0.5 grid size-5 shrink-0 place-items-center rounded-full bg-white/70 text-[11px] font-bold ${
+                  className={`mt-0.5 grid size-5 shrink-0 place-items-center rounded-full bg-white/70 ${
                     r.severity === "低" ? "text-ink-2" : "text-current"
                   }`}
                   aria-hidden
                 >
-                  {SEVERITY_ICON[r.severity] ?? "!"}
+                  <Icon name={SEVERITY_ICON[r.severity] ?? "alert"} size={13} strokeWidth={2} />
                 </span>
                 <div>
                   <span className="mr-2 rounded bg-white/70 px-1.5 py-px text-[11px] font-semibold">风险 · {r.severity}</span>

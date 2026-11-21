@@ -4,6 +4,7 @@
 // 不提供"进入确认窗口"这类按钮：确认框会在真的有待确认操作时出现。
 import { useEffect, useState, type FormEvent } from "react";
 import { bankClock } from "@shared/format";
+import { Icon } from "@shared/Icon";
 import { api, ApiError, type Authorized } from "./api";
 
 const DONE_LINGER_MS = 4000;
@@ -49,7 +50,9 @@ export function Authorize({ onDone, onAuthorized }: { onDone: () => void; onAuth
     return (
       <div className="aurix-fade space-y-3">
         <div className="flex items-center gap-2.5">
-          <div className="grid size-9 shrink-0 place-items-center rounded-full bg-green-soft text-[15px] text-green">✓</div>
+          <div className="grid size-9 shrink-0 place-items-center rounded-full bg-green-soft text-green">
+            <Icon name="check" size={18} strokeWidth={2.25} />
+          </div>
           <div>
             <div className="text-[15px] font-semibold">授权成功</div>
             <div className="text-[12px] text-ink-2">确认框会出现在这个浏览器的确认弹窗里。</div>
