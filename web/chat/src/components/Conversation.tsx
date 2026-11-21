@@ -101,7 +101,7 @@ export function Conversation() {
         }}
         className="scrollbar-none flex-1 overflow-y-auto"
       >
-        <div className="mx-auto max-w-[860px] space-y-5 px-6 py-6">
+        <div className="mx-auto max-w-[720px] space-y-6 px-6 py-6">
           {messages.length === 0 && !pending ? (
             <EmptyState />
           ) : (

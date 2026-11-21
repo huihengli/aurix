@@ -1,6 +1,7 @@
 // 消息卡片（docs/前端设计.md §5.1，按 reply.kind 区分）。全部按纯文本渲染。
 import { motion } from "motion/react";
 import { useEffect, useState } from "react";
+import { Icon } from "@shared/Icon";
 import { AURIX_LOGO_URL } from "@shared/logo";
 import { ease, spring } from "@shared/motion";
 import { animationSpan, PlainText } from "@shared/PlainText";
@@ -16,9 +17,9 @@ function Avatar() {
     <img
       src={AURIX_LOGO_URL}
       alt=""
-      width={28}
-      height={28}
-      className="size-7 shrink-0 rounded-[9px] shadow-card"
+      width={24}
+      height={24}
+      className="mt-1 size-6 shrink-0 rounded-[7px]"
     />
   );
 }
@@ -78,7 +79,7 @@ function Options({ options, stale }: { options: string[]; stale: boolean }) {
           className={`rounded-chip border px-3.5 py-1.5 text-[13px] ${
             stale
               ? "cursor-default border-line bg-surface text-ink-3"
-              : "border-brand/30 bg-brand-soft text-brand-ink hover:border-brand/60 disabled:opacity-40"
+              : "border-line-strong bg-surface text-ink-2 hover:border-brand/40 hover:bg-brand-soft hover:text-brand-ink disabled:opacity-40"
           }`}
         >
           {o}
@@ -111,8 +112,8 @@ export function MessageView({ m, current = false }: { m: Msg; current?: boolean 
   if (m.role === "user")
     return (
       <motion.div {...enter} className="flex justify-end">
-        {/* 用户气泡：蓝紫（与 logo 渐变同族），与助手白卡、确认琥珀拉开层次 */}
-        <div className="max-w-[78%] rounded-2xl rounded-br-md bg-[#2F55E6] px-4 py-2.5 text-[14px] text-white shadow-card">
+        {/* 用户气泡：浅灰蓝底深色字（v2 §4.2），不与计划卡、确认琥珀抢注意力 */}
+        <div className="max-w-[80%] rounded-[18px] rounded-tr-md bg-user-bubble px-4 py-2.5 text-[15px] leading-relaxed text-ink">
           <PlainText text={m.text} />
         </div>
       </motion.div>
@@ -122,7 +123,7 @@ export function MessageView({ m, current = false }: { m: Msg; current?: boolean 
     return (
       <motion.div {...enter} className="flex gap-3">
         <Avatar />
-        <div className="max-w-[78%] rounded-2xl rounded-tl-md border border-line bg-surface px-4 py-3 text-[14px]">
+        <div className="max-w-[86%] rounded-2xl rounded-tl-md border border-line bg-surface px-4 py-3 text-[14px] shadow-card">
           {m.kind !== "error" && m.kind !== "unreachable" && (
             <div className="font-medium">{SYSTEM_TITLE[m.kind]}</div>
           )}
@@ -136,7 +137,7 @@ export function MessageView({ m, current = false }: { m: Msg; current?: boolean 
             <button
               type="button"
               onClick={() => openConfirmModal("authorize")}
-              className="mt-3 inline-block rounded-lg bg-ink px-3.5 py-2 text-[13px] font-medium text-white"
+              className="mt-3 inline-block rounded-lg bg-brand px-3.5 py-2 text-[13px] font-medium text-white hover:bg-brand-ink"
             >
               打开授权接入页
             </button>
@@ -149,9 +150,9 @@ export function MessageView({ m, current = false }: { m: Msg; current?: boolean 
     return (
       <motion.div {...enter} className="flex gap-3">
         <Avatar />
-        <div className="max-w-[78%] rounded-2xl rounded-tl-md border border-brand/20 bg-brand-soft/50 px-4 py-3 text-[14px]">
+        <div className="max-w-[86%] rounded-2xl rounded-tl-md border border-brand/20 bg-brand-soft/50 px-4 py-3 text-[15px] leading-[1.75]">
           <div className="mb-1.5 inline-flex items-center gap-1 rounded-chip bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand-ink">
-            ◷ {m.tag}
+            <Icon name="bell" size={12} strokeWidth={1.75} /> {m.tag}
           </div>
           <FadeIn id={m.id} text={m.text} fresh={m.fresh} />
           <Options options={m.options} stale={stale} />
@@ -163,8 +164,9 @@ export function MessageView({ m, current = false }: { m: Msg; current?: boolean 
   return (
     <motion.div {...enter} className="flex gap-3">
       <Avatar />
-      <div className="min-w-0 max-w-[86%] flex-1">
-        <div className="rounded-2xl rounded-tl-md border border-line bg-surface px-4 py-3 text-[14px] shadow-card">
+      <div className="min-w-0 flex-1">
+        {/* 助手正文不套卡片（v2 §4.2）：说话用正文，钱和风险才用卡片 */}
+        <div className="text-[15px] leading-[1.75] text-ink">
           {banner && (
             <div className={`mb-2 inline-flex rounded-md border px-2 py-0.5 text-[11px] font-medium ${banner.tone}`}>
               {banner.label}
@@ -175,7 +177,7 @@ export function MessageView({ m, current = false }: { m: Msg; current?: boolean 
             <button
               type="button"
               onClick={() => openConfirmModal("authorize")}
-              className="mt-3 inline-block rounded-lg bg-ink px-3.5 py-2 text-[13px] font-medium text-white"
+              className="mt-3 inline-block rounded-lg bg-brand px-3.5 py-2 text-[13px] font-medium text-white hover:bg-brand-ink"
             >
               打开授权接入页
             </button>
@@ -183,10 +185,10 @@ export function MessageView({ m, current = false }: { m: Msg; current?: boolean 
           {/* 选项按钮只是把选项文字作为一条用户消息发出 */}
           <Options options={m.options} stale={stale} />
           {m.notices.length > 0 && (
-            <ul className="mt-3 space-y-1 border-t border-line pt-2.5 text-[12px] text-ink-2">
+            <ul className="mt-3 space-y-1.5 text-[13px] leading-relaxed">
               {m.notices.map((n, i) => (
-                <li key={i} className="flex gap-2">
-                  <span className="text-yellow">●</span>
+                <li key={i} className="flex gap-2.5 rounded-[10px] bg-yellow-soft px-3 py-2 text-[#6f4a05]">
+                  <Icon name="alert" size={16} strokeWidth={1.75} className="mt-0.5 shrink-0" />
                   <span className="whitespace-pre-wrap">{n}</span>
                 </li>
               ))}
