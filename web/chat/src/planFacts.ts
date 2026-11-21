@@ -20,6 +20,11 @@ const LABEL: Record<string, string> = {
 };
 const ORDER = Object.keys(LABEL);
 
+/** display → 要素行（固定顺序，缺的不出），计划卡与结果卡共用 */
+export function displayRows(d: Readonly<Record<string, string>>): { k: string; v: string }[] {
+  return ORDER.filter((k) => d[k]).map((k) => ({ k: LABEL[k] ?? k, v: d[k] ?? "" }));
+}
+
 export type PlanFacts = {
   action: string; // 主步骤的工具名（人话）
   amount: string | null; // 已分组的金额，如 "1,500.00"
@@ -38,7 +43,7 @@ export function planFacts(plan: PlanView): PlanFacts | null {
   if (!withFacts.length) return null;
   const score = (x: (typeof withFacts)[number]) => (x.d.amount ? 10 : 0) + tierRank(x.n.tier);
   const main = withFacts.reduce((a, b) => (score(b) > score(a) ? b : a));
-  const rows = ORDER.filter((k) => main.d[k]).map((k) => ({ k: LABEL[k] ?? k, v: main.d[k] ?? "" }));
+  const rows = displayRows(main.d);
   return {
     action: toolLabel(main.n.tool),
     amount: main.d.amount ? money(main.d.amount) : null,

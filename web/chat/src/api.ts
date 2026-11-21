@@ -23,7 +23,15 @@ export const PlanViewSchema = z.object({
       confirm: z.string().nullable(),
       irreversible: z.boolean(),
       runs: z.array(
-        z.object({ key: z.string(), status: z.string(), display: z.record(z.string(), z.string()) }),
+        z.object({
+          key: z.string(),
+          status: z.string(),
+          display: z.record(z.string(), z.string()),
+          // 写操作办成后才有（运行时 graph/state.py run_view）：executed = 澜台 EXECUTED，
+          // changed / unchanged = 直接生效接口的 changed。结果字段是白名单，不含余额
+          effect: z.enum(["executed", "changed", "unchanged"]).optional(),
+          result: z.record(z.string(), z.string()).optional(),
+        }),
       ),
     }),
   ),
