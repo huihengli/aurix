@@ -6,7 +6,7 @@ import { useEffect } from "react";
 import { AuditReplay } from "./components/AuditReplay";
 import { ConfirmModal } from "./components/ConfirmModal";
 import { Conversation } from "./components/Conversation";
-import { SecurityConsole } from "./components/SecurityConsole";
+import { DetailPanel } from "./components/DetailPanel";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { readConfirmMessage } from "./iframeMessages";
@@ -76,7 +76,7 @@ export function App() {
         <TopBar />
         <Conversation />
       </div>
-      <SecurityConsole />
+      <DetailPanel />
       <AuditReplay />
       <AnimatePresence>
         {confirmModal && (
