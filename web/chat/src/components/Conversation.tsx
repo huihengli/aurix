@@ -1,79 +1,18 @@
-// 中栏：消息流、阶段条、任务岛、输入框。新内容出现时跟随滚动；用户手动上滚后停止跟随。
-import { motion } from "motion/react";
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
-import { spring } from "@shared/motion";
+// 中栏：消息流、阶段条、任务岛、输入框。首屏时输入框在空态中间（hero），有对话后落到底部。新内容出现时跟随滚动；用户手动上滚后停止跟随。
+import { useEffect, useRef, useState } from "react";
 import { useChat } from "../store";
+import { Composer, ComposerHint } from "./Composer";
 import { EmptyState } from "./EmptyState";
 import { MessageView } from "./MessageView";
 import { StageBar } from "./StageBar";
 import { TaskIsland } from "./TaskIsland";
-
-function Composer() {
-  const { draft, setDraft, send, pending, locked } = useChat();
-  const ref = useRef<HTMLTextAreaElement>(null);
-
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    el.style.height = "0px";
-    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
-  }, [draft]);
-
-  useEffect(() => {
-    if (draft) ref.current?.focus();
-  }, [draft]);
-
-  const disabled = locked;
-  const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-      e.preventDefault();
-      void send(draft);
-    }
-  };
-
-  return (
-    <div className="border-t border-line bg-surface/80 px-6 pt-3 pb-4 backdrop-blur">
-      <div
-        className={`mx-auto flex max-w-[860px] items-end gap-2 rounded-2xl border bg-surface px-3 py-2 shadow-card transition-colors ${
-          disabled ? "border-line opacity-60" : "border-line-strong"
-        }`}
-      >
-        <textarea
-          ref={ref}
-          rows={1}
-          value={draft}
-          maxLength={2000}
-          disabled={disabled}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={onKey}
-          placeholder={locked ? "会话已锁定，请按提示联系人工或重新授权" : "说说你想办的事，Enter 发送，Shift+Enter 换行"}
-          className="max-h-40 flex-1 resize-none bg-transparent px-1 py-1.5 text-[14px] leading-relaxed outline-none placeholder:text-ink-3"
-          autoComplete="off"
-          spellCheck={false}
-        />
-        <motion.button
-          type="button"
-          whileTap={{ scale: 0.95 }}
-          transition={spring.snappy}
-          disabled={disabled || !!pending || !draft.trim()}
-          onClick={() => void send(draft)}
-          className="aurix-glow-host h-9 shrink-0 rounded-xl bg-brand px-4 text-[13px] font-medium text-white shadow-glow disabled:bg-line-strong disabled:shadow-none"
-        >
-          {pending ? "处理中" : "发送"}
-        </motion.button>
-      </div>
-      <div className="mx-auto mt-1.5 max-w-[860px] px-1 text-[11px] text-ink-3">
-        不要在聊天里发送验证码、密码或令牌。聊天里的"确认""好的"不会被当作授权。
-      </div>
-    </div>
-  );
-}
 
 export function Conversation() {
   const messages = useChat((s) => s.messages);
   const pending = useChat((s) => s.pending);
   const scroller = useRef<HTMLDivElement>(null);
   const [follow, setFollow] = useState(true);
+  const empty = messages.length === 0 && !pending;
 
   // 淡入期间内容高度在变：用 ResizeObserver 持续跟随到底部
   useEffect(() => {
@@ -101,8 +40,8 @@ export function Conversation() {
         }}
         className="scrollbar-none flex-1 overflow-y-auto"
       >
-        <div className="mx-auto max-w-[860px] space-y-5 px-6 py-6">
-          {messages.length === 0 && !pending ? (
+        <div className="mx-auto max-w-[720px] space-y-6 px-6 py-6">
+          {empty ? (
             <EmptyState />
           ) : (
             messages.map((m, i) => (
@@ -114,10 +53,17 @@ export function Conversation() {
           <StageBar />
         </div>
       </div>
-      <div className="mx-auto w-full max-w-[860px] shrink-0 px-6">
+      <div className="mx-auto w-full max-w-[720px] shrink-0 px-6">
         <TaskIsland />
       </div>
-      <Composer />
+      {!empty && (
+        <div className="px-6 pt-3 pb-4">
+          <div className="mx-auto max-w-[720px]">
+            <Composer />
+            <ComposerHint />
+          </div>
+        </div>
+      )}
     </main>
   );
 }

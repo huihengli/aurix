@@ -17,7 +17,7 @@ from aurix_agent.confirm_client import Expected
 from aurix_agent.memory import MemoryStore
 from aurix_agent.plan import PlanContext, ValidatedPlan
 from aurix_agent.plan.local_rules import LocalFacts
-from aurix_agent.policy import CircuitBreaker, DailyBaseline, RetryBanLedger
+from aurix_agent.policy import CircuitBreaker, DailyBaseline, RetryBanLedger, tool_meta
 from aurix_agent.policy.tiers import DAILY_THRESHOLD
 from aurix_agent.provenance import ProvenanceContext
 from aurix_agent.refs import RefVault
@@ -25,6 +25,23 @@ from aurix_agent.reserve import ReservationLedger
 from aurix_agent.triggers import TriggerStore
 from aurix_agent.wealth import WealthFacts
 from aurix_common.clock import Clock
+
+# 结果卡（docs/前端UIUX优化方案v2.md §4.5）能显示的执行结果字段：澜台接口文档 §4.2.1 白名单的子集。
+# 不含余额（Agent 视图本来就没有）、不含内部编号（holding_id / card_id 等对用户没有意义）
+RECEIPT_KEYS = (
+    "transaction_id",
+    "executed_at",
+    "fee",
+    "order_ref",
+    "maturity_date",
+    "principal",
+    "interest",
+    "shares",
+    "nav",
+    "amount",
+    "pnl",
+    "status_text",
+)
 
 
 class NodeStatus(StrEnum):
@@ -134,6 +151,39 @@ class NodeRun:
         }
 
 
+def is_write_tool(tool: str) -> bool:
+    """写操作（含本地写）：查不到元数据的按写处理，宁可多当一次写。"""
+    meta = tool_meta(tool)
+    return meta is None or meta.is_write
+
+
+def run_view(r: NodeRun) -> dict[str, Any]:
+    """前端计划卡 / 结果卡用的一次运行视图（不含号码原文）。
+
+    `effect` 只在写操作办成（DONE）后出现，且只按确定性事实给：澜台操作 `EXECUTED` → executed；
+    直接生效接口按澜台的 `changed` → changed / unchanged。
+    AGENTS.md §4.6：只有这两种情况能说办成了。
+    `result` 只带 RECEIPT_KEYS 里的标量字段，统一转成字符串。
+    """
+    out: dict[str, Any] = {"key": r.key, "status": r.status.value, "display": dict(r.display)}
+    if r.status is not NodeStatus.DONE or not is_write_tool(r.tool):
+        return out
+    if r.outcome == "EXECUTED":
+        out["effect"] = "executed"
+    elif r.changed is True:
+        out["effect"] = "changed"
+    elif r.changed is False:
+        out["effect"] = "unchanged"
+    receipt = {
+        k: str(v)
+        for k in RECEIPT_KEYS
+        if isinstance(v := (r.result or {}).get(k), str | int) and not isinstance(v, bool)
+    }
+    if receipt:
+        out["result"] = receipt
+    return out
+
+
 @dataclass
 class PlanRun:
     validated: ValidatedPlan
@@ -187,10 +237,7 @@ class PlanRun:
                     "step_up": d.step_up if d else None,
                     "confirm": d.confirm.value if d else None,
                     "irreversible": d.irreversible if d else False,
-                    "runs": [
-                        {"key": r.key, "status": r.status.value, "display": dict(r.display)}
-                        for r in runs.get(node.id, [])
-                    ],
+                    "runs": [run_view(r) for r in runs.get(node.id, [])],
                 }
             )
         c = v.cumulative

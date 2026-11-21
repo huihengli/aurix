@@ -52,10 +52,13 @@ describe("ConfirmModal", () => {
 
   it("聊天页在弹窗里没有确认按钮：只有关闭与「在新窗口打开」", () => {
     const { container } = render(<ConfirmModal mode="dialog" onClose={() => undefined} />);
-    const texts = [...container.querySelectorAll("button, a")].map((e) => e.textContent?.trim());
-    expect(texts).not.toContain("确认");
-    expect(texts).not.toContain("拒绝");
-    expect(texts).toContain("×");
+    // 按钮是图标时文字为空，按可读名称（aria-label 优先）核对
+    const names = [...container.querySelectorAll("button, a")].map(
+      (e) => e.getAttribute("aria-label") ?? e.textContent?.trim(),
+    );
+    expect(names.some((n) => n?.includes("确认") && !n.includes("确认执行器"))).toBe(false);
+    expect(names.some((n) => n?.includes("拒绝"))).toBe(false);
+    expect(names).toContain("关闭弹窗");
   });
 
   it("执行器没起来时可以就地重新加载，不必关掉弹窗", () => {
@@ -294,6 +297,7 @@ describe("确认结束后自动收起的两条独立信号", () => {
         reply: "已转账 100.00 元",
         options: [],
         notices: [],
+        cards: [],
       };
     });
     await useChat.getState().send("给张三转 100 元");
@@ -310,6 +314,7 @@ describe("确认结束后自动收起的两条独立信号", () => {
       reply: "本月餐饮 320.00 元",
       options: [],
       notices: [],
+      cards: [],
     });
     await useChat.getState().send("这周花了多少");
     expect(useChat.getState().confirmFinished).toBeNull();

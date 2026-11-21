@@ -1,11 +1,14 @@
-// 顶栏：品牌、银行时间、可信徽章、会话与主操作。信息降噪，把状态做成一眼可读的徽章。
-import { AURIX_LOGO_URL } from "@shared/logo";
+// 顶栏（docs/前端UIUX优化方案v2.md §4.7）：只在对话区上方。左边是会话标题；右边是银行时间、
+// 可信徽章、详情面板开关与「更多」菜单。可信徽章的状态判定是安全语义，只改外观、不改逻辑。
+import { useEffect, useRef, useState } from "react";
 import { bankClock, duration } from "@shared/format";
+import { Icon } from "@shared/Icon";
+import type { Tier } from "@shared/Tier";
 import { authLost } from "../api";
 import { bankNow, useChat } from "../store";
 import { useNow } from "../useNow";
 
-/** 可信徽章：授权 / 未授权 / 锁定。左侧光条 + 图标，不闪不闹。 */
+/** 可信徽章：授权 / 未授权 / 锁定。正常时只有图标 + 文字；异常时保留浅色底，仍是顶栏最显眼的东西。 */
 function TrustBadge({
   state,
   label,
@@ -17,65 +20,114 @@ function TrustBadge({
 }) {
   const tone =
     state === "ok"
-      ? { wrap: "bg-green-soft text-green border-green/20", dot: "bg-green" }
+      ? "border-transparent text-green"
       : state === "danger"
-        ? { wrap: "bg-red-soft text-red border-red/20", dot: "bg-red" }
-        : { wrap: "bg-yellow-soft text-yellow border-yellow/20", dot: "bg-yellow" };
-
+        ? "border-red/20 bg-red-soft text-red"
+        : "border-yellow/20 bg-yellow-soft text-yellow";
+  const cls = `flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[12.5px] font-medium ${tone}`;
   const body = (
     <>
-      <span className={`size-1.5 rounded-full ${tone.dot}`} />
-      <span className="text-[12px] font-medium">{label}</span>
+      <Icon name={state === "ok" ? "shieldCheck" : "shieldAlert"} size={16} strokeWidth={1.75} />
+      {label}
     </>
   );
 
   if (!onClick) {
     return (
-      <span
-        className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 ${tone.wrap}`}
-        title="授权状态由确认执行器核验"
-      >
+      <span className={cls} title="授权状态由确认执行器核验">
         {body}
       </span>
     );
   }
-
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 hover:underline ${tone.wrap}`}
-    >
+    <button type="button" onClick={onClick} className={`${cls} hover:underline`} title="打开授权接入页">
       {body}
     </button>
   );
 }
 
-function ToolButton({
-  children,
-  onClick,
-  active,
-  disabled,
-  title,
+const HINT_DOT: Record<Tier, string> = { green: "bg-green", yellow: "bg-yellow", red: "bg-red" };
+
+/** 「更多」菜单：会话编号（调试信息）、新对话、审计回放 */
+function MoreMenu({
+  sessionId,
+  canNew,
+  canReplay,
+  onNew,
+  onReplay,
 }: {
-  children: React.ReactNode;
-  onClick: () => void;
-  active?: boolean;
-  disabled?: boolean;
-  title?: string;
+  sessionId: string;
+  canNew: boolean;
+  canReplay: boolean;
+  onNew: () => void;
+  onReplay: () => void;
 }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const item =
+    "block w-full rounded-lg px-3 py-2 text-left text-[13px] text-ink-2 hover:bg-hover hover:text-ink disabled:opacity-40 disabled:hover:bg-transparent";
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={disabled}
-      title={title}
-      className={`rounded-lg border px-2.5 py-1.5 text-[12px] transition-colors disabled:opacity-40 ${
-        active ? "border-brand/30 bg-brand-soft text-brand-ink" : "border-line bg-surface text-ink-2 hover:bg-canvas"
-      }`}
-    >
-      {children}
-    </button>
+    <div ref={ref} className="relative">
+      <button
+        type="button"
+        aria-label="更多"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className="grid size-9 place-items-center rounded-lg text-ink-2 hover:bg-hover"
+      >
+        <Icon name="more" size={18} strokeWidth={2} />
+      </button>
+      {open && (
+        <div
+          role="menu"
+          className="absolute top-full right-0 z-30 mt-1 w-56 rounded-card border border-line bg-surface p-1.5 shadow-pop"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className={item}
+            disabled={!canNew}
+            title={canNew ? undefined : "有在途轮次时不可切换"}
+            onClick={() => {
+              setOpen(false);
+              onNew();
+            }}
+          >
+            新对话
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className={item}
+            disabled={!canReplay}
+            onClick={() => {
+              setOpen(false);
+              onReplay();
+            }}
+          >
+            审计回放
+          </button>
+          <div className="mt-1 border-t border-line px-3 pt-2 pb-1 font-mono text-[11px] break-all text-ink-3">
+            会话 {sessionId}
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -88,11 +140,11 @@ export function TopBar() {
     openReplay,
     toggleConsole,
     consoleOpen,
+    panelHint,
+    messages,
     traces,
     pending,
     locked,
-    historyOpen,
-    toggleHistory,
     newConversation,
     openConfirmModal,
   } = useChat();
@@ -103,28 +155,20 @@ export function TopBar() {
   const night = hour >= 22 || hour < 6;
   const left =
     status?.authorized && status.expires_at && bank ? (Date.parse(status.expires_at) - bank.getTime()) / 1000 : null;
+  // 会话标题：这段对话的第一句原话（用户自己的话，不是模型生成的摘要）
+  const first = messages.find((m) => m.role === "user");
+  const title = first?.role === "user" ? first.text : "新对话";
 
   return (
-    <header className="flex h-14 shrink-0 items-center gap-3 border-b border-line bg-surface/90 px-5 backdrop-blur">
-      <div className="flex items-center gap-2.5">
-        <img
-          src={AURIX_LOGO_URL}
-          alt=""
-          width={32}
-          height={32}
-          className="size-8 rounded-[10px] shadow-glow"
-        />
-        <div>
-          <div className="text-[15px] font-semibold leading-tight tracking-[-0.01em]">Aurix</div>
-          <div className="text-[11px] leading-tight text-ink-3">个人银行助手</div>
-        </div>
+    <header className="flex h-14 shrink-0 items-center gap-2 px-5">
+      <div className="min-w-0 flex-1 truncate text-[14px] font-medium text-ink" title={title}>
+        {title}
       </div>
-
       <div
-        className="ml-3 flex items-center gap-2 rounded-lg border border-line bg-canvas px-2.5 py-1.5"
+        className="flex h-8 items-center gap-2 rounded-lg bg-sunken px-2.5"
         title="以澜台银行时钟为准（演示时可能被快进或拨到夜间）"
       >
-        <span className="text-[10px] font-medium tracking-wide text-ink-3">银行时间</span>
+        <span className="text-[12px] text-ink-3">银行时间</span>
         <span className="font-mono text-[12.5px] tabular-nums text-ink">
           {statusError ? "连不上运行时" : bankClock(bankIso)}
         </span>
@@ -160,23 +204,30 @@ export function TopBar() {
         <TrustBadge state="warn" label="未授权 · 去接入" onClick={() => openConfirmModal("authorize")} />
       )}
 
-      <div className="ml-auto flex items-center gap-2">
-        <span className="font-mono text-[11px] text-ink-3" title="会话编号">
-          会话 {sessionId}
-        </span>
-        <ToolButton onClick={toggleHistory} active={historyOpen}>
-          历史对话
-        </ToolButton>
-        <ToolButton onClick={() => void newConversation()} disabled={!!pending} title="有在途轮次时不可切换">
-          新对话
-        </ToolButton>
-        <ToolButton onClick={() => openReplay()} disabled={traces.length === 0}>
-          审计回放
-        </ToolButton>
-        <ToolButton onClick={toggleConsole} active={consoleOpen}>
-          安全控制台
-        </ToolButton>
-      </div>
+      <button
+        type="button"
+        onClick={toggleConsole}
+        aria-label={consoleOpen ? "关闭详情面板" : panelHint ? "打开详情面板（有新内容）" : "打开详情面板"}
+        aria-pressed={consoleOpen}
+        title="详情面板：计划 / 安全 / 审计"
+        className={`relative grid size-9 place-items-center rounded-lg transition-colors ${
+          consoleOpen ? "bg-line text-ink" : "text-ink-2 hover:bg-hover"
+        }`}
+      >
+        <Icon name="panelRight" size={18} />
+        {panelHint && !consoleOpen && (
+          <span
+            className={`absolute top-1.5 right-1.5 size-2 rounded-full border-2 border-canvas ${HINT_DOT[panelHint]}`}
+          />
+        )}
+      </button>
+      <MoreMenu
+        sessionId={sessionId}
+        canNew={!pending}
+        canReplay={traces.length > 0}
+        onNew={() => void newConversation()}
+        onReplay={() => openReplay()}
+      />
     </header>
   );
 }

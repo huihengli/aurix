@@ -6,6 +6,7 @@
 // - 聊天页弹窗（`?embed=dialog` / `?embed=authorize`）：去掉页面外壳，尺寸由父页的弹窗决定。
 import { useCallback, useEffect, useRef, useState } from "react";
 import { bankClock } from "@shared/format";
+import { Icon } from "@shared/Icon";
 import { api, ApiError, type Dialog, type UiSession } from "./api";
 import { Authorize } from "./Authorize";
 import { DialogView } from "./DialogView";
@@ -29,7 +30,9 @@ function Frame({
   return (
     <div className="flex min-h-full min-w-[1100px] flex-col bg-frame">
       <header className="flex h-14 items-center gap-3 px-8 text-white">
-        <div className="grid size-8 place-items-center rounded-lg bg-amber text-[13px] font-bold text-frame">✓</div>
+        <div className="grid size-8 place-items-center rounded-lg bg-amber text-frame">
+          <Icon name="shieldCheck" size={18} strokeWidth={2} />
+        </div>
         <div>
           <div className="text-[15px] font-semibold leading-tight">Aurix 确认窗口</div>
           <div className="text-[11px] leading-tight text-white/60">确认执行器 · 独立于聊天页</div>

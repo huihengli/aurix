@@ -23,7 +23,15 @@ export const PlanViewSchema = z.object({
       confirm: z.string().nullable(),
       irreversible: z.boolean(),
       runs: z.array(
-        z.object({ key: z.string(), status: z.string(), display: z.record(z.string(), z.string()) }),
+        z.object({
+          key: z.string(),
+          status: z.string(),
+          display: z.record(z.string(), z.string()),
+          // 写操作办成后才有（运行时 graph/state.py run_view）：executed = 澜台 EXECUTED，
+          // changed / unchanged = 直接生效接口的 changed。结果字段是白名单，不含余额
+          effect: z.enum(["executed", "changed", "unchanged"]).optional(),
+          result: z.record(z.string(), z.string()).optional(),
+        }),
       ),
     }),
   ),
@@ -67,6 +75,51 @@ export const ReplyKind = z.enum([
 ]);
 export type ReplyKind = z.infer<typeof ReplyKind>;
 
+// 服务卡片（运行时 compose/cards.py）：数字直接取自本轮工具结果，不经大模型。
+// 逐张校验：认不出的卡片丢掉，不让整条回复因为一张卡片失败
+const Money = z.string().regex(/^-?\d{1,12}(\.\d{1,2})?$/);
+const Percent = z.string().regex(/^-?\d{1,5}(\.\d)?%$/);
+
+export const BalanceCardSchema = z.object({
+  type: z.literal("balance"),
+  account_tail: z.string().regex(/^\d{4}$/).optional(),
+  balance: Money.optional(),
+  available: Money.optional(),
+  today_transferred_out: Money.optional(),
+  daily_remaining: Money.optional(),
+  daily_limit: Money.optional(),
+});
+
+export const BillCardSchema = z.object({
+  type: z.literal("bill"),
+  period: z.string(),
+  from: z.string().optional(),
+  to: z.string().optional(),
+  income: Money,
+  expense: Money,
+  net: Money.optional(),
+  categories: z.array(z.object({ label: z.string(), total: Money, share: Percent.optional() })),
+  months: z.array(z.object({ month: z.string(), income: Money, expense: Money })).optional(),
+  previous: z
+    .object({ period: z.string(), expense: Money, change_pct: Percent.optional() })
+    .optional(),
+  partial: z.boolean().optional(),
+});
+
+export const ServiceCardSchema = z.discriminatedUnion("type", [BalanceCardSchema, BillCardSchema]);
+export type ServiceCard = z.infer<typeof ServiceCardSchema>;
+
+/** 逐张解析：不认识或不合格的卡片丢掉 */
+const Cards = z
+  .array(z.unknown())
+  .optional()
+  .transform((xs) =>
+    (xs ?? []).flatMap((x) => {
+      const r = ServiceCardSchema.safeParse(x);
+      return r.success ? [r.data] : [];
+    }),
+  );
+
 export const ChatSchema = z.object({
   session_id: z.string(),
   trace_id: z.string(),
@@ -77,6 +130,7 @@ export const ChatSchema = z.object({
   notices: z.array(z.string()),
   plan_view: PlanViewSchema.nullable().optional(),
   anchor: AnchorSchema.nullable().optional(),
+  cards: Cards,
 });
 export type ChatReply = z.infer<typeof ChatSchema>;
 
@@ -166,6 +220,7 @@ export const HistoryTurnSchema = z.object({
   plan: PlanBriefSchema.nullable(),
   // 与 /chat 的 plan_view 同源的脱敏预览；旧记录可能没有
   plan_view: PlanViewSchema.nullable().optional(),
+  cards: Cards,
 });
 export type HistoryTurn = z.infer<typeof HistoryTurnSchema>;
 

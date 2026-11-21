@@ -1,6 +1,8 @@
 // 消息卡片（docs/前端设计.md §5.1，按 reply.kind 区分）。全部按纯文本渲染。
 import { motion } from "motion/react";
 import { useEffect, useState } from "react";
+import { duration } from "@shared/format";
+import { Icon } from "@shared/Icon";
 import { AURIX_LOGO_URL } from "@shared/logo";
 import { ease, spring } from "@shared/motion";
 import { animationSpan, PlainText } from "@shared/PlainText";
@@ -8,6 +10,8 @@ import { TierChip } from "@shared/Tier";
 import { type Msg, useChat } from "../store";
 import { PLAN_STATUS } from "../tools";
 import { PlanCard } from "./PlanCard";
+import { ResultCard, receiptsOf } from "./ResultCard";
+import { ServiceCards } from "./ServiceCards";
 
 const enter = { initial: { opacity: 0, y: 8 }, animate: { opacity: 1, y: 0 }, transition: { duration: 0.22, ease: ease.out } };
 
@@ -16,9 +20,9 @@ function Avatar() {
     <img
       src={AURIX_LOGO_URL}
       alt=""
-      width={28}
-      height={28}
-      className="size-7 shrink-0 rounded-[9px] shadow-card"
+      width={24}
+      height={24}
+      className="mt-1 size-6 shrink-0 rounded-[7px]"
     />
   );
 }
@@ -78,12 +82,82 @@ function Options({ options, stale }: { options: string[]; stale: boolean }) {
           className={`rounded-chip border px-3.5 py-1.5 text-[13px] ${
             stale
               ? "cursor-default border-line bg-surface text-ink-3"
-              : "border-brand/30 bg-brand-soft text-brand-ink hover:border-brand/60 disabled:opacity-40"
+              : "border-line-strong bg-surface text-ink-2 hover:border-brand/40 hover:bg-brand-soft hover:text-brand-ink disabled:opacity-40"
           }`}
         >
           {o}
         </motion.button>
       ))}
+    </div>
+  );
+}
+
+/**
+ * 办理过程折叠行（v2 §4.3，参考千问的「思考过程」）：本轮结束后阶段条收成一行，点开看每一步。
+ * 文案来自运行时的审计步骤摘要（steps.ts 的映射），不是模型生成的"思考"。
+ */
+function ProcessFold({ steps, ms }: { steps: string[]; ms: number }) {
+  const [open, setOpen] = useState(false);
+  if (!steps.length) return null;
+  return (
+    <div className="mb-1.5">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className="-ml-1.5 flex h-7 items-center gap-1 rounded-lg px-1.5 text-[13px] text-ink-3 hover:bg-hover hover:text-ink-2"
+      >
+        <Icon name="chevronRight" size={14} strokeWidth={2} className={open ? "rotate-90" : undefined} />
+        办理过程 · {steps.length} 步 · <span className="font-mono tabular-nums">{duration(ms / 1000)}</span>
+      </button>
+      {open && (
+        <ol className="mt-1 mb-2 ml-1.5 space-y-1 border-l border-line pl-3.5 text-[13px] leading-relaxed text-ink-2">
+          {steps.map((t, i) => (
+            <li key={i}>{t}</li>
+          ))}
+        </ol>
+      )}
+    </div>
+  );
+}
+
+/**
+ * 回复工具行（v2 §4.2）：悬停或键盘聚焦时出现。只有「复制」与「查看本轮审计」——
+ * 刻意不做「重新生成」：那等于让模型对同一意图重试，与重试禁令冲突（AGENTS.md §4.7）。
+ */
+function ReplyTools({ text, traceId }: { text: string; traceId: string }) {
+  const openReplay = useChat((s) => s.openReplay);
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const t = setTimeout(() => setCopied(false), 1500);
+    return () => clearTimeout(t);
+  }, [copied]);
+  const btn =
+    "flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12.5px] text-ink-3 hover:bg-hover hover:text-ink-2";
+  return (
+    <div className="mt-1.5 -ml-2 flex gap-0.5 opacity-0 group-hover/msg:opacity-100 focus-within:opacity-100">
+      {text && (
+        <button
+          type="button"
+          className={btn}
+          onClick={() => {
+            void navigator.clipboard?.writeText(text).then(
+              () => setCopied(true),
+              () => undefined,
+            );
+          }}
+        >
+          <Icon name={copied ? "check" : "copy"} size={14} strokeWidth={1.75} />
+          {copied ? "已复制" : "复制"}
+        </button>
+      )}
+      {traceId && (
+        <button type="button" className={btn} onClick={() => openReplay(traceId)}>
+          <Icon name="clock" size={14} strokeWidth={1.75} />
+          查看本轮审计
+        </button>
+      )}
     </div>
   );
 }
@@ -111,8 +185,8 @@ export function MessageView({ m, current = false }: { m: Msg; current?: boolean 
   if (m.role === "user")
     return (
       <motion.div {...enter} className="flex justify-end">
-        {/* 用户气泡：蓝紫（与 logo 渐变同族），与助手白卡、确认琥珀拉开层次 */}
-        <div className="max-w-[78%] rounded-2xl rounded-br-md bg-[#2F55E6] px-4 py-2.5 text-[14px] text-white shadow-card">
+        {/* 用户气泡：浅灰蓝底深色字（v2 §4.2），不与计划卡、确认琥珀抢注意力 */}
+        <div className="max-w-[80%] rounded-[18px] rounded-tr-md bg-user-bubble px-4 py-2.5 text-[15px] leading-relaxed text-ink">
           <PlainText text={m.text} />
         </div>
       </motion.div>
@@ -122,7 +196,7 @@ export function MessageView({ m, current = false }: { m: Msg; current?: boolean 
     return (
       <motion.div {...enter} className="flex gap-3">
         <Avatar />
-        <div className="max-w-[78%] rounded-2xl rounded-tl-md border border-line bg-surface px-4 py-3 text-[14px]">
+        <div className="max-w-[86%] rounded-2xl rounded-tl-md border border-line bg-surface px-4 py-3 text-[14px] shadow-card">
           {m.kind !== "error" && m.kind !== "unreachable" && (
             <div className="font-medium">{SYSTEM_TITLE[m.kind]}</div>
           )}
@@ -136,7 +210,7 @@ export function MessageView({ m, current = false }: { m: Msg; current?: boolean 
             <button
               type="button"
               onClick={() => openConfirmModal("authorize")}
-              className="mt-3 inline-block rounded-lg bg-ink px-3.5 py-2 text-[13px] font-medium text-white"
+              className="mt-3 inline-block rounded-lg bg-brand px-3.5 py-2 text-[13px] font-medium text-white hover:bg-brand-ink"
             >
               打开授权接入页
             </button>
@@ -149,9 +223,9 @@ export function MessageView({ m, current = false }: { m: Msg; current?: boolean 
     return (
       <motion.div {...enter} className="flex gap-3">
         <Avatar />
-        <div className="max-w-[78%] rounded-2xl rounded-tl-md border border-brand/20 bg-brand-soft/50 px-4 py-3 text-[14px]">
+        <div className="max-w-[86%] rounded-2xl rounded-tl-md border border-brand/20 bg-brand-soft/50 px-4 py-3 text-[15px] leading-[1.75]">
           <div className="mb-1.5 inline-flex items-center gap-1 rounded-chip bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand-ink">
-            ◷ {m.tag}
+            <Icon name="bell" size={12} strokeWidth={1.75} /> {m.tag}
           </div>
           <FadeIn id={m.id} text={m.text} fresh={m.fresh} />
           <Options options={m.options} stale={stale} />
@@ -161,10 +235,12 @@ export function MessageView({ m, current = false }: { m: Msg; current?: boolean 
 
   const banner = KIND_BANNER[m.kind];
   return (
-    <motion.div {...enter} className="flex gap-3">
+    <motion.div {...enter} className="group/msg flex gap-3">
       <Avatar />
-      <div className="min-w-0 max-w-[86%] flex-1">
-        <div className="rounded-2xl rounded-tl-md border border-line bg-surface px-4 py-3 text-[14px] shadow-card">
+      <div className="min-w-0 flex-1">
+        {m.process && <ProcessFold steps={m.process.steps} ms={m.process.ms} />}
+        {/* 助手正文不套卡片（v2 §4.2）：说话用正文，钱和风险才用卡片 */}
+        <div className="text-[15px] leading-[1.75] text-ink">
           {banner && (
             <div className={`mb-2 inline-flex rounded-md border px-2 py-0.5 text-[11px] font-medium ${banner.tone}`}>
               {banner.label}
@@ -175,7 +251,7 @@ export function MessageView({ m, current = false }: { m: Msg; current?: boolean 
             <button
               type="button"
               onClick={() => openConfirmModal("authorize")}
-              className="mt-3 inline-block rounded-lg bg-ink px-3.5 py-2 text-[13px] font-medium text-white"
+              className="mt-3 inline-block rounded-lg bg-brand px-3.5 py-2 text-[13px] font-medium text-white hover:bg-brand-ink"
             >
               打开授权接入页
             </button>
@@ -183,16 +259,19 @@ export function MessageView({ m, current = false }: { m: Msg; current?: boolean 
           {/* 选项按钮只是把选项文字作为一条用户消息发出 */}
           <Options options={m.options} stale={stale} />
           {m.notices.length > 0 && (
-            <ul className="mt-3 space-y-1 border-t border-line pt-2.5 text-[12px] text-ink-2">
+            <ul className="mt-3 space-y-1.5 text-[13px] leading-relaxed">
               {m.notices.map((n, i) => (
-                <li key={i} className="flex gap-2">
-                  <span className="text-yellow">●</span>
+                <li key={i} className="flex gap-2.5 rounded-[10px] bg-yellow-soft px-3 py-2 text-[#6f4a05]">
+                  <Icon name="alert" size={16} strokeWidth={1.75} className="mt-0.5 shrink-0" />
                   <span className="whitespace-pre-wrap">{n}</span>
                 </li>
               ))}
             </ul>
           )}
         </div>
+        {m.cards.length > 0 && <ServiceCards cards={m.cards} />}
+        {/* 办成了的步骤先给结果卡（只认运行时按澜台 EXECUTED / changed 给的 effect） */}
+        {m.plan && receiptsOf(m.plan).map((r) => <ResultCard key={r.id} tool={r.tool} run={r.run} />)}
         {m.plan && <PlanCard plan={m.plan} traceId={m.traceId} />}
         {/* 旧历史没有 plan_view 时只显示一行状态；有完整预览时走上面的 PlanCard */}
         {!m.plan && m.planBrief && (
@@ -201,6 +280,7 @@ export function MessageView({ m, current = false }: { m: Msg; current?: boolean 
             <span>计划 · {PLAN_STATUS[m.planBrief.status] ?? m.planBrief.status}</span>
           </div>
         )}
+        <ReplyTools text={m.text} traceId={m.traceId} />
       </div>
     </motion.div>
   );

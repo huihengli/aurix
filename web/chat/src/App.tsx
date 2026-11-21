@@ -1,14 +1,13 @@
-// 聊天页（运行时源 http://localhost:8100）：左场景入口、中对话、右安全控制台，顶栏状态。
-// 历史对话从运行时取（刷新页面后这段对话还在），抽屉叠在上面，不占三栏的宽度。
+// 聊天页（运行时源 http://localhost:8100）：左会话栏、中对话（顶栏在对话上方）、右详情面板。
+// 历史对话从运行时取（刷新页面后这段对话还在），列在左侧会话栏里。
 // 授权接入与确认框是页面内的弹窗，但内容由执行器在 iframe 里画（见 components/ConfirmModal）。
 import { AnimatePresence } from "motion/react";
 import { useEffect } from "react";
 import { AuditReplay } from "./components/AuditReplay";
 import { ConfirmModal } from "./components/ConfirmModal";
 import { Conversation } from "./components/Conversation";
-import { HistoryPanel } from "./components/HistoryPanel";
-import { Scenarios } from "./components/Scenarios";
-import { SecurityConsole } from "./components/SecurityConsole";
+import { DetailPanel } from "./components/DetailPanel";
+import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { readConfirmMessage } from "./iframeMessages";
 import { useChat } from "./store";
@@ -71,15 +70,14 @@ export function App() {
   }, [authorized, restore]);
 
   return (
-    <div className="flex h-full min-w-[1100px] flex-col">
-      <TopBar />
-      <div className="flex min-h-0 flex-1">
-        <Scenarios />
+    <div className="flex h-full min-w-[1100px]">
+      <Sidebar />
+      <div className="flex min-w-0 flex-1 flex-col">
+        <TopBar />
         <Conversation />
-        <SecurityConsole />
       </div>
+      <DetailPanel />
       <AuditReplay />
-      <HistoryPanel />
       <AnimatePresence>
         {confirmModal && (
           <ConfirmModal key={confirmModal} mode={confirmModal} onClose={closeConfirmModal} />

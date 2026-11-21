@@ -8,6 +8,7 @@
 // （postMessage），弹窗按这个高度长到刚好；只有内容比屏幕还高时才由弹窗滚动。
 import { useEffect, useRef, useState } from "react";
 import { motion } from "motion/react";
+import { Icon } from "@shared/Icon";
 import { ease } from "@shared/motion";
 import { EXECUTOR_URL } from "../api";
 import { EXECUTOR_ORIGIN } from "../iframeMessages";
@@ -156,8 +157,9 @@ export function ConfirmModal({ mode, onClose }: { mode: ConfirmModalMode; onClos
         className={`flex max-h-[calc(100vh-32px)] ${width} flex-col overflow-hidden rounded-[18px] bg-paper shadow-[0_28px_80px_-20px_rgba(16,24,40,0.45)] ring-1 ring-black/10 outline-none`}
       >
         <header className="flex h-9 shrink-0 items-center gap-2 border-b border-line bg-surface px-3.5">
-          <span className="grid size-4 shrink-0 place-items-center rounded-[5px] bg-amber text-[9px] font-bold text-white">
-            ✓
+          {/* 确认窗口的琥珀色标记。amber 令牌只在确认应用里定义，聊天页这里直接写色值（与之相同） */}
+          <span className="grid size-4 shrink-0 place-items-center rounded-[5px] bg-[#e0a43a] text-white">
+            <Icon name="shieldCheck" size={11} strokeWidth={2.25} />
           </span>
           <span className="shrink-0 text-[12.5px] font-medium text-ink">{title}</span>
           <span className="truncate font-mono text-[10px] text-ink-3">{EXECUTOR_ORIGIN}</span>
@@ -167,17 +169,17 @@ export function ConfirmModal({ mode, onClose }: { mode: ConfirmModalMode; onClos
               onClick={reload}
               aria-label="重新加载弹窗内容"
               title="连不上执行器时点这里重新加载"
-              className="grid size-7 place-items-center rounded-md text-[13px] text-ink-3 transition-colors hover:bg-sunken hover:text-ink"
+              className="grid size-7 place-items-center rounded-md text-ink-3 transition-colors hover:bg-sunken hover:text-ink"
             >
-              ↻
+              <Icon name="refresh" size={14} strokeWidth={1.75} />
             </button>
             <button
               type="button"
               onClick={onClose}
               aria-label="关闭弹窗"
-              className="grid size-7 place-items-center rounded-md text-[15px] leading-none text-ink-3 transition-colors hover:bg-sunken hover:text-ink"
+              className="grid size-7 place-items-center rounded-md text-ink-3 transition-colors hover:bg-sunken hover:text-ink"
             >
-              ×
+              <Icon name="x" size={15} strokeWidth={1.75} />
             </button>
           </div>
         </header>

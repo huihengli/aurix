@@ -327,3 +327,25 @@ def test_summary_is_single_line(tmp_path: Path, clock: FixedClock) -> None:
         assert store.conversations(USER)[0]["summary"] == "第一行 第二行"
     finally:
         store.close()
+
+
+def test_cards_roundtrip_and_old_records_default_empty(tmp_path: Path, clock: FixedClock) -> None:
+    """服务卡片随轮次存进历史，刷新后能画回来；没有卡片的旧记录读回空列表。"""
+    store = make(tmp_path, clock)
+    try:
+        card = {"type": "balance", "account_tail": "1001", "available": "50800.00"}
+        store.append(
+            session_id="web_1",
+            user_id=USER,
+            user="我还有多少钱",
+            assistant="余额见卡片。",
+            trace_id="trc_0001",
+            kind="reply",
+            cards=[card],
+        )
+        turn(store, n=2)
+        got = store.turns("web_1", USER)
+        assert got[0]["cards"] == [card]
+        assert got[1]["cards"] == []
+    finally:
+        store.close()
