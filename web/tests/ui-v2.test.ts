@@ -1,4 +1,4 @@
-// v2 新增的纯函数：首屏问候按银行时钟分时段；办理过程折叠行的步骤整理
+// v2 新增的纯函数：首屏问候按银行时钟分时段；办理过程行的步骤整理
 import { describe, expect, it } from "vitest";
 import { greeting } from "../chat/src/components/EmptyState";
 import { processSteps } from "../chat/src/store";
@@ -31,7 +31,7 @@ describe("办理过程步骤", () => {
     ).toEqual(["正在读懂你的意思", "正在查收款人", "正在整理话术，马上发给你"]);
   });
 
-  it("没有进度时为空（折叠行不显示）", () => {
+  it("没有进度时为空（办理过程行不显示）", () => {
     expect(processSteps([])).toEqual([]);
   });
 });

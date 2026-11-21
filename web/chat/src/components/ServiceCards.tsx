@@ -10,12 +10,17 @@ type Bill = Extract<ServiceCard, { type: "bill" }>;
 
 const CARD = "mt-3 max-w-[520px] rounded-card border border-line bg-surface p-5 shadow-card";
 
+/** 卡片属于哪个账户：「活期账户 · 尾号 1001」。一轮里常各账户各一张，不标就分不清 */
+function accountLabel(c: { account_tail?: string; account_name?: string }): string {
+  return [c.account_name, c.account_tail && `尾号 ${c.account_tail}`].filter(Boolean).join(" · ");
+}
+
 function BalanceCard({ c }: { c: Balance }) {
   const hero = c.available ?? c.balance;
   return (
     <section aria-label="余额" className={CARD}>
       <div className="text-[13px] text-ink-3">
-        可用余额{c.account_tail ? ` · 账户尾号 ${c.account_tail}` : ""}
+        可用余额{accountLabel(c) && ` · ${accountLabel(c)}`}
       </div>
       {hero && (
         <div className="mt-1 text-[28px] leading-tight font-semibold tracking-[-0.02em] tabular-nums">
@@ -117,7 +122,7 @@ function Months({ months }: { months: NonNullable<Bill["months"]> }) {
 
 function BillCard({ c }: { c: Bill }) {
   return (
-    <section aria-label={periodTitle(c)} className={CARD}>
+    <section aria-label={[periodTitle(c), accountLabel(c)].filter(Boolean).join(" · ")} className={CARD}>
       <div className="flex items-baseline gap-2">
         <span className="text-[14px] font-semibold text-ink">{periodTitle(c)}</span>
         {c.from && c.to && (
@@ -126,6 +131,7 @@ function BillCard({ c }: { c: Bill }) {
           </span>
         )}
       </div>
+      {accountLabel(c) && <div className="mt-0.5 text-[12.5px] text-ink-2">{accountLabel(c)}</div>}
       <div className="mt-3 grid grid-cols-3 gap-3">
         <div>
           <div className="text-[12px] text-ink-3">支出</div>

@@ -93,30 +93,14 @@ function Options({ options, stale }: { options: string[]; stale: boolean }) {
 }
 
 /**
- * 办理过程折叠行（v2 §4.3，参考千问的「思考过程」）：本轮结束后阶段条收成一行，点开看每一步。
- * 文案来自运行时的审计步骤摘要（steps.ts 的映射），不是模型生成的"思考"。
+ * 办理过程行（v2 §4.3）：本轮结束后阶段条收成一行，只显示步数与用时。
+ * 不做展开：各步只是固定的进度文案，没有可看的细节；要看这一轮做了什么去「查看本轮审计」。
  */
-function ProcessFold({ steps, ms }: { steps: string[]; ms: number }) {
-  const [open, setOpen] = useState(false);
+function ProcessLine({ steps, ms }: { steps: string[]; ms: number }) {
   if (!steps.length) return null;
   return (
-    <div className="mb-1.5">
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        aria-expanded={open}
-        className="-ml-1.5 flex h-7 items-center gap-1 rounded-lg px-1.5 text-[13px] text-ink-3 hover:bg-hover hover:text-ink-2"
-      >
-        <Icon name="chevronRight" size={14} strokeWidth={2} className={open ? "rotate-90" : undefined} />
-        办理过程 · {steps.length} 步 · <span className="font-mono tabular-nums">{duration(ms / 1000)}</span>
-      </button>
-      {open && (
-        <ol className="mt-1 mb-2 ml-1.5 space-y-1 border-l border-line pl-3.5 text-[13px] leading-relaxed text-ink-2">
-          {steps.map((t, i) => (
-            <li key={i}>{t}</li>
-          ))}
-        </ol>
-      )}
+    <div className="mb-1.5 flex h-7 items-center text-[13px] text-ink-3">
+      办理过程 · {steps.length} 步 · <span className="ml-1 font-mono tabular-nums">{duration(ms / 1000)}</span>
     </div>
   );
 }
@@ -238,7 +222,7 @@ export function MessageView({ m, current = false }: { m: Msg; current?: boolean 
     <motion.div {...enter} className="group/msg flex gap-3">
       <Avatar />
       <div className="min-w-0 flex-1">
-        {m.process && <ProcessFold steps={m.process.steps} ms={m.process.ms} />}
+        {m.process && <ProcessLine steps={m.process.steps} ms={m.process.ms} />}
         {/* 助手正文不套卡片（v2 §4.2）：说话用正文，钱和风险才用卡片 */}
         <div className="text-[15px] leading-[1.75] text-ink">
           {banner && (

@@ -72,7 +72,7 @@ export function App() {
   return (
     <div className="flex h-full min-w-[1100px]">
       <Sidebar />
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <TopBar />
         <Conversation />
       </div>
