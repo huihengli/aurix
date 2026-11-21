@@ -25,6 +25,7 @@ from aurix_agent.analysis.cache import AnalysisError, TxnCache
 from aurix_agent.analysis.tools import ANALYSIS_TOOLS, BillAnalyst
 from aurix_agent.audit import AuditEvent, AuditLog
 from aurix_agent.bank import BankClient, BankError, ErrorCode
+from aurix_agent.compose.cards import TurnCards
 from aurix_agent.graph.state import SessionState
 from aurix_agent.graph.tools import READ_TOOLS, strip_nulls
 from aurix_agent.ingress.guard import scan_data
@@ -146,6 +147,8 @@ class ToolGateway:
         self.bank = bank
         self.audit = audit
         self.analyst = BillAnalyst(TxnCache())
+        # 本轮只读工具结果整理出的服务卡片（compose/cards.py）：数字直接取自工具结果，不经大模型
+        self.cards = TurnCards()
 
     def begin_turn(self) -> None:
         """每轮开始：流水缓存只在一轮内有效（本轮之前办理的转账、支付要能看到）。"""
@@ -196,6 +199,8 @@ class ToolGateway:
             self.audit.append(
                 AuditEvent.BREAKER, {"event": "INJECTION", "source": name, "fields": flagged}
             )
+        else:
+            self.cards.add(name, result.data)
         cleaned = ingest_data(result.data, self.state.vault, turn=self.state.turn)
         clean = _trim(name, label_hints(cleaned))
         self.audit.append(
@@ -266,6 +271,8 @@ class ToolGateway:
             self.audit.append(
                 AuditEvent.BREAKER, {"event": "INJECTION", "source": name, "fields": flagged}
             )
+        else:
+            self.cards.add(name, run.data)
         clean = ingest_data(run.data, self.state.vault, turn=self.state.turn)
         self.audit.append(
             AuditEvent.TOOL_CALL,

@@ -120,6 +120,8 @@ class Reply:
     plan: dict[str, Any] | None = None
     plan_view: dict[str, Any] | None = None  # 计划预览（PlanRun.view），前端画 DAG 用
     anchor: dict[str, Any] | None = None
+    # 服务卡片（compose/cards.py）：本轮只读工具结果的白名单整理，数字不经大模型
+    cards: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -309,6 +311,8 @@ class Session:
         self._current_trace = trace
         with trace_scope(trace):
             st.turn += 1
+            # 每轮一开始就清空卡片：越权、熔断等提前返回的分支不经过 begin_turn
+            self.gateway.cards.clear()
             ing = ingest_text(text, st.vault, source=RefSource.USER, turn=st.turn)
             self._turn_text = ing.text
             guard = scan_user_text(ing.text)
@@ -979,7 +983,8 @@ class Session:
         self.state.history.append(
             Turn(user=user_text, assistant=history, plan=plan, trace_id=trace)
         )
-        self._record(user_text, body, trace, kind, options)
+        cards = self.gateway.cards.snapshot()
+        self._record(user_text, body, trace, kind, options, cards)
         self.audit.append(
             AuditEvent.REPLY,
             {
@@ -989,7 +994,7 @@ class Session:
             },
             trace_id=trace,
         )
-        return Reply(body, trace, kind, options or [], list(dict.fromkeys(notices)))
+        return Reply(body, trace, kind, options or [], list(dict.fromkeys(notices)), cards=cards)
 
     def _record(
         self,
@@ -998,6 +1003,7 @@ class Session:
         trace: str,
         kind: str,
         options: list[str] | None,
+        cards: list[dict[str, Any]] | None = None,
     ) -> None:
         """把这一轮写进对话历史（聊天页回看用，`graph/history.py`）。
 
@@ -1019,6 +1025,7 @@ class Session:
                 options=options,
                 plan=self._plan_brief(trace),
                 plan_view=self._plan_view(trace),
+                cards=cards,
             )
         except Exception:  # 历史是只读回看用的，任何失败都不能影响对话本身
             log.exception("对话历史保存失败")
