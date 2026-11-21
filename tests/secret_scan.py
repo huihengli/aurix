@@ -81,7 +81,7 @@ RULES: tuple[Rule, ...] = (
         "env_secret_assignment",
         re.compile(
             r"(?im)^\s*(?:export\s+)?[A-Za-z0-9_]*(?:API_KEY|SECRET|TOKEN|LINK_KEY|VAULT_KEY|PASSWORD)"
-            r"\s*=\s*[\"']?"
+            r"\s*(?:=|:)\s*[\"']?"
             r"(?!(?:<|\$\{?|\*{3}|xxx|redact|placeholder|none|null|empty|changeme|your))"
             r"([A-Za-z0-9_+/=-]{16,})[\"']?\s*$"
         ),
