@@ -8,7 +8,16 @@ import { TierChip } from "@shared/Tier";
 import { SCENARIOS } from "../scenarios";
 import { useChat } from "../store";
 
-function ScenarioMenu({ onPick, onClose }: { onPick: (text: string) => void; onClose: () => void }) {
+/** 首屏输入框在页面中部，菜单向下展开；底部输入框向上展开。 */
+function ScenarioMenu({
+  onPick,
+  onClose,
+  down,
+}: {
+  onPick: (text: string) => void;
+  onClose: () => void;
+  down: boolean;
+}) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
@@ -27,7 +36,7 @@ function ScenarioMenu({ onPick, onClose }: { onPick: (text: string) => void; onC
     <div
       ref={ref}
       role="menu"
-      className="absolute bottom-full left-0 z-20 mb-2 max-h-[60vh] w-[360px] overflow-y-auto rounded-card border border-line bg-surface p-2 shadow-pop"
+      className={`absolute left-0 z-20 ${down ? "top-full mt-2" : "bottom-full mb-2"} max-h-[60vh] w-[360px] overflow-y-auto rounded-card border border-line bg-surface p-2 shadow-pop`}
     >
       {SCENARIOS.map((sc) => (
         <div key={sc.id} className="px-2 py-1.5">
@@ -124,6 +133,7 @@ export function Composer({ variant = "dock" }: { variant?: "hero" | "dock" }) {
           </button>
           {menu && (
             <ScenarioMenu
+              down={hero}
               onClose={() => setMenu(false)}
               onPick={(t) => {
                 setDraft(t);
