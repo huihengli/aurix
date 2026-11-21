@@ -339,8 +339,8 @@ P2 涉及消息结构改动，落地前需要更新 `docs/前端设计.md` 的�
 
 | # | 内容 | 必要性 | 为什么 |
 |---|---|---|---|
-| L1 | **确认各操作类型 `result` 的字段**，补进接口文档 §4.2。至少：`transfer` / `merchant_payment` 的 `transaction_id`、`executed_at`、`fee`；`deposit_create` 的 `holding_id`、`maturity_date`；`wealth_subscribe` / `wealth_redeem` 的 `shares`、`nav`；卡片类的 `card_no_masked`、`status_text` | 必需（只是确认 + 文档） | 文档只写了"随操作类型而异"。Aurix 的字段白名单（运行时 `_RESULT_KEYS`、执行器 `outcome.py`）是按实测写的，联调测试没有断言这些字段。结果卡要直接显示它们，字段名必须稳定 |
-| L2 | **确认 `executed_at` 用银行时钟、带时区偏移**，与 `GET /api/v1/clock` 同一时区 | 必需（只是确认） | 结果卡显示执行时间；演示会拨钟，必须是银行时间而不是服务器本机时间 |
+| L1 | **（已完成）确认各操作类型 `result` 的字段**，补进接口文档 §4.2。至少：`transfer` / `merchant_payment` 的 `transaction_id`、`executed_at`、`fee`；`deposit_create` 的 `holding_id`、`maturity_date`；`wealth_subscribe` / `wealth_redeem` 的 `shares`、`nav`；卡片类的 `card_no_masked`、`status_text` | 必需（只是确认 + 文档） | 文档只写了"随操作类型而异"。Aurix 的字段白名单（运行时 `_RESULT_KEYS`、执行器 `outcome.py`）是按实测写的，联调测试没有断言这些字段。结果卡要直接显示它们，字段名必须稳定 |
+| L2 | **（已完成）确认 `executed_at` 用银行时钟、带时区偏移**，与 `GET /api/v1/clock` 同一时区 | 必需（只是确认） | 结果卡显示执行时间；演示会拨钟，必须是银行时间而不是服务器本机时间 |
 | L3 | （可选）流水汇总接口，如 `GET /api/v1/accounts/{id}/transactions/summary?from&to&group_by=merchant_category\|category\|month` | 不必需 | 现在运行时按页拉流水自己汇总（每页 100 条、最多 30 页，超出会标记 `truncated`）。演示数据量远不到上限。只有数据量变大、或想让账单卡的数字由银行权威给出时才需要 |
 
 不需要澜台做的（避免误提）：
@@ -387,5 +387,7 @@ P2 涉及消息结构改动，落地前需要更新 `docs/前端设计.md` 的�
 | P1.9 计划卡要素行 | 已做 | `PlanCard.tsx` + `planFacts.ts` + `web/shared/KeyValueRow.tsx`。要素在折叠态就显示（金额是最重要的信息，不该藏在展开后）；展开态是步骤链缩略与日累计，完整 DAG 在面板 |
 | P1.10 提示条 | 已做 | 随 P0.2 一起完成 |
 | 回复悬停工具行 | 已做 | `MessageView.tsx` 的 `ReplyTools`：复制、查看本轮审计（无重新生成） |
-| P2 结果卡、服务卡片 | 未做 | 主要是运行时改动；澜台只需确认 `result` 字段与 `executed_at` 时区，见 §6.1 |
-| P2 确认框付款账户行 | 已有 | 执行器已渲染"付款账户"，只剩样式统一 |
+| P2.11 结果卡 | 已做 | 运行时 `graph/state.py` 的 `run_view`（`effect` + 白名单 `result`）；前端 `ResultCard.tsx` |
+| P2.12 余额卡 / 账单卡 | 已做 | 运行时 `compose/cards.py` + `ToolGateway.cards`，`/chat` 与历史的 `cards` 字段；前端 `ServiceCards.tsx`（逐张 zod 校验） |
+| P2.13 确认框付款账户行 | 已做 | 执行器早已渲染；`DialogView.tsx` 把它并到金额 hero 下方 |
+| 澜台 L1 / L2 | 已确认 | 澜台已补接口文档 §4.2.1（result 字段）与 §4.2.2（`executed_at` 时间基准） |
