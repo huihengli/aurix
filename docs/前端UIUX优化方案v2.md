@@ -274,7 +274,7 @@ v2 的方向一句话：**对话归 Claude 的克制，资金归支付宝的确�
 
 本轮只做细节，不动结构与安全规则：
 
-- 金额 hero 下方增加一行"付款账户 · 尾号"（如澜台返回），参考支付宝收银台的"付款方式"行。
+- 付款账户行已存在（执行器按澜台 `summary.from` 渲染）；本轮只把它排在金额 hero 正下方，参考支付宝收银台的"付款方式"行。
 - 要素行改用与聊天页相同的 `KeyValueRow` 规格（左标签 13px ink-3，右值 14px ink），但配色仍用确认应用自己的纸面/琥珀令牌。
 - 确认/拒绝按钮保持等大对称。
 
@@ -322,15 +322,31 @@ v2 的方向一句话：**对话归 Claude 的克制，资金归支付宝的确�
 | 9 | 计划卡要素行 + `KeyValueRow` | 金额/收款人只来自结构化字段；缺失时不显示 |
 | 10 | `notices` 提示条样式 | 图标 + 文案，不只靠颜色 |
 
-### P2 · 需要运行时配合
+### P2 · 需要运行时配合（澜台基本不用改）
 
-| # | 项 | 依赖 |
-|---|---|---|
-| 11 | 结果卡 | 运行时在回复里提供已脱敏的 `results`（状态、金额、对方尾号、流水号、时间）；只对 `EXECUTED` 渲染"已执行" |
-| 12 | 账单 / 余额服务卡片（迷你图） | 运行时提供结构化的只读查询结果；数字必须与工具结果逐一对应（与 `compose/grounding.py` 同源） |
-| 13 | 确认框付款账户行 | 澜台 prepare 返回中已有付款账户字段时才显示 |
+逐项核对 `docs/澜台Agent接口文档.md` 与现有代码后的结论：**P2 需要的数据澜台都已经给了**，
+缺的是 Aurix 运行时把它们以结构化字段交给前端。澜台侧只有两项字段确认和一项可选优化（§6.1）。
 
-P2 涉及接口改动，落地前需要更新 `docs/前端设计.md` 的消息结构说明和 `docs/Agent详细设计.md` 的回复防幻觉章节。
+| # | 项 | 数据来源（已有） | 缺口在哪 | 工作量 |
+|---|---|---|---|---|
+| 11 | 结果卡 | 澜台 `get_operation` 终态 `result`（`transaction_id`、`executed_at`、`fee`、`holding_id`…）+ `summary`（`to`、`amount`、`memo`、`product`…）。运行时已把 `result` 裁剪后存进节点（`graph/runner.py` 的 `_RESULT_KEYS`），金额、对方尾号已在节点 `display` 里 | 运行时：`plan_view.nodes[].runs[]` 目前只带 `key / status / display`，需增加裁剪后的 `result`（只放 `transaction_id`、`executed_at`、`fee`，不放余额）。前端：`status=EXECUTED` 渲染"已执行"结果卡；直接生效接口（冻结卡等）按 `changed` 渲染"已生效 / 无需变更" | 运行时小改 + 前端新组件 |
+| 12 | 账单 / 余额服务卡片 | 账单：运行时 `analysis/reports.py` 已从 `list_transactions` 确定性算出月报（收支、按品类分组、Top 支出、环比）。余额：`get_balance` | 运行时：回复里增加 `cards` 数组，原样携带报表/余额工具结果中的数字（不经大模型），前端只画图；`compose/grounding.py` 校验正文数字时，卡片数字视为同一份来源 | 运行时中改 + 前端新组件 |
+| 13 | 确认框付款账户行 | 澜台 prepare / `GET /api/exec/operations/{id}` 的 `summary.from`（如"活期账户 ****1001"） | **已实现**：执行器 `dialog/templates.py` 已渲染"付款账户"行。本轮只需按 §4.8 统一要素行样式 | 仅样式 |
+
+P2 涉及消息结构改动，落地前需要更新 `docs/前端设计.md` 的消息结构说明和 `docs/Agent详细设计.md` 的回复防幻觉章节（"卡片数字来自工具结果、不经大模型"写进防幻觉规则）。
+
+#### 6.1 需要澜台确认或提供的
+
+| # | 内容 | 必要性 | 为什么 |
+|---|---|---|---|
+| L1 | **确认各操作类型 `result` 的字段**，补进接口文档 §4.2。至少：`transfer` / `merchant_payment` 的 `transaction_id`、`executed_at`、`fee`；`deposit_create` 的 `holding_id`、`maturity_date`；`wealth_subscribe` / `wealth_redeem` 的 `shares`、`nav`；卡片类的 `card_no_masked`、`status_text` | 必需（只是确认 + 文档） | 文档只写了"随操作类型而异"。Aurix 的字段白名单（运行时 `_RESULT_KEYS`、执行器 `outcome.py`）是按实测写的，联调测试没有断言这些字段。结果卡要直接显示它们，字段名必须稳定 |
+| L2 | **确认 `executed_at` 用银行时钟、带时区偏移**，与 `GET /api/v1/clock` 同一时区 | 必需（只是确认） | 结果卡显示执行时间；演示会拨钟，必须是银行时间而不是服务器本机时间 |
+| L3 | （可选）流水汇总接口，如 `GET /api/v1/accounts/{id}/transactions/summary?from&to&group_by=merchant_category\|category\|month` | 不必需 | 现在运行时按页拉流水自己汇总（每页 100 条、最多 30 页，超出会标记 `truncated`）。演示数据量远不到上限。只有数据量变大、或想让账单卡的数字由银行权威给出时才需要 |
+
+不需要澜台做的（避免误提）：
+- **付款账户字段**：`summary.from` 已有。
+- **余额进结果卡**：刻意不做。Agent 视图按最小披露不含 `balance_after`（接口文档 §4.2），结果卡也不显示余额；要看余额走 `get_balance`。
+- **结果卡的对方尾号**：运行时节点 `display.payee` 已是"户名（尾号xxxx）"。
 
 ---
 
@@ -371,4 +387,5 @@ P2 涉及接口改动，落地前需要更新 `docs/前端设计.md` 的消息�
 | P1.9 计划卡要素行 | 已做 | `PlanCard.tsx` + `planFacts.ts` + `web/shared/KeyValueRow.tsx`。要素在折叠态就显示（金额是最重要的信息，不该藏在展开后）；展开态是步骤链缩略与日累计，完整 DAG 在面板 |
 | P1.10 提示条 | 已做 | 随 P0.2 一起完成 |
 | 回复悬停工具行 | 已做 | `MessageView.tsx` 的 `ReplyTools`：复制、查看本轮审计（无重新生成） |
-| P2 结果卡、服务卡片、确认框付款账户行 | 未做 | 需要运行时 / 澜台配合，见 §6 |
+| P2 结果卡、服务卡片 | 未做 | 主要是运行时改动；澜台只需确认 `result` 字段与 `executed_at` 时区，见 §6.1 |
+| P2 确认框付款账户行 | 已有 | 执行器已渲染"付款账户"，只剩样式统一 |
