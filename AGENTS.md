@@ -143,6 +143,7 @@ cp .env.example .env                               # 填写 LLM_BASE_URL / LLM_A
 | 命令 | 用途 |
 |---|---|
 | `.venv/Scripts/python -m pytest` | 测试（联调用例默认跳过） |
+| `.venv/Scripts/python tests/secret_scan.py` | 仓库密钥扫描：令牌与密钥不得入库（CI 第一个跑它，`pytest` 里也有一遍） |
 | `LANTAI_IT=1 .venv/Scripts/python -m pytest tests/integration` | 对本地澜台联调（先在澜台签发 Agent 令牌并填入 `.env`，不要求重置数据） |
 | `.venv/Scripts/python -m ruff check src tests evals` | lint |
 | `.venv/Scripts/python -m ruff format src tests evals` | 格式化 |

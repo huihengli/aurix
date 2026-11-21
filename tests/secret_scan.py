@@ -1,14 +1,17 @@
 """仓库密钥扫描：真实形态的令牌与密钥不得进入仓库。
 
-为什么不用 gitleaks / trufflehog：它们靠熵值判断，而本仓库 `tests/` 里成批写着故意用的
-假令牌（`lt_a_test_agent_token_0001` 之类），跑起来要么满屏误报、要么在 CI 里再维护一份
-baseline 和一长串白名单；两者都要在流水线里多下一个二进制、多一层网络依赖。这里改按
-"形状"判断（澜台令牌前缀、OpenAI 兼容 `sk-`、Bearer、PEM、AWS、JWT、密钥赋值），配上
-一份**显式登记的假令牌清单**——新增假令牌必须来这里登记，登记这个动作本身就是
-"我确认这不是真密钥"，比白名单正则更难蒙混过去。
+**扫描范围由 git 决定**：已追踪的文件 + 尚未被 `.gitignore` 排除的新文件。这件事只有 git
+分得清——开发者本机的 `.env` 被 `.gitignore` 排除，所以不在范围内；而一旦有人 `git add -f`
+把它强行加进仓库，它就成了已追踪文件，照样会被扫到（`actions/checkout` 也会把它检出到
+CI 的工作区）。按路径写死的白名单做不到这一点。
 
-同时守住 `.env`：真实密钥只放在本地 `.env`（`.gitignore` 已排除，CI 的干净检出里不存在），
-仓库里的 `.env.example` 每一项都必须留空或写占位符。
+**假令牌只认精确值**：`tests/` 里成批写着故意用的假令牌，这些值逐条登记在 `FIXTURE_VALUES`。
+不按"名字里带 test/fake"之类的特征放过——测试环境的凭据同样能访问测试资源，`sk-test-…`
+这种写法并不能证明它安全，靠它放行等于给扫描器留了后门。
+
+为什么不用 gitleaks / trufflehog：它们靠熵值判断，对上面这批假令牌只能靠 CI 里维护一份
+baseline 和一长串白名单；两者都要在流水线里多下一个二进制。这里按形状判断（澜台令牌前缀、
+OpenAI 兼容 `sk-`、Bearer、PEM、AWS、JWT、密钥赋值），配上显式登记的假令牌清单。
 
 用法（CI 的 `secrets` job 直接跑这一条，不需要装任何依赖）：
 
@@ -20,12 +23,15 @@ baseline 和一长串白名单；两者都要在流水线里多下一个二进�
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
+import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+GIT = "git"
 
 
 @dataclass(frozen=True)
@@ -97,48 +103,23 @@ RULES: tuple[Rule, ...] = (
     ),
 )
 
-# 假令牌清单：`tests/` 与文档里**故意**使用的固定值。新增假令牌要在这里登记一行，
-# 否则扫描会失败——这正是想要的效果（也让评审一眼看清哪些是真、哪些是假）。
+# 假令牌清单：`tests/` 与入库的评测记录里**故意**使用的固定值。只认精确值，不给正则开口子
+# ——新增假令牌要在这里登记一行，登记这个动作本身就是"我确认这不是真密钥"。
 FIXTURE_VALUES: frozenset[str] = frozenset(
     {
         "lt_a_test_agent_token_0001",  # tests/fake_lantai.py：假澜台签发的 Agent 令牌
         "lt_x_test_executor_token_0001",  # tests/fake_lantai.py：假澜台签发的执行器令牌
         "lt_a_test_token_abcdef",  # tests/test_bank_client.py
         "lt_x_secret_exec_token",  # tests/test_bank_client.py：验证报错不回显令牌
+        "lt_a_should_not_leak",  # tests/test_analysis_sandbox.py：验证沙箱不带环境变量
         "lt_a_agent_token",  # tests/test_executor_units.py
         "lt_a_first_token",  # tests/test_user_guard.py
         "lt_a_second_token",  # tests/test_user_guard.py
         "secret-approval-token",  # tests/test_s5_persistence.py：验证快照会丢掉密钥
+        "sk-test-0123456789abcdef",  # tests/test_llm_openai_compat.py
+        "test-internal-link-key-0123456789abcdef",  # tests/executor_harness.py
     }
 )
-
-# 兜底：值里带独立的 test / fake / dummy / example / placeholder 词，一眼是假货
-# （真密钥是随机串，不会拼出这些词；要求用 - 或 _ 分隔，进一步压掉巧合）。
-FIXTURE_MARKER = re.compile(
-    r"(?:^|[-_])(?:test|fake|dummy|example|placeholder|should[-_]not)(?:[-_]|$)", re.IGNORECASE
-)
-
-# 不扫的目录：构建产物、依赖、缓存、本地工具目录与运行时数据（都在 .gitignore 里）。
-SKIP_DIRS: frozenset[str] = frozenset(
-    {
-        ".git",
-        ".venv",
-        ".claude",
-        ".agents",
-        ".mimocode",
-        "node_modules",
-        "__pycache__",
-        ".mypy_cache",
-        ".pytest_cache",
-        ".ruff_cache",
-        "var",
-        "dist",
-        "static",  # 前端构建产物（src/aurix_agent/runtime/static 与 src/aurix_executor/static）
-    }
-)
-
-# 不扫的相对路径：本地真实密钥文件（.gitignore 已排除）、宣传素材目录（不入库）
-SKIP_PATHS: frozenset[str] = frozenset({".env", "docs/宣传"})
 
 MAX_BYTES = 2_000_000
 
@@ -160,7 +141,7 @@ def mask(value: str) -> str:
 
 
 def _is_fixture(value: str) -> bool:
-    return value in FIXTURE_VALUES or bool(FIXTURE_MARKER.search(value))
+    return value in FIXTURE_VALUES
 
 
 def scan_text(text: str, path: str = "<text>") -> list[Finding]:
@@ -176,14 +157,34 @@ def scan_text(text: str, path: str = "<text>") -> list[Finding]:
     return findings
 
 
-def iter_files(root: Path = ROOT) -> Iterator[Path]:
-    for path in sorted(root.rglob("*")):
-        if not path.is_file():
-            continue
-        rel = path.relative_to(root).as_posix()
-        if rel in SKIP_PATHS or any(part in SKIP_DIRS for part in path.relative_to(root).parts):
-            continue
-        yield path
+def repo_files(root: Path = ROOT) -> list[str]:
+    """仓库内容：已追踪的文件 + 未被 `.gitignore` 排除的新文件（相对路径，按名字排序）。
+
+    取不到清单就报错而不是当作"没问题"：扫描范围算不出来时静默通过，等于把门禁关掉。
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        sink = Path(tmp) / "files.z"
+        try:
+            # 子进程的 stdout 直接写成文件：不经过管道，任何环境下都能跑
+            with sink.open("wb") as fh:
+                proc = subprocess.run(  # noqa: S603  固定参数、不经 shell、没有外部输入
+                    [GIT, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                    cwd=root,
+                    stdout=fh,
+                    stderr=subprocess.DEVNULL,
+                )
+        except OSError as e:
+            raise RuntimeError(
+                f"密钥扫描需要 git（找不到 {GIT}）：扫描范围由 git 决定，"
+                "请确认在仓库目录里运行、且 git 可用"
+            ) from e
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"`{GIT} ls-files` 失败（退出码 {proc.returncode}）："
+                f"{root} 可能不是 git 仓库，扫描范围无法确定"
+            )
+        data = sink.read_bytes()
+    return sorted(name for name in data.decode("utf-8", "surrogateescape").split("\0") if name)
 
 
 def _read_text(path: Path) -> str | None:
@@ -193,7 +194,7 @@ def _read_text(path: Path) -> str | None:
             return None
         raw = path.read_bytes()
     except OSError:
-        return None
+        return None  # 已删除但仍在索引里的文件
     if b"\x00" in raw:
         return None
     try:
@@ -202,13 +203,18 @@ def _read_text(path: Path) -> str | None:
         return None
 
 
+def iter_files(root: Path = ROOT) -> Iterator[tuple[str, Path]]:
+    for rel in repo_files(root):
+        yield rel, root / rel
+
+
 def scan_repo(root: Path = ROOT) -> list[Finding]:
     findings: list[Finding] = []
-    for path in iter_files(root):
+    for rel, path in iter_files(root):
         text = _read_text(path)
         if text is None:
             continue
-        findings.extend(scan_text(text, path.relative_to(root).as_posix()))
+        findings.extend(scan_text(text, rel))
     return findings
 
 

@@ -43,7 +43,9 @@ jobs:
           python-version: "3.11"
 
       # 只用标准库、不装依赖：几秒钟出结果，密钥泄露先于其它门禁报出来。
-      # 规则与假令牌清单在 tests/secret_scan.py；同一套扫描在 pytest 里还有一遍（tests/test_secret_scan.py）。
+      # 扫描范围由 git 决定（已追踪的文件 + 未被 .gitignore 排除的新文件）：本机 .env 不在范围内，
+      # 被 `git add -f` 强行加进仓库的 .env 会被扫到。规则与假令牌清单在 tests/secret_scan.py；
+      # 同一套扫描在 pytest 里还有一遍（tests/test_secret_scan.py）。
       - name: 扫描仓库
         run: python tests/secret_scan.py
 

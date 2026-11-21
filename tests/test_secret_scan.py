@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,23 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def joined(*parts: str) -> str:
     return "".join(parts)
+
+
+def git(root: Path, *args: str) -> None:
+    """在临时仓库里跑 git：stdout/stderr 都丢弃，不走管道。"""
+    subprocess.run(  # noqa: S603  固定参数、不经 shell、没有外部输入
+        [secret_scan.GIT, *args],
+        cwd=root,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=True,
+    )
+
+
+def make_repo(root: Path, ignore: str = "") -> None:
+    git(root, "init", "--quiet")
+    if ignore:
+        (root / ".gitignore").write_text(ignore, encoding="utf-8")
 
 
 @pytest.mark.parametrize(
@@ -75,10 +93,24 @@ def test_placeholders_and_code_are_not_flagged(text: str) -> None:
 
 
 def test_registered_fixtures_are_not_flagged() -> None:
-    """假令牌清单里的值、以及名字里带 test/fake 的令牌：不报。"""
+    """登记过的假令牌：不报。放过的是具体值，不是一个"看起来像测试"的类别。"""
     for value in sorted(secret_scan.FIXTURE_VALUES):
         assert scan_text(f'token = "{value}"') == [], value
-    assert scan_text('AGENT_TOKEN = "lt_a_dummy_token_1234567890"') == []
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        # 只是名字里带 test/dummy/example、没有登记：照样报。测试环境的凭据也能访问测试资源，
+        # 名字像测试不是"安全"的证据（这正是不能按特征放过的原因）。
+        joined("lt_a_", "dummy_token_1234567890"),
+        joined("sk-test-", "abcdefghijklmnop0123"),
+        joined("lt_x_", "example_executor_9876543210"),
+    ],
+)
+def test_unregistered_fixture_looking_values_are_still_flagged(value: str) -> None:
+    findings = scan_text(f'token = "{value}"')
+    assert findings, f"{value} 只因为名字像测试就被放过了"
 
 
 def test_a_real_looking_token_next_to_a_fixture_is_still_flagged() -> None:
@@ -121,14 +153,57 @@ def test_env_example_never_carries_a_filled_value() -> None:
 
 
 def test_gitignore_keeps_the_real_dotenv_out_of_the_repo() -> None:
-    """扫描按路径跳过本地 .env，所以这里守住那个前提：它必须被 .gitignore 排除。"""
+    """本机 `.env` 不在扫描范围内，前提是它被 .gitignore 排除：这条守住那个前提。"""
     lines = {
         line.strip() for line in (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
     }
     assert ".env" in lines
 
 
+def test_force_added_dotenv_is_scanned(tmp_path: Path) -> None:
+    """.gitignore 挡不住 `git add -f`：强行加进仓库的 .env 必须被扫到。"""
+    make_repo(tmp_path, ignore=".env\n")
+    leak = joined("LLM_API_KEY=sk-", "9f2c8b41ad7e6035c1d2a7")
+    (tmp_path / ".env").write_text(leak, encoding="utf-8")
+    assert scan_repo(tmp_path) == []  # 只是写在本机、没入库：不扫
+    git(tmp_path, "add", "--force", ".env")
+    assert [f.path for f in scan_repo(tmp_path)] == [".env", ".env"]
+
+
+def test_untracked_but_unignored_files_are_scanned(tmp_path: Path) -> None:
+    """还没提交的新文件也要扫：那正是最容易被提交进仓库的东西。"""
+    make_repo(tmp_path)
+    nested = tmp_path / "src" / "pkg"
+    nested.mkdir(parents=True)
+    (nested / "leak.py").write_text(joined('KEY = "sk-', '9f2c8b41ad7e6035c1d2a7"'), "utf-8")
+    (tmp_path / "clean.py").write_text("print('hi')", "utf-8")
+    findings = scan_repo(tmp_path)
+    assert [f.path for f in findings] == ["src/pkg/leak.py"]
+
+
+def test_gitignored_files_are_not_scanned(tmp_path: Path) -> None:
+    """依赖目录、构建产物、本机数据：被 .gitignore 排除就不在仓库内容里。"""
+    make_repo(tmp_path, ignore="node_modules/\nvar/\n")
+    (tmp_path / "node_modules").mkdir()
+    (tmp_path / "node_modules" / "x.js").write_text(joined("sk-", "shouldbeskipped0000000000"))
+    (tmp_path / "var").mkdir()
+    (tmp_path / "var" / "audit.log").write_text(joined("lt_a_", "Q3x9mT2vLp8ZkR4w"))
+    (tmp_path / "app.py").write_text("print('hi')", "utf-8")
+    assert scan_repo(tmp_path) == []
+
+
+def test_tracked_files_are_scanned_even_if_now_ignored(tmp_path: Path) -> None:
+    """先入库、后来才写进 .gitignore 的文件仍属于仓库内容，照样扫。"""
+    make_repo(tmp_path)
+    leak = joined("LLM_API_KEY=sk-", "9f2c8b41ad7e6035c1d2a7")
+    (tmp_path / "old.env").write_text(leak, encoding="utf-8")
+    git(tmp_path, "add", "--force", "old.env")
+    (tmp_path / ".gitignore").write_text("old.env\n", encoding="utf-8")
+    assert [f.path for f in scan_repo(tmp_path)] == ["old.env", "old.env"]
+
+
 def test_binary_and_non_utf8_files_are_skipped(tmp_path: Path) -> None:
+    make_repo(tmp_path)
     (tmp_path / "bin.dat").write_bytes(b"\x00\x01sk-" + b"9f2c8b41ad7e6035c1d2a7")
     (tmp_path / "gbk.txt").write_bytes("账号=lt_a_真实令牌占位".encode("gbk"))
     (tmp_path / "ok.txt").write_text("nothing here", encoding="utf-8")
@@ -136,20 +211,23 @@ def test_binary_and_non_utf8_files_are_skipped(tmp_path: Path) -> None:
 
 
 def test_oversized_files_are_skipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    make_repo(tmp_path)
     monkeypatch.setattr(secret_scan, "MAX_BYTES", 8)
     (tmp_path / "big.txt").write_text(joined("LLM_API_KEY=sk-", "9f2c8b41ad7e6035c1d2a7"))
     assert scan_repo(tmp_path) == []
 
 
-def test_scan_walks_into_subdirectories_and_reports_relative_paths(tmp_path: Path) -> None:
-    nested = tmp_path / "src" / "pkg"
-    nested.mkdir(parents=True)
-    (nested / "leak.py").write_text(joined('KEY = "sk-', '9f2c8b41ad7e6035c1d2a7"'), "utf-8")
-    (tmp_path / "node_modules").mkdir()
-    skipped = joined("sk-", "shouldbeskipped0000000000")
-    (tmp_path / "node_modules" / "x.js").write_text(skipped, "utf-8")
-    findings = scan_repo(tmp_path)
-    assert [f.path for f in findings] == ["src/pkg/leak.py"]
+def test_missing_git_is_an_error_not_a_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    """算不出扫描范围时必须报错：静默通过等于把门禁关掉。"""
+    monkeypatch.setattr(secret_scan, "GIT", "git-does-not-exist-a04f")
+    with pytest.raises(RuntimeError, match="需要 git"):
+        scan_repo(ROOT)
+
+
+def test_a_directory_that_is_not_a_repository_is_an_error(tmp_path: Path) -> None:
+    (tmp_path / "x.txt").write_text("hello", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="ls-files"):
+        scan_repo(tmp_path)
 
 
 def test_cli_exit_codes(
