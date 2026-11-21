@@ -41,6 +41,7 @@ const historyOf = (...replies: string[]) => ({
     kind: "final",
     options: [],
     plan: null,
+    cards: [],
   })),
 });
 
@@ -146,6 +147,7 @@ describe("回复回来时已经换了对话", () => {
       reply: "已转账 200.00 元",
       options: [],
       notices: [],
+      cards: [],
     });
     await sending;
 

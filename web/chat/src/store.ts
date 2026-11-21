@@ -11,6 +11,7 @@ import {
   type PlanView,
   type ProgressStep,
   type ReplyKind,
+  type ServiceCard,
   type Status,
 } from "./api";
 import type { Tier } from "@shared/Tier";
@@ -30,6 +31,8 @@ export type Msg =
       planBrief?: PlanBrief | null;
       anchor: Anchor | null;
       traceId: string;
+      // 服务卡片（余额、账单）：数字取自本轮工具结果，不经大模型
+      cards: ServiceCard[];
       fresh: boolean; // 新到达：做一次淡入
       // 本轮办理过程（本页发出的轮次才有）：步骤文案与用时，回复上方折叠显示
       process?: { steps: string[]; ms: number };
@@ -235,6 +238,7 @@ function messagesFrom(turns: HistoryTurn[]): Msg[] {
       planBrief: t.plan,
       anchor: null,
       traceId: t.trace_id ?? "",
+      cards: t.cards,
       fresh: false,
     });
   }
@@ -339,6 +343,7 @@ export const useChat = create<State>((set, get) => ({
             plan: r.plan_view ?? null,
             anchor: r.anchor ?? null,
             traceId: r.trace_id,
+            cards: r.cards,
             fresh: true,
             process,
           },

@@ -294,6 +294,7 @@ describe("确认结束后自动收起的两条独立信号", () => {
         reply: "已转账 100.00 元",
         options: [],
         notices: [],
+        cards: [],
       };
     });
     await useChat.getState().send("给张三转 100 元");
@@ -310,6 +311,7 @@ describe("确认结束后自动收起的两条独立信号", () => {
       reply: "本月餐饮 320.00 元",
       options: [],
       notices: [],
+      cards: [],
     });
     await useChat.getState().send("这周花了多少");
     expect(useChat.getState().confirmFinished).toBeNull();

@@ -11,6 +11,7 @@ import { type Msg, useChat } from "../store";
 import { PLAN_STATUS } from "../tools";
 import { PlanCard } from "./PlanCard";
 import { ResultCard, receiptsOf } from "./ResultCard";
+import { ServiceCards } from "./ServiceCards";
 
 const enter = { initial: { opacity: 0, y: 8 }, animate: { opacity: 1, y: 0 }, transition: { duration: 0.22, ease: ease.out } };
 
@@ -268,6 +269,7 @@ export function MessageView({ m, current = false }: { m: Msg; current?: boolean 
             </ul>
           )}
         </div>
+        {m.cards.length > 0 && <ServiceCards cards={m.cards} />}
         {/* 办成了的步骤先给结果卡（只认运行时按澜台 EXECUTED / changed 给的 effect） */}
         {m.plan && receiptsOf(m.plan).map((r) => <ResultCard key={r.id} tool={r.tool} run={r.run} />)}
         {m.plan && <PlanCard plan={m.plan} traceId={m.traceId} />}

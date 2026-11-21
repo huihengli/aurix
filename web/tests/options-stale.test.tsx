@@ -30,6 +30,7 @@ const ask = (id: string, options: string[], text = "请选择账户"): Msg => ({
   text,
   options,
   notices: [],
+  cards: [],
   plan: null,
   anchor: null,
   traceId: "trc_1",
@@ -59,6 +60,7 @@ describe("选项按钮跟着这一轮过期", () => {
       reply: "好的。",
       options: [],
       notices: [],
+      cards: [],
     });
     useChat.setState({
       sessionId: "web_opt",
