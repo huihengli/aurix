@@ -1,5 +1,4 @@
 // 顶栏：品牌、银行时间、可信徽章、会话与主操作。信息降噪，把状态做成一眼可读的徽章。
-import { AURIX_LOGO_URL } from "@shared/logo";
 import { bankClock, duration } from "@shared/format";
 import { authLost } from "../api";
 import { bankNow, useChat } from "../store";
@@ -91,8 +90,6 @@ export function TopBar() {
     traces,
     pending,
     locked,
-    historyOpen,
-    toggleHistory,
     newConversation,
     openConfirmModal,
   } = useChat();
@@ -106,22 +103,8 @@ export function TopBar() {
 
   return (
     <header className="flex h-14 shrink-0 items-center gap-3 border-b border-line bg-surface/90 px-5 backdrop-blur">
-      <div className="flex items-center gap-2.5">
-        <img
-          src={AURIX_LOGO_URL}
-          alt=""
-          width={32}
-          height={32}
-          className="size-8 rounded-[10px] shadow-glow"
-        />
-        <div>
-          <div className="text-[15px] font-semibold leading-tight tracking-[-0.01em]">Aurix</div>
-          <div className="text-[11px] leading-tight text-ink-3">个人银行助手</div>
-        </div>
-      </div>
-
       <div
-        className="ml-3 flex items-center gap-2 rounded-lg border border-line bg-canvas px-2.5 py-1.5"
+        className="flex items-center gap-2 rounded-lg border border-line bg-canvas px-2.5 py-1.5"
         title="以澜台银行时钟为准（演示时可能被快进或拨到夜间）"
       >
         <span className="text-[10px] font-medium tracking-wide text-ink-3">银行时间</span>
@@ -164,9 +147,6 @@ export function TopBar() {
         <span className="font-mono text-[11px] text-ink-3" title="会话编号">
           会话 {sessionId}
         </span>
-        <ToolButton onClick={toggleHistory} active={historyOpen}>
-          历史对话
-        </ToolButton>
         <ToolButton onClick={() => void newConversation()} disabled={!!pending} title="有在途轮次时不可切换">
           新对话
         </ToolButton>

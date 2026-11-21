@@ -13,6 +13,7 @@ import {
   type ReplyKind,
   type Status,
 } from "./api";
+import type { Tier } from "@shared/Tier";
 import { stepText } from "./steps";
 
 export type Msg =
@@ -44,6 +45,8 @@ export type TraceItem = {
   plan: PlanView | null;
 };
 
+export type PanelTab = "plan" | "security" | "audit";
+
 /** 聊天页里能打开的两个弹窗：授权接入（表单）与确认框。内容都由执行器在 iframe 里画。 */
 export type ConfirmModalMode = "authorize" | "dialog";
 
@@ -70,7 +73,12 @@ type State = {
   traces: TraceItem[];
   lastPlan: PlanView | null;
   draft: string;
+  // 右侧详情面板（v2 §3.2）：默认关；标签；有新计划或熔断而面板关着时，开关上亮一个提示点
   consoleOpen: boolean;
+  panelTab: PanelTab;
+  panelHint: Tier | null;
+  // 左侧会话栏（v2 §3.1）：展开 240px / 收起成图标轨
+  sidebarOpen: boolean;
   replay: { open: boolean; traceId: string | null; focusNode: string | null };
   // 确认/授权弹窗。confirmCount 与 dialogSeen 只来自执行器发来的固定消息（数量，不含内容）；
   // confirmFrame 表示 iframe 里的执行器有没有报"我起来了"（没报就是浏览器没连上它）
@@ -88,8 +96,7 @@ type State = {
   authorizeFinished: number | null;
   // 已经提示过"执行器重启过、需要重新接入"（重新接上后复位）
   relinkNotified: boolean;
-  // 历史对话（只读回看）：后端是唯一的真相源，浏览器里不另存一份对话
-  historyOpen: boolean;
+  // 历史对话（只读回看，列在左侧会话栏）：后端是唯一的真相源，浏览器里不另存一份对话
   conversations: Conversation[];
   conversationsError: boolean;
   historyLoading: boolean;
@@ -99,6 +106,9 @@ type State = {
   pollPending: () => Promise<void>;
   refreshStatus: () => Promise<void>;
   toggleConsole: () => void;
+  openPanel: (tab?: PanelTab) => void;
+  setPanelTab: (tab: PanelTab) => void;
+  toggleSidebar: () => void;
   openConfirmModal: (mode: ConfirmModalMode) => void;
   closeConfirmModal: () => void;
   setConfirmCount: (count: number) => void;
@@ -113,8 +123,6 @@ type State = {
   restore: () => Promise<void>;
   hydrate: (force?: boolean) => Promise<void>;
   refreshConversations: () => Promise<void>;
-  toggleHistory: () => void;
-  closeHistory: () => void;
   newConversation: () => Promise<void>;
   openConversation: (sid: string) => Promise<void>;
 };
@@ -149,6 +157,30 @@ function newSessionId(): string {
 }
 
 /** 当前对话编号：只在本机浏览器里记"正在看哪一段"，对话内容一律从运行时取。 */
+const PANEL_KEY = "aurix.panelOpen";
+const SIDEBAR_KEY = "aurix.sidebarOpen";
+
+/** 界面偏好（面板/侧栏开合）：只是便利，读写失败按默认值处理 */
+function readPref(key: string, fallback: boolean): boolean {
+  try {
+    const v = localStorage.getItem(key);
+    return v == null ? fallback : v === "1";
+  } catch {
+    return fallback;
+  }
+}
+
+function writePref(key: string, v: boolean): void {
+  try {
+    localStorage.setItem(key, v ? "1" : "0");
+  } catch {
+    // 隐私模式下写不了：只是下次回到默认
+  }
+}
+
+/** 窄屏（<1280）同时开左栏和面板会把对话挤得太窄：开面板时自动收起左栏 */
+const NARROW_PX = 1280;
+
 function rememberSession(id: string): void {
   try {
     localStorage.setItem(SESSION_KEY, id);
@@ -249,7 +281,10 @@ export const useChat = create<State>((set, get) => ({
   traces: [],
   lastPlan: null,
   draft: "",
-  consoleOpen: true,
+  consoleOpen: readPref(PANEL_KEY, false),
+  panelTab: "plan",
+  panelHint: null,
+  sidebarOpen: readPref(SIDEBAR_KEY, true),
   replay: { open: false, traceId: null, focusNode: null },
   confirmModal: null,
   confirmCount: 0,
@@ -260,7 +295,6 @@ export const useChat = create<State>((set, get) => ({
   confirmFinished: null,
   authorizeFinished: null,
   relinkNotified: false,
-  historyOpen: false,
   conversations: [],
   conversationsError: false,
   historyLoading: false,
@@ -311,6 +345,11 @@ export const useChat = create<State>((set, get) => ({
         ],
         locked: r.kind === "locked",
         lastPlan: r.plan_view ?? st.lastPlan,
+        panelHint: st.consoleOpen
+          ? null
+          : r.kind === "locked"
+            ? "red"
+            : (r.plan_view?.max_tier ?? st.panelHint),
         traces: [
           { traceId: r.trace_id, at: Date.now(), userText: text, kind: r.kind, plan: r.plan_view ?? null },
           ...st.traces.filter((t) => t.traceId !== r.trace_id),
@@ -327,8 +366,8 @@ export const useChat = create<State>((set, get) => ({
       const confirmed = get().pending?.confirmed ?? false;
       set(confirmed ? { pending: null, confirmFinished: Date.now() } : { pending: null });
       void get().refreshStatus();
-      // 历史面板开着时顺手刷新一下（这段对话刚多了两轮）
-      if (get().historyOpen) void get().refreshConversations();
+      // 左侧会话栏顺手刷新一下（这段对话刚多了两轮）
+      void get().refreshConversations();
     }
   },
 
@@ -476,7 +515,29 @@ export const useChat = create<State>((set, get) => ({
     }
   },
 
-  toggleConsole: () => set((s) => ({ consoleOpen: !s.consoleOpen })),
+  toggleConsole: () => {
+    if (get().consoleOpen) {
+      writePref(PANEL_KEY, false);
+      set({ consoleOpen: false });
+    } else get().openPanel();
+  },
+  openPanel: (tab) => {
+    writePref(PANEL_KEY, true);
+    const narrow = typeof window !== "undefined" && window.innerWidth < NARROW_PX;
+    set((s) => ({
+      consoleOpen: true,
+      panelHint: null,
+      panelTab: tab ?? s.panelTab,
+      sidebarOpen: narrow ? false : s.sidebarOpen,
+    }));
+  },
+  setPanelTab: (tab) => set({ panelTab: tab }),
+  toggleSidebar: () => {
+    const open = !get().sidebarOpen;
+    writePref(SIDEBAR_KEY, open);
+    set({ sidebarOpen: open });
+    if (open) void get().refreshConversations();
+  },
   // 弹窗里只有执行器画的内容；这里能做的只有"打开/关闭"和记下待确认的数量。
   // 每次打开都把上一条确认留下的结论清掉，"见过确认框"只认本次弹窗会话里执行器报的数量
   openConfirmModal: (confirmModal) =>
@@ -571,16 +632,6 @@ export const useChat = create<State>((set, get) => ({
     }
   },
 
-  toggleHistory: () => {
-    const open = !get().historyOpen;
-    set({ historyOpen: open });
-    if (open) void get().refreshConversations();
-  },
-
-  // 只关不开：点遮罩、点关闭按钮都走这里。用"切换"的话，关门动画期间再点一下
-  // （遮罩此时还在）会把它又打开
-  closeHistory: () => set({ historyOpen: false }),
-
   newConversation: async () => {
     if (get().pending) return; // 这一轮还没回来（可能在等确认框）：先不切换
     const sid = newSessionId();
@@ -590,9 +641,9 @@ export const useChat = create<State>((set, get) => ({
       messages: [],
       traces: [],
       lastPlan: null,
+      panelHint: null,
       locked: false,
       draft: "",
-      historyOpen: false,
       confirmModal: null,
       confirmCount: 0,
       dialogSeen: false,
@@ -600,19 +651,16 @@ export const useChat = create<State>((set, get) => ({
   },
 
   openConversation: async (sid) => {
-    if (get().pending || sid === get().sessionId) {
-      set({ historyOpen: false });
-      return;
-    }
+    if (get().pending || sid === get().sessionId) return;
     rememberSession(sid);
     set({
       sessionId: sid,
       messages: [],
       traces: [],
       lastPlan: null,
+      panelHint: null,
       locked: false,
       draft: "",
-      historyOpen: false,
       confirmModal: null,
       confirmCount: 0,
       dialogSeen: false,
