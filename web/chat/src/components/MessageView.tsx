@@ -119,6 +119,47 @@ function ProcessFold({ steps, ms }: { steps: string[]; ms: number }) {
   );
 }
 
+/**
+ * 回复工具行（v2 §4.2）：悬停或键盘聚焦时出现。只有「复制」与「查看本轮审计」——
+ * 刻意不做「重新生成」：那等于让模型对同一意图重试，与重试禁令冲突（AGENTS.md §4.7）。
+ */
+function ReplyTools({ text, traceId }: { text: string; traceId: string }) {
+  const openReplay = useChat((s) => s.openReplay);
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const t = setTimeout(() => setCopied(false), 1500);
+    return () => clearTimeout(t);
+  }, [copied]);
+  const btn =
+    "flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12.5px] text-ink-3 hover:bg-hover hover:text-ink-2";
+  return (
+    <div className="mt-1.5 -ml-2 flex gap-0.5 opacity-0 group-hover/msg:opacity-100 focus-within:opacity-100">
+      {text && (
+        <button
+          type="button"
+          className={btn}
+          onClick={() => {
+            void navigator.clipboard?.writeText(text).then(
+              () => setCopied(true),
+              () => undefined,
+            );
+          }}
+        >
+          <Icon name={copied ? "check" : "copy"} size={14} strokeWidth={1.75} />
+          {copied ? "已复制" : "复制"}
+        </button>
+      )}
+      {traceId && (
+        <button type="button" className={btn} onClick={() => openReplay(traceId)}>
+          <Icon name="clock" size={14} strokeWidth={1.75} />
+          查看本轮审计
+        </button>
+      )}
+    </div>
+  );
+}
+
 const KIND_BANNER: Partial<Record<string, { tone: string; label: string }>> = {
   locked: { tone: "bg-red-soft text-red border-red/20", label: "会话已锁定" },
   handoff: { tone: "bg-brand-soft text-brand-ink border-brand/20", label: "已转人工" },
@@ -192,7 +233,7 @@ export function MessageView({ m, current = false }: { m: Msg; current?: boolean 
 
   const banner = KIND_BANNER[m.kind];
   return (
-    <motion.div {...enter} className="flex gap-3">
+    <motion.div {...enter} className="group/msg flex gap-3">
       <Avatar />
       <div className="min-w-0 flex-1">
         {m.process && <ProcessFold steps={m.process.steps} ms={m.process.ms} />}
@@ -234,6 +275,7 @@ export function MessageView({ m, current = false }: { m: Msg; current?: boolean 
             <span>计划 · {PLAN_STATUS[m.planBrief.status] ?? m.planBrief.status}</span>
           </div>
         )}
+        <ReplyTools text={m.text} traceId={m.traceId} />
       </div>
     </motion.div>
   );
