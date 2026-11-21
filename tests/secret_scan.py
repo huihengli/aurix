@@ -181,7 +181,7 @@ def iter_files(root: Path = ROOT) -> Iterator[Path]:
         if not path.is_file():
             continue
         rel = path.relative_to(root).as_posix()
-        if rel in SKIP_PATHS or any(part in SKIP_DIRS for part in path.relative_to(root).parts):
+        if any(rel == skipped or rel.startswith(f"{skipped}/") for skipped in SKIP_PATHS) or any(part in SKIP_DIRS for part in path.relative_to(root).parts):
             continue
         yield path
 
