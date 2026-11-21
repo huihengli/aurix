@@ -56,6 +56,11 @@ def make_repo(root: Path, ignore: str = "") -> None:
         ),
         ("bearer_token", joined("Authorization: Bearer ", "abcdefghijklmnopqrstuvwxyz012345")),
         ("env_secret_assignment", joined("REF_VAULT_KEY=", "u7nQ2r0YbT1sJm5KlC8xWv3HfG6dA9eZpQ==")),
+        # YAML 写法：冒号分隔、没有引号
+        (
+            "env_secret_assignment",
+            joined("INTERNAL_LINK_KEY: ", "8f2b41ad7e6035c1d2b9a8f7e6d5c4b3"),
+        ),
         (
             "quoted_secret_assignment",
             joined('api_key = "', "8f2b41ad7e6035c1d2b9a8f7e6d5c4b3", '"'),

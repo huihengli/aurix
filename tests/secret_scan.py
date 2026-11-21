@@ -87,7 +87,9 @@ RULES: tuple[Rule, ...] = (
         "env_secret_assignment",
         re.compile(
             r"(?im)^\s*(?:export\s+)?[A-Za-z0-9_]*(?:API_KEY|SECRET|TOKEN|LINK_KEY|VAULT_KEY|PASSWORD)"
-            r"\s*=\s*[\"']?"
+            # `=` 是 .env 的写法，`:` 是 YAML 的写法（`INTERNAL_LINK_KEY: 8f2b…` 这种没有引号，
+            # quoted_secret_assignment 管不到，所以这里也要认）
+            r"\s*(?:=|:)\s*[\"']?"
             r"(?!(?:<|\$\{?|\*{3}|xxx|redact|placeholder|none|null|empty|changeme|your))"
             r"([A-Za-z0-9_+/=-]{16,})[\"']?\s*$"
         ),
