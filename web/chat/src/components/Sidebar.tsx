@@ -130,7 +130,7 @@ export function Sidebar() {
         </button>
       </div>
 
-      <nav aria-label="历史对话" className="scrollbar-none mt-2 flex-1 overflow-y-auto px-3 pb-3">
+      <nav aria-label="历史对话" className="scrollbar-none mt-2 min-h-0 flex-1 overflow-y-auto px-3 pb-3">
         {error && (
           <div className="mt-2 rounded-xl border border-yellow/30 bg-yellow-soft px-3 py-2 text-[12px] text-yellow">
             暂时读不到历史：运行时没启动，或还没完成授权接入。

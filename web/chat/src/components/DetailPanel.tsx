@@ -118,7 +118,7 @@ export function DetailPanel() {
                 <Icon name="x" size={16} />
               </button>
             </div>
-            <div className="scrollbar-none flex-1 overflow-y-auto">
+            <div className="scrollbar-none min-h-0 flex-1 overflow-y-auto">
             {panelTab === "security" && (
               <>
                 <Section title="授权与会话">
