@@ -379,7 +379,7 @@ P2 涉及消息结构改动，落地前需要更新 `docs/前端设计.md` 的�
 | P0.1 令牌调整 | 已做 | `web/shared/tokens.css`；对话最大宽 720px、助手正文 15px / 1.75 |
 | P0.2 助手去卡片、用户浅底 | 已做 | `MessageView.tsx` |
 | P0.3 首屏 | 已做 | `EmptyState.tsx`、`Composer.tsx`（含场景菜单，首屏向下展开、底部向上展开） |
-| P0.4 本地图标 | 部分 | `web/shared/Icon.tsx`；审计回放与确认框的字符图标留到 P2 / 确认框细节轮 |
+| P0.4 本地图标 | 已做 | `web/shared/Icon.tsx`；对话、审计回放、确认窗口与确认弹窗外框都已替换（正文里的 → 箭头与截断省略号是排版符号，保留） |
 | P0.5 任务岛 / 办理过程 | 已做 | `TaskIsland.tsx` 只在等确认与熔断时出现；`MessageView` 的「办理过程」折叠行 |
 | P1.6 左侧会话栏 | 已做 | `Sidebar.tsx`；移除原场景栏与历史抽屉 |
 | P1.7 右侧详情面板 | 已做 | `DetailPanel.tsx`（由安全控制台演化）；提示点状态在 `store.ts` 的 `panelHint` |
