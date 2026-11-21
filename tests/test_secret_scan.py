@@ -1,13 +1,12 @@
 """密钥扫描这道门禁自己的测试：规则要抓得住真密钥，也不能把仓库现有的内容判成密钥。
 
-正例里的样本一律拆成两段再拼起来：否则这些字面量本身就会被扫描器抓走，测试文件反而成了
-仓库里唯一泄露密钥的地方。
+正例里的样本一律在运行时拼出来（拆分用的片段隔着逗号或变量，不写成相邻字面量）：
+否则这些字面量本身就会被扫描器抓走，测试文件反而成了仓库里唯一泄露密钥的地方。
 """
 
 from __future__ import annotations
 
 import subprocess
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -16,10 +15,23 @@ import secret_scan
 from secret_scan import mask, scan_repo, scan_text
 
 ROOT = Path(__file__).resolve().parents[1]
+SECRET_VALUE = "8f2b41ad7e6035c1d2b9a8f7e6d5c4b3"
+VAULT_VALUE = "u7nQ2r0YbT1sJm5KlC8xWv3HfG6dA9eZpQ=="
 
 
 def joined(*parts: str) -> str:
+    """把片段拼成一个字符串（`"".join`，片段之间隔着逗号）。"""
     return "".join(parts)
+
+
+def concatenated(*parts: str) -> str:
+    """拼成源码里 `"a" + "b"` 的形态（片段之间隔着变量，本文件因此不会被自己抓到）。"""
+    return " + ".join(f'"{part}"' for part in parts)
+
+
+def implicitly_joined(*parts: str) -> str:
+    """拼成源码里 `"a" "b"` 的隐式拼接形态。"""
+    return " ".join(f'"{part}"' for part in parts)
 
 
 def git(root: Path, *args: str) -> None:
@@ -50,25 +62,38 @@ def make_repo(root: Path, ignore: str = "") -> None:
         (
             "jwt",
             joined(
-                "Bearer eyJhbGciOiJIUzI1NiJ9",
+                "x-token: eyJhbGciOiJIUzI1NiJ9",
                 ".eyJzdWIiOiIxMjM0NTY3ODkwIn0",
                 ".dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk",
             ),
         ),
+        # 同一个 Bearer 头只报一条（形状规则合成一条正则跑，先命中的那条说了算）
+        ("bearer_token", joined("Authorization: Bearer ", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIx")),
         ("bearer_token", joined("Authorization: Bearer ", "abcdefghijklmnopqrstuvwxyz012345")),
-        ("env_secret_assignment", joined("REF_VAULT_KEY=", "u7nQ2r0YbT1sJm5KlC8xWv3HfG6dA9eZpQ==")),
-        # YAML 写法：冒号分隔、没有引号
+        # 整行赋值：= 与 : 两种写法，值可带引号
+        ("secret_assignment", joined("REF_VAULT_KEY=", VAULT_VALUE)),
+        ("secret_assignment", joined("INTERNAL_LINK_KEY: ", SECRET_VALUE)),
+        ("secret_assignment", joined("  api_key: ", SECRET_VALUE)),
+        ("secret_assignment", joined('"REF_VAULT_KEY": "', VAULT_VALUE, '"')),
+        # 常见的 ACCESS_KEY 后缀（AWS 的 secret access key 配对的正是它）
+        ("secret_assignment", joined("AWS_SECRET_ACCESS_KEY=", "abcdefghijklmnop1234567890")),
+        # 值后面跟行内注释，值仍然是凭据
         (
-            "env_secret_assignment",
-            joined("INTERNAL_LINK_KEY: ", "8f2b41ad7e6035c1d2b9a8f7e6d5c4b3"),
+            "secret_assignment",
+            joined("INTERNAL_LINK_KEY=", SECRET_VALUE, "  # 2026-11 轮换"),
         ),
-        (
-            "quoted_secret_assignment",
-            joined('api_key = "', "8f2b41ad7e6035c1d2b9a8f7e6d5c4b3", '"'),
-        ),
+        # JSON / dict 形态：键带引号，值带引号
+        ("secret_assignment", joined('{"api_key": "', SECRET_VALUE, '"}')),
+        ("secret_assignment", joined('{"INTERNAL_LINK_KEY": "', SECRET_VALUE, '"}')),
+        ("secret_assignment", joined('{"REF_VAULT_KEY": "', VAULT_VALUE, '"}')),
+        ("secret_assignment", joined('{"AWS_SECRET_ACCESS_KEY": "', SECRET_VALUE, '"}')),
+        # 拆成两半写的密钥：显式 + 与隐式拼接都拼回整行再判
+        ("lantai_agent_token", concatenated(joined("lt_a_"), "Q3x9mT2vLp8ZkR4w")),
+        ("lantai_agent_token", implicitly_joined(joined("lt_a_"), "Q3x9mT2vLp8ZkR4w")),
+        ("llm_api_key", concatenated(joined("sk-"), "9f2c8b41ad7e6035c1d2a7")),
     ],
 )
-def test_each_rule_catches_its_shape(rule: str, text: str) -> None:
+def test_each_shape_is_caught(rule: str, text: str) -> None:
     found = {f.rule for f in scan_text(text)}
     assert rule in found, f"{rule} 没能抓住样本：{sorted(found)}"
 
@@ -89,6 +114,8 @@ def test_each_rule_catches_its_shape(rule: str, text: str) -> None:
         "link_key = settings.internal_link_key",
         "token = check_executor_token(token)",
         'logger.info("auth %s", settings.llm_api_key)',
+        # 类型注解不是赋值
+        "api_key: SecretStr | None = None",
         # 已脱敏
         "token=lt_***",
         "Bearer <token>",
@@ -140,7 +167,7 @@ def test_finding_never_repeats_the_secret() -> None:
 
 
 def test_repository_has_no_secrets() -> None:
-    """这道门禁本身：仓库里不得出现真实形态的密钥。"""
+    """这道门禁本身：仓库里不得出现真实形态的密钥（扫的是索引里的内容）。"""
     findings = scan_repo(ROOT)
     assert findings == [], "\n".join(f.render() for f in findings)
 
@@ -176,15 +203,24 @@ def test_force_added_dotenv_is_scanned(tmp_path: Path) -> None:
     assert [f.path for f in scan_repo(tmp_path)] == [".env", ".env"]
 
 
+def test_staged_content_wins_over_a_clean_worktree(tmp_path: Path) -> None:
+    """先 add 带密钥的文件、再把工作树改干净：提交里仍然是密钥，必须扫到。"""
+    make_repo(tmp_path)
+    path = tmp_path / "config.env"
+    path.write_text(joined("LLM_API_KEY=sk-", "9f2c8b41ad7e6035c1d2a7"), encoding="utf-8")
+    git(tmp_path, "add", "config.env")
+    path.write_text("LLM_API_KEY=\n", encoding="utf-8")  # 工作树看起来没事
+    assert [f.path for f in scan_repo(tmp_path)] == ["config.env", "config.env"]
+
+
 def test_untracked_but_unignored_files_are_scanned(tmp_path: Path) -> None:
-    """还没提交的新文件也要扫：那正是最容易被提交进仓库的东西。"""
+    """还没提交的新文件也要扫（它们在工作树里，还没有索引内容）。"""
     make_repo(tmp_path)
     nested = tmp_path / "src" / "pkg"
     nested.mkdir(parents=True)
     (nested / "leak.py").write_text(joined('KEY = "sk-', '9f2c8b41ad7e6035c1d2a7"'), "utf-8")
     (tmp_path / "clean.py").write_text("print('hi')", "utf-8")
-    findings = scan_repo(tmp_path)
-    assert [f.path for f in findings] == ["src/pkg/leak.py"]
+    assert [f.path for f in scan_repo(tmp_path)] == ["src/pkg/leak.py"]
 
 
 def test_gitignored_files_are_not_scanned(tmp_path: Path) -> None:
@@ -225,7 +261,7 @@ def test_binary_files_are_still_scanned(tmp_path: Path) -> None:
         b"\x00\x01\x02" + joined("LLM_API_KEY=sk-", "9f2c8b41ad7e6035c1d2a7").encode() + b"\x00"
     )
     (tmp_path / "ok.txt").write_text("nothing here", encoding="utf-8")
-    # 行首有二进制字节，env_secret_assignment 的整行匹配不成立，但 sk- 形状照样命中
+    # 行首有二进制字节，整行赋值规则不成立，但 sk- 形状照样命中
     assert [f.path for f in scan_repo(tmp_path)] == ["bin.dat"]
 
 
@@ -253,21 +289,24 @@ def test_unreadable_file_is_an_error_not_a_pass(
     make_repo(tmp_path)
     (tmp_path / "locked.txt").write_text("x", encoding="utf-8")
 
-    def boom(path: Path) -> Iterator[tuple[int, str]]:
+    def boom(raw: object, path: str) -> list[secret_scan.Finding]:
         raise PermissionError("拒绝访问")
 
-    monkeypatch.setattr(secret_scan, "iter_lines", boom)
+    monkeypatch.setattr(secret_scan, "scan_stream", boom)
     with pytest.raises(RuntimeError, match="无法读取"):
         scan_repo(tmp_path)
 
 
-def test_file_deleted_from_the_worktree_is_skipped(tmp_path: Path) -> None:
-    """索引里还有、工作树里已删除的文件没有内容可扫，不该因此报错。"""
+def test_untracked_file_that_vanished_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """列出来之后被删掉的未追踪文件没有内容可扫，不该因此报错。"""
     make_repo(tmp_path)
-    gone = tmp_path / "gone.txt"
-    gone.write_text("x", encoding="utf-8")
-    git(tmp_path, "add", "gone.txt")
-    gone.unlink()
+
+    def paths(root: Path = secret_scan.ROOT) -> tuple[list[str], list[str]]:
+        return [], ["gone.txt"]
+
+    monkeypatch.setattr(secret_scan, "repo_paths", paths)
     assert scan_repo(tmp_path) == []
 
 
