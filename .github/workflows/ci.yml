@@ -1,0 +1,128 @@
+# Aurix CI 门禁：密钥扫描、Python 静态检查、pytest、前端。
+#
+# 刻意不包含的部分（需要本地环境或花钱，都留在 scripts/run_full_evals.ps1）：
+#   - 大模型评测（evals / evals.guard）：要真实密钥、按次计费，只在本机跑，结果进 var/evals/。
+#   - 澜台联调（tests/integration，lantai 标记）：要本地澜台后端与已签发的 Agent 令牌，
+#     CI 里没有银行可连，所以 pytest 用 `-m "not lantai"` 跳过它们。
+#
+# 新增门禁时先加进本文件，再确认下面几条本地命令能跑通（与 CI 完全一致）：
+#   python tests/secret_scan.py
+#   ruff check src tests evals && ruff format --check src tests evals && mypy
+#   pytest -q -m "not lantai"
+#   cd web && npx tsc --noEmit && npx vitest run
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# 同一分支连续推送时取消上一轮，避免排队
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  secrets:
+    name: 密钥扫描（令牌与密钥不入库）
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # 只用标准库、不装依赖：几秒钟出结果，密钥泄露先于其它门禁报出来。
+      # 扫描范围由 git 决定：已追踪的路径扫索引里的内容（= 提交后仓库里会有的内容），
+      # 未追踪的新文件扫工作树。本机 .env 被 .gitignore 排除所以不在范围内，被 `git add -f`
+      # 强行加进仓库的 .env 会被扫到。规则与假令牌清单在 tests/secret_scan.py；
+      # 同一套扫描在 pytest 里还有一遍（tests/test_secret_scan.py）。
+      - name: 扫描仓库
+        run: python tests/secret_scan.py
+
+  python-static:
+    name: Python 静态门禁（ruff + mypy strict）
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11" # 与 requires-python / mypy target 一致
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: 安装依赖
+        run: python -m pip install -e ".[dev]"
+
+      - name: ruff check（E/F/I/B/UP/S/RUF）
+        run: python -m ruff check src tests evals
+
+      - name: ruff format --check
+        run: python -m ruff format --check src tests evals
+
+      # 覆盖 aurix_common / aurix_agent / aurix_executor / evals（见 pyproject 的 packages 与 mypy_path）
+      - name: mypy（strict）
+        run: python -m mypy
+
+  pytest:
+    name: pytest 门禁（全量，跳过澜台联调）
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: 安装依赖
+        run: python -m pip install -e ".[dev]"
+
+      # 用例自带假澜台与脚本化 FakeLLM，不需要 .env、不需要网络、不需要前端构建产物；
+      # 分级、确认、脱敏、红队、场景回归都在这一条里（详见 docs/安全自评.md §4）。
+      - name: pytest
+        run: python -m pytest -q -m "not lantai"
+
+  web:
+    name: 前端门禁（tsc + vitest + 构建）
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: 安装依赖（按 lockfile）
+        run: npm ci
+
+      # strict + noUnusedLocals + noUncheckedIndexedAccess，与 web/tsconfig.json 一致
+      - name: 类型检查
+        run: npx tsc --noEmit
+
+      - name: 单元测试（jsdom）
+        run: npx vitest run
+
+      # 两个应用分别构建进各自服务的 static/（产物不入库）；构建失败等于演示时页面打不开
+      - name: 构建（聊天页 + 确认应用）
+        run: npm run build
