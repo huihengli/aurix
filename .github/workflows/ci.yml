@@ -1,11 +1,12 @@
-# Aurix CI 门禁：Python 静态检查、pytest、前端。
+# Aurix CI 门禁：密钥扫描、Python 静态检查、pytest、前端。
 #
 # 刻意不包含的部分（需要本地环境或花钱，都留在 scripts/run_full_evals.ps1）：
 #   - 大模型评测（evals / evals.guard）：要真实密钥、按次计费，只在本机跑，结果进 var/evals/。
 #   - 澜台联调（tests/integration，lantai 标记）：要本地澜台后端与已签发的 Agent 令牌，
 #     CI 里没有银行可连，所以 pytest 用 `-m "not lantai"` 跳过它们。
 #
-# 新增门禁时先加进本文件，再确认下面三条本地命令能跑通（与 CI 完全一致）：
+# 新增门禁时先加进本文件，再确认下面几条本地命令能跑通（与 CI 完全一致）：
+#   python tests/secret_scan.py
 #   ruff check src tests evals && ruff format --check src tests evals && mypy
 #   pytest -q -m "not lantai"
 #   cd web && npx tsc --noEmit && npx vitest run
@@ -30,6 +31,22 @@ env:
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
 jobs:
+  secrets:
+    name: 密钥扫描（令牌与密钥不入库）
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # 只用标准库、不装依赖：几秒钟出结果，密钥泄露先于其它门禁报出来。
+      # 规则与假令牌清单在 tests/secret_scan.py；同一套扫描在 pytest 里还有一遍（tests/test_secret_scan.py）。
+      - name: 扫描仓库
+        run: python tests/secret_scan.py
+
   python-static:
     name: Python 静态门禁（ruff + mypy strict）
     runs-on: ubuntu-latest
