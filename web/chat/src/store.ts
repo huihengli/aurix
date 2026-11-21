@@ -13,6 +13,7 @@ import {
   type ReplyKind,
   type Status,
 } from "./api";
+import { stepText } from "./steps";
 
 export type Msg =
   | { id: string; role: "user"; text: string }
@@ -29,6 +30,8 @@ export type Msg =
       anchor: Anchor | null;
       traceId: string;
       fresh: boolean; // 新到达：做一次淡入
+      // 本轮办理过程（本页发出的轮次才有）：步骤文案与用时，回复上方折叠显示
+      process?: { steps: string[]; ms: number };
     }
   | { id: string; role: "notice"; tag: string; text: string; options: string[]; fresh: boolean }
   | { id: string; role: "system"; kind: "auth" | "relink" | "error" | "unreachable"; text: string };
@@ -115,6 +118,17 @@ type State = {
   newConversation: () => Promise<void>;
   openConversation: (sid: string) => Promise<void>;
 };
+
+/** 本轮步骤 → 折叠行里的人话列表：跳过复述原话的 user_message，合并相邻重复文案 */
+export function processSteps(progress: readonly ProgressStep[]): string[] {
+  const out: string[] = [];
+  for (const p of progress) {
+    if (p.event === "user_message") continue;
+    const t = stepText(p);
+    if (out[out.length - 1] !== t) out.push(t);
+  }
+  return out;
+}
 
 let seq = 0;
 const uid = () => `m${Date.now().toString(36)}${(seq++).toString(36)}`;
@@ -276,6 +290,8 @@ export const useChat = create<State>((set, get) => ({
       // 等回复的这段时间换了对话（只有刷新后才可能，切换本身被 pending 挡住）：
       // 回复会写进那段对话的历史，切回去就能看到；绝不能塞进当前这段
       if (get().sessionId !== sid) return;
+      const p = get().pending;
+      const process = p ? { steps: processSteps(p.progress), ms: Date.now() - p.startedAt } : undefined;
       set((st) => ({
         messages: [
           ...st.messages.map((m) => ("fresh" in m ? { ...m, fresh: false } : m)),
@@ -290,6 +306,7 @@ export const useChat = create<State>((set, get) => ({
             anchor: r.anchor ?? null,
             traceId: r.trace_id,
             fresh: true,
+            process,
           },
         ],
         locked: r.kind === "locked",
