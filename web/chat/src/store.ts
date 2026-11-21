@@ -34,7 +34,7 @@ export type Msg =
       // 服务卡片（余额、账单）：数字取自本轮工具结果，不经大模型
       cards: ServiceCard[];
       fresh: boolean; // 新到达：做一次淡入
-      // 本轮办理过程（本页发出的轮次才有）：步骤文案与用时，回复上方折叠显示
+      // 本轮办理过程（本页发出的轮次才有）：步骤文案与用时，回复上方收成一行显示步数与用时
       process?: { steps: string[]; ms: number };
     }
   | { id: string; role: "notice"; tag: string; text: string; options: string[]; fresh: boolean }
@@ -130,7 +130,7 @@ type State = {
   openConversation: (sid: string) => Promise<void>;
 };
 
-/** 本轮步骤 → 折叠行里的人话列表：跳过复述原话的 user_message，合并相邻重复文案 */
+/** 本轮步骤 → 人话列表（办理过程行据此计步数）：跳过复述原话的 user_message，合并相邻重复文案 */
 export function processSteps(progress: readonly ProgressStep[]): string[] {
   const out: string[] = [];
   for (const p of progress) {
