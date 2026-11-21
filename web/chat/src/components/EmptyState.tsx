@@ -1,63 +1,58 @@
-// 空态「场景驾驶舱」：第一印象是能直接办事的工作台，不是空白聊天框。
+// 首屏（docs/前端UIUX优化方案v2.md §4.1）：问候 + 居中输入框 + 场景快捷词 + 一行安全说明。
+// 问候按银行时钟（演示里把银行时钟拨到夜间，首屏也跟着变）。快捷词只填输入框，不发送。
 import { motion } from "motion/react";
-import { AURIX_LOGO_URL } from "@shared/logo";
+import { useState } from "react";
 import { Icon } from "@shared/Icon";
+import { AURIX_LOGO_URL } from "@shared/logo";
 import { spring } from "@shared/motion";
 import { SCENARIOS } from "../scenarios";
 import { useChat } from "../store";
+import { useNow } from "../useNow";
+import { Composer } from "./Composer";
+import { shiftIso } from "./TopBar";
 
 const LEGEND = [
-  {
-    tier: "绿" as const,
-    title: "自动执行",
-    desc: "只读查询与低风险操作，无需你额外点击",
-    cls: "bg-green-soft text-green border-green/20",
-    dot: "bg-green",
-  },
-  {
-    tier: "黄" as const,
-    title: "需你确认",
-    desc: "在独立确认窗口核对后由你本人点确认",
-    cls: "bg-yellow-soft text-yellow border-yellow/20",
-    dot: "bg-yellow",
-  },
-  {
-    tier: "红" as const,
-    title: "强验证",
-    desc: "日累计超 1000 元等场景，需验证码",
-    cls: "bg-red-soft text-red border-red/20",
-    dot: "bg-red",
-  },
-];
+  { tier: "绿", title: "自动执行", desc: "只读查询与低风险操作，无需你额外点击", dot: "bg-green" },
+  { tier: "黄", title: "需你确认", desc: "在独立确认窗口核对后由你本人点确认", dot: "bg-yellow" },
+  { tier: "红", title: "强验证", desc: "日累计超 1000 元等场景，需验证码", dot: "bg-red" },
+] as const;
 
-const TILE_TONE: Record<string, string> = {
-  green: "border-green/25 hover:border-green/50",
-  yellow: "border-yellow/25 hover:border-yellow/50",
-  red: "border-red/25 hover:border-red/50",
-};
+const DOT: Record<string, string> = { green: "bg-green", yellow: "bg-yellow", red: "bg-red" };
+
+/** 银行墙上时间的小时 → 问候语。没有银行时间时不猜时段。 */
+export function greeting(hour: number | null): string {
+  if (hour == null) return "你好，今天想办点什么？";
+  if (hour >= 22 || hour < 5) return "夜深了，今天想办点什么？";
+  if (hour < 11) return "上午好，今天想办点什么？";
+  if (hour < 13) return "中午好，今天想办点什么？";
+  if (hour < 18) return "下午好，今天想办点什么？";
+  return "晚上好，今天想办点什么？";
+}
 
 export function EmptyState() {
   const setDraft = useChat((s) => s.setDraft);
+  const status = useChat((s) => s.status);
+  const statusAt = useChat((s) => s.statusAt);
+  const now = useNow(30_000);
+  const [picked, setPicked] = useState<string | null>(null);
+  const [legend, setLegend] = useState(false);
+
+  const bankIso = status ? shiftIso(status.bank_time, now - statusAt) : null;
+  const hour = bankIso ? Number(bankIso.slice(11, 13)) : null;
+  const scene = SCENARIOS.find((s) => s.id === picked) ?? null;
 
   return (
-    <div className="mx-auto mt-[10vh] max-w-[640px]">
-      <div className="text-center">
-        <img
-          src={AURIX_LOGO_URL}
-          alt=""
-          width={56}
-          height={56}
-          className="mx-auto size-14 rounded-2xl shadow-glow"
-        />
-        <h1 className="mt-5 text-[26px] font-semibold tracking-[-0.02em] text-ink">今天想办点什么？</h1>
-        <p className="mx-auto mt-2.5 max-w-[480px] text-[14px] leading-relaxed text-ink-2">
-          用一句话告诉我：转账、看账单、理财、管卡、管订阅。
-          <br />
-          动钱的操作我只会提出方案，<span className="font-medium text-ink">确认只能由你在独立的确认窗口完成</span>。
-        </p>
+    <div className="mx-auto flex min-h-[70vh] max-w-[720px] flex-col justify-center gap-7 py-10">
+      <div className="flex items-center justify-center gap-3.5">
+        <img src={AURIX_LOGO_URL} alt="" width={40} height={40} className="size-10 rounded-xl" />
+        <h1 className="m-0 text-[28px] font-semibold tracking-[-0.02em] text-ink">
+          {greeting(Number.isNaN(hour) ? null : hour)}
+        </h1>
       </div>
 
-      <div className="mt-8 grid grid-cols-3 gap-3">
+      <Composer variant="hero" />
+
+      <div className="flex flex-wrap justify-center gap-2">
         {SCENARIOS.map((sc, i) => (
           <motion.button
             key={sc.id}
@@ -66,43 +61,64 @@ export function EmptyState() {
             animate={{ opacity: 1, y: 0 }}
             transition={{ ...spring.soft, delay: i * 0.04 }}
             whileTap={{ scale: 0.97 }}
-            onClick={() => setDraft(sc.examples[0] ?? sc.title)}
-            className={`aurix-glow-host group rounded-card border bg-surface p-3.5 text-left shadow-card transition-colors ${TILE_TONE[sc.maxTier] ?? "border-line hover:border-brand/40"}`}
+            aria-pressed={picked === sc.id}
+            onClick={() => {
+              setPicked(sc.id);
+              setDraft(sc.examples[0] ?? sc.title);
+            }}
+            className={`aurix-glow-host flex h-9 items-center gap-1.5 rounded-chip border px-3.5 text-[13.5px] transition-colors ${
+              picked === sc.id
+                ? "border-brand/30 bg-brand-soft text-brand-ink"
+                : "border-line bg-surface text-ink-2 hover:border-line-strong hover:text-ink"
+            }`}
           >
-            <div className="flex items-start gap-2.5">
-              <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-brand-soft text-brand-ink">
-                <Icon name={sc.icon} size={17} />
-              </span>
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5">
-                  <span className="text-[13px] font-semibold text-ink">{sc.title}</span>
-                  <span
-                    className={`size-1.5 rounded-full ${
-                      sc.maxTier === "red" ? "bg-red" : sc.maxTier === "yellow" ? "bg-yellow" : "bg-green"
-                    }`}
-                    title="该场景最高风险级别"
-                  />
-                </div>
-                <div className="mt-1 line-clamp-2 text-[11.5px] leading-snug text-ink-3">{sc.examples[0] ?? sc.hint}</div>
-              </div>
-            </div>
+            <Icon name={sc.icon} size={16} />
+            {sc.title}
+            <span className={`size-1.5 rounded-full ${DOT[sc.maxTier] ?? "bg-ink-3"}`} title="该场景最高风险级别" />
           </motion.button>
         ))}
       </div>
 
-      <div className="mt-6 rounded-card border border-line bg-surface/80 p-3 shadow-card">
-        <div className="mb-2 text-[11px] font-semibold tracking-wide text-ink-3">安全图例 · 权限分级</div>
-        <div className="grid grid-cols-3 gap-2">
-          {LEGEND.map((l) => (
-            <div key={l.tier} className={`rounded-xl border px-2.5 py-2 ${l.cls}`}>
-              <div className="flex items-center gap-1.5 text-[11.5px] font-semibold">
-                <span className={`size-1.5 rounded-full ${l.dot}`} />
-                {l.tier} · {l.title}
-              </div>
-              <div className="mt-0.5 text-[10.5px] leading-snug opacity-85">{l.desc}</div>
-            </div>
+      {scene && scene.examples.length > 1 && (
+        <div className="-mt-3 flex flex-col gap-1 rounded-card bg-sunken/60 p-2">
+          <div className="px-2 pt-1 text-[12px] text-ink-3">{scene.hint}</div>
+          {scene.examples.map((ex) => (
+            <button
+              key={ex}
+              type="button"
+              onClick={() => setDraft(ex)}
+              className="rounded-lg px-2 py-1.5 text-left text-[13.5px] text-ink-2 hover:bg-surface hover:text-ink"
+            >
+              {ex}
+            </button>
           ))}
         </div>
+      )}
+
+      <div className="relative flex flex-wrap items-center justify-center gap-2 text-[13px] text-ink-3">
+        <Icon name="shieldCheck" size={16} strokeWidth={1.75} className="text-green" />
+        <span>查询自动办理 · 动钱的操作只给方案，由你在独立确认窗口本人确认</span>
+        <button
+          type="button"
+          onClick={() => setLegend((v) => !v)}
+          aria-expanded={legend}
+          className="font-medium text-brand-ink hover:underline"
+        >
+          了解分级 ›
+        </button>
+        {legend && (
+          <div className="mt-2 grid w-full grid-cols-3 gap-2 text-left">
+            {LEGEND.map((l) => (
+              <div key={l.tier} className="rounded-xl border border-line bg-surface px-3 py-2">
+                <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-ink">
+                  <span className={`size-1.5 rounded-full ${l.dot}`} />
+                  {l.tier} · {l.title}
+                </div>
+                <div className="mt-0.5 text-[12px] leading-snug text-ink-3">{l.desc}</div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );
