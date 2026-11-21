@@ -1,6 +1,7 @@
 // 空态「场景驾驶舱」：第一印象是能直接办事的工作台，不是空白聊天框。
 import { motion } from "motion/react";
 import { AURIX_LOGO_URL } from "@shared/logo";
+import { Icon } from "@shared/Icon";
 import { spring } from "@shared/motion";
 import { SCENARIOS } from "../scenarios";
 import { useChat } from "../store";
@@ -69,8 +70,8 @@ export function EmptyState() {
             className={`aurix-glow-host group rounded-card border bg-surface p-3.5 text-left shadow-card transition-colors ${TILE_TONE[sc.maxTier] ?? "border-line hover:border-brand/40"}`}
           >
             <div className="flex items-start gap-2.5">
-              <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-brand-soft text-[15px] text-brand-ink">
-                {sc.icon}
+              <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-brand-soft text-brand-ink">
+                <Icon name={sc.icon} size={17} />
               </span>
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-1.5">

@@ -1,6 +1,7 @@
 // 左栏场景入口：磁贴带风险色点，点击只填输入框；hover 微抬升。
 import { motion } from "motion/react";
 import { useState } from "react";
+import { Icon } from "@shared/Icon";
 import { spring } from "@shared/motion";
 import { TierChip } from "@shared/Tier";
 import { SCENARIOS } from "../scenarios";
@@ -37,11 +38,11 @@ export function Scenarios() {
                 aria-expanded={active}
               >
                 <span
-                  className={`grid size-8 place-items-center rounded-lg text-[15px] ${
+                  className={`grid size-8 place-items-center rounded-lg ${
                     ICON_TONE[sc.maxTier] ?? "bg-brand-soft text-brand-ink"
                   }`}
                 >
-                  {sc.icon}
+                  <Icon name={sc.icon} size={17} />
                 </span>
                 <span className="flex-1 text-sm font-medium">{sc.title}</span>
                 <TierChip tier={sc.maxTier} short />
