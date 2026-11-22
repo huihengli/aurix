@@ -22,6 +22,7 @@ from aurix_agent.graph import Reply, Session
 from aurix_agent.llm import LLMClient
 from aurix_agent.llm.fake import FakeLLM, Step
 from aurix_agent.memory import MemoryStore
+from aurix_agent.policy.inflight import InflightDebits
 from aurix_agent.policy.user_guard import UserGuardStore
 from aurix_agent.reserve import ReservationLedger
 from aurix_agent.screen import Screener
@@ -66,6 +67,7 @@ class AgentHarness:
     triggers: TriggerStore | None = None
     make_engine: Callable[[], TriggerEngine] | None = None
     notices: list[Notice] = field(default_factory=list)  # 引擎发出的主动消息（用户级出口）
+    inflight: InflightDebits | None = None  # 按用户共享的在途扣款（跨会话日累计）
     _engine: TriggerEngine | None = None
 
     async def tick(self) -> list[Notice]:
@@ -142,6 +144,7 @@ async def agent_harness(
         confirm = ConfirmClient("http://executor", h.credentials, transport=switch)
         audit = AuditLog(h.clock)
         ledger = ReservationLedger(h.clock)
+        inflight = InflightDebits(h.clock)
         llm = FakeLLM([])
         cred = h.credentials.current()
         assert cred is not None
@@ -190,6 +193,7 @@ async def agent_harness(
                 memory=memory,
                 triggers=triggers,
                 on_auth_invalid=on_auth_invalid,
+                inflight=inflight,
             )
 
         try:
@@ -207,12 +211,14 @@ async def agent_harness(
                 triggers=triggers,
                 make_engine=make_engine,
                 notices=delivered,
+                inflight=inflight,
             )
         finally:
             for c in clients:
                 await c.aclose()
             await confirm.aclose()
             ledger.close()
+            inflight.close()
             memory.close()
             triggers.close()
             if guard_store is not None:

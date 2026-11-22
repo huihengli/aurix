@@ -18,6 +18,7 @@ from aurix_agent.memory import MemoryStore
 from aurix_agent.plan import PlanContext, ValidatedPlan
 from aurix_agent.plan.local_rules import LocalFacts
 from aurix_agent.policy import CircuitBreaker, DailyBaseline, RetryBanLedger, tool_meta
+from aurix_agent.policy.inflight import InflightDebits
 from aurix_agent.policy.tiers import DAILY_THRESHOLD
 from aurix_agent.provenance import ProvenanceContext
 from aurix_agent.refs import RefVault
@@ -251,7 +252,7 @@ class PlanRun:
             "cumulative": None
             if c is None
             else {
-                "before": str(c.transferred_out_today + c.merchant_paid_today + c.pending),
+                "before": str(c.before),
                 "plan": str(c.plan),
                 "after": str(c.total),
                 "threshold": str(DAILY_THRESHOLD),
@@ -307,6 +308,7 @@ class SessionState:
     # ---- 跨会话的本地存储（按用户；与预留账本一样由运行时共享） ----
     memory: MemoryStore | None = None
     triggers: TriggerStore | None = None
+    inflight: InflightDebits | None = None  # 按用户共享的在途扣款（跨会话日累计）
 
     def __post_init__(self) -> None:
         if self.breaker is None:
@@ -338,7 +340,13 @@ class SessionState:
             reservation_ids_seen=set(self.reservation_ids_seen),
             fraud_suspected=self.fraud_suspected,
             local=self.local_facts(),
+            pending_elsewhere=self.pending_elsewhere(),
         )
+
+    def pending_elsewhere(self) -> Decimal:
+        if self.inflight is None:
+            return Decimal("0")
+        return self.inflight.elsewhere(self.user_id, self.session_id, self.clock.now())
 
     def local_facts(self) -> LocalFacts:
         mem = self.memory.view(self.user_id) if self.memory is not None else {}

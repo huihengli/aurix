@@ -134,6 +134,7 @@ def _dump_validated(v: ValidatedPlan) -> dict[str, Any]:
             str(c.merchant_paid_today),
             str(c.pending),
             str(c.plan),
+            str(c.pending_elsewhere),  # 旧快照只有前四项，按位置恢复时取默认 0
         ],
         "plan_hash": v.plan_hash,
         "needs_plan_approval": v.needs_plan_approval,

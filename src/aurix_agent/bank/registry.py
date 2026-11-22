@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -155,6 +155,18 @@ class PendingOperation:
 class PendingOperations:
     def __init__(self) -> None:
         self._ops: dict[str, PendingOperation] = {}
+        # 状态变化的监听器：按用户共享的在途扣款表（`policy/inflight.py`）靠它跨会话汇总
+        self._listeners: list[Callable[[PendingOperation], None]] = []
+
+    def subscribe(self, listener: Callable[[PendingOperation], None]) -> None:
+        """登记监听器，并把已有的操作补发一遍（会话恢复后先登记、后订阅也不会漏）。"""
+        self._listeners.append(listener)
+        for op in self._ops.values():
+            listener(op)
+
+    def _notify(self, op: PendingOperation) -> None:
+        for listener in self._listeners:
+            listener(op)
 
     def record_prepared(
         self,
@@ -188,6 +200,7 @@ class PendingOperations:
             amount=amount,
         )
         self._ops[view.operation_id] = entry
+        self._notify(entry)
         return entry
 
     def update(self, view: OperationView) -> PendingOperation | None:
@@ -198,6 +211,15 @@ class PendingOperations:
             entry.required_action = view.risk.required_action
             entry.expires_at = view.expires_at
             entry.reason_codes = tuple(r.code for r in view.risk.reasons)
+            self._notify(entry)
+        return entry
+
+    def set_status(self, operation_id: str, status: OperationStatus) -> PendingOperation | None:
+        """按确认结果写回状态（确认执行器报来的终态）；未登记的操作忽略。"""
+        entry = self._ops.get(operation_id)
+        if entry is not None:
+            entry.status = status
+            self._notify(entry)
         return entry
 
     def get(self, operation_id: str) -> PendingOperation | None:
@@ -257,3 +279,5 @@ class PendingOperations:
                 reason_codes=tuple(d.get("reason_codes") or ()),
                 amount=None if amount is None else Decimal(amount),
             )
+        for op in self._ops.values():
+            self._notify(op)

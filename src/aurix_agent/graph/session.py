@@ -88,6 +88,7 @@ from aurix_agent.llm import LLMClient
 from aurix_agent.memory import MemoryStore
 from aurix_agent.plan import PlanIssue, PlanSchemaError, parse_plan, validate_plan
 from aurix_agent.policy import BreakerEvent, IntentFingerprint, tool_meta
+from aurix_agent.policy.inflight import InflightDebits
 from aurix_agent.policy.user_guard import TicketKind, UserGuardStore
 from aurix_agent.provenance import ProvenanceContext, extract_amounts
 from aurix_agent.refs import RefResolutionError, RefSource, RefVault, render_text, resolve_tool_args
@@ -169,6 +170,7 @@ class Session:
         memory: MemoryStore | None = None,
         triggers: TriggerStore | None = None,
         on_auth_invalid: Callable[[str], None] | None = None,
+        inflight: InflightDebits | None = None,
     ) -> None:
         self.state = SessionState(
             session_id=session_id,
@@ -181,7 +183,11 @@ class Session:
             ledger=ledger,
             memory=memory,
             triggers=triggers,
+            inflight=inflight,
         )
+        if inflight is not None:
+            # 本会话的待处理操作同步到按用户共享的在途表：其它会话算日累计时能看到
+            bank.pending.subscribe(lambda op: inflight.record(user_id, session_id, op))
         self.bank = bank
         self.confirm = confirm
         self.audit = audit

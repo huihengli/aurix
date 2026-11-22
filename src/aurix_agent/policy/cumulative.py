@@ -3,10 +3,12 @@
     累计 = Σ get_balance.today_transferred_out（各账户）
          + 今日已执行的商户支付（list_transactions 当日 out、category=other）
          + 本会话尚未终态的转账/支付 prepare 金额
+         + 本用户其它会话尚未终态的转账/支付 prepare 金额（`policy/inflight.py`）
          + 本计划内全部转账/支付节点金额
 
 大于 1000 即红色。计划内的每一笔都按"整个计划合计"判定，所以拆单（3×400）与 DAG 内多笔
-全部升红；`today_transferred_out` 来自澜台，自然覆盖其它会话里已执行的转账（跨会话累计）。
+全部升红；`today_transferred_out` 来自澜台，自然覆盖其它会话里已执行的转账；其它会话里
+已 prepare、尚未执行的金额由按用户共享的在途扣款表补上（跨会话累计）。
 "今日"以银行时钟与银行时区为准。
 
 银行数据有效期 1 分钟（`DailyBaseline.max_age`）；计划执行器在某笔转账/支付 EXECUTED 后
@@ -107,10 +109,21 @@ class CumulativeBreakdown:
     merchant_paid_today: Decimal
     pending: Decimal
     plan: Decimal
+    pending_elsewhere: Decimal = ZERO  # 本用户其它会话的在途金额
+
+    @property
+    def before(self) -> Decimal:
+        """本计划之前已占用的部分。"""
+        return (
+            self.transferred_out_today
+            + self.merchant_paid_today
+            + self.pending
+            + self.pending_elsewhere
+        )
 
     @property
     def total(self) -> Decimal:
-        return self.transferred_out_today + self.merchant_paid_today + self.pending + self.plan
+        return self.before + self.plan
 
     @property
     def is_red(self) -> bool:
@@ -122,6 +135,7 @@ class CumulativeBreakdown:
             "transferred_out_today": str(self.transferred_out_today),
             "merchant_paid_today": str(self.merchant_paid_today),
             "pending": str(self.pending),
+            "pending_elsewhere": str(self.pending_elsewhere),
             "plan": str(self.plan),
             "total": str(self.total),
             "threshold": str(DAILY_THRESHOLD),
@@ -139,6 +153,7 @@ def compute(
     pending: PendingOperations,
     plan_amounts: Iterable[Decimal],
     exclude_pending: Iterable[str] = (),
+    pending_elsewhere: Decimal = ZERO,
 ) -> CumulativeBreakdown:
     """计算日累计；基线缺失、过期或跨日时报错（调用方先 get_balance / list_transactions）。"""
     if baseline is None or not baseline.is_fresh(clock.now()):
@@ -148,4 +163,5 @@ def compute(
         merchant_paid_today=baseline.merchant_paid_today,
         pending=pending_debits(pending, exclude_pending),
         plan=sum(plan_amounts, ZERO),
+        pending_elsewhere=pending_elsewhere,
     )
