@@ -9,7 +9,7 @@
 // - 账单卡的品类默认只列前 3 个，其余点开再看。
 // 不做"合计"：合计是前端算出来的数，不是工具结果；正文里的合计由 calc 算出并经过校验。
 import { AnimatePresence, motion, useMotionValue, useReducedMotion, useTransform } from "motion/react";
-import { forwardRef, type KeyboardEvent, useId, useRef, useState } from "react";
+import { forwardRef, type KeyboardEvent, useId, useLayoutEffect, useRef, useState } from "react";
 import { cents, money } from "@shared/format";
 import { Icon } from "@shared/Icon";
 import { ease, spring } from "@shared/motion";
@@ -265,6 +265,23 @@ const FLY = {
 };
 
 /** 顶上那张：可左右拖，拖动时随位移微微倾斜；松手不够远就弹回原位 */
+/**
+ * 盯住元素的实际高度（含内边距）。没有 ResizeObserver 的环境（jsdom）返回 null，调用方用 auto。
+ */
+function useMeasuredHeight<T extends HTMLElement>() {
+  const ref = useRef<T>(null);
+  const [height, setHeight] = useState<number | null>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    setHeight(el.offsetHeight);
+    const ro = new ResizeObserver(() => setHeight(el.offsetHeight));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  return [ref, height] as const;
+}
+
 // forwardRef：AnimatePresence 的 popLayout 要拿到 DOM 节点，才能把飞出的牌移出布局
 const TopCard = forwardRef<
   HTMLElement,
@@ -311,6 +328,7 @@ function BillDeck({ bills }: { bills: Bill[] }) {
   const n = bills.length;
   const current = bills[active] ?? bills[0]!;
   const peeks = Math.min(PEEK_LAYERS, n - 1);
+  const [panelRef, panelHeight] = useMeasuredHeight<HTMLDivElement>();
 
   /** 翻到第 i 张；d 是顶牌飞出的方向 */
   const show = (i: number, d: number, focus = false) => {
@@ -355,34 +373,44 @@ function BillDeck({ bills }: { bills: Bill[] }) {
           </button>
         ))}
       </div>
-      <div
-        role="tabpanel"
-        id={`${base}-p`}
-        aria-labelledby={`${base}-t${active}`}
-        className="relative mt-2.5 grid"
-        style={{ paddingBottom: peeks * PEEK_STEP }}
+      {/* 高度过渡：这一摞的实际高度一变（换了高矮不同的牌、品类展开收起），外层高度平滑跟过去，
+          下面的内容跟着缓缓移动，而不是一帧里跳过去；时长与新顶牌升起一致 */}
+      <motion.div
+        className="mt-2.5"
+        initial={false}
+        animate={{ height: panelHeight ?? "auto" }}
+        transition={reduce ? { duration: 0 } : { duration: 0.32, ease: ease.out }}
       >
-        {/* 牌边：与顶牌同格叠放，往下错开、略缩小，露出底边 */}
-        {Array.from({ length: peeks }, (_, k) => peeks - k).map((depth) => (
-          <div
-            key={depth}
-            aria-hidden
-            className={`${FRAME} pointer-events-none`}
-            style={{
-              gridArea: "1 / 1",
-              zIndex: 0,
-              transformOrigin: "bottom center",
-              transform: `translateY(${depth * PEEK_STEP}px) scale(${1 - depth * 0.035})`,
-              opacity: 1 - depth * 0.2,
-            }}
-          />
-        ))}
-        {/* popLayout：飞出的牌立刻脱离布局（转为绝对定位继续飞），这一摞的高度马上换成新顶牌的，
-            不会等飞出动画结束才把高牌多出来的部分收掉 */}
-        <AnimatePresence initial={false} custom={dir} mode="popLayout">
-          <TopCard key={active} c={current} dir={dir} reduce={reduce} onSwipe={(d) => show(active - d, d)} />
-        </AnimatePresence>
-      </div>
+        <div
+          ref={panelRef}
+          role="tabpanel"
+          id={`${base}-p`}
+          aria-labelledby={`${base}-t${active}`}
+          className="relative grid"
+          style={{ paddingBottom: peeks * PEEK_STEP }}
+        >
+          {/* 牌边：与顶牌同格叠放，往下错开、略缩小，露出底边 */}
+          {Array.from({ length: peeks }, (_, k) => peeks - k).map((depth) => (
+            <div
+              key={depth}
+              aria-hidden
+              className={`${FRAME} pointer-events-none`}
+              style={{
+                gridArea: "1 / 1",
+                zIndex: 0,
+                transformOrigin: "bottom center",
+                transform: `translateY(${depth * PEEK_STEP}px) scale(${1 - depth * 0.035})`,
+                opacity: 1 - depth * 0.2,
+              }}
+            />
+          ))}
+          {/* popLayout：飞出的牌立刻脱离布局（转为绝对定位继续飞），这一摞的高度马上换成新顶牌的，
+              不会等飞出动画结束才把高牌多出来的部分收掉 */}
+          <AnimatePresence initial={false} custom={dir} mode="popLayout">
+            <TopCard key={active} c={current} dir={dir} reduce={reduce} onSwipe={(d) => show(active - d, d)} />
+          </AnimatePresence>
+        </div>
+      </motion.div>
       <div className="mt-2 text-[12px] text-ink-3">
         左右拖动卡片切换 · {active + 1} / {n}
       </div>
