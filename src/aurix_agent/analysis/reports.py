@@ -188,6 +188,31 @@ def month_report(rows: Sequence[Txn], month: str, today: date) -> dict[str, Any]
     return report
 
 
+def by_account(rows: Sequence[Txn], *, start: date, end: date) -> list[dict[str, Any]]:
+    """每个账户在这段时间的收支（多账户合并统计时一起给）。
+
+    合并口径的合计、占比已经由 `summary` / `month_report` 算好，账户之间怎么分也由代码给出：
+    用户问"两个账户一共花了多少"时，模型不必自己跨账户相加（实测各模型都会心算，然后被
+    数字溯源打回，整段账单回答落到兜底文案）。
+    """
+    out: list[dict[str, Any]] = []
+    for account in sorted({t.account_id for t in rows if t.account_id}):
+        picked = [t for t in rows if t.account_id == account and start <= t.day <= end]
+        income = _total(t for t in picked if t.direction == "in")
+        expense = _total(t for t in picked if t.direction == "out")
+        out.append(
+            {
+                "account_id": account,
+                "income": money(income),
+                "income_count": sum(1 for t in picked if t.direction == "in"),
+                "expense": money(expense),
+                "expense_count": sum(1 for t in picked if t.direction == "out"),
+                "net": money(income - expense),
+            }
+        )
+    return out
+
+
 def year_report(rows: Sequence[Txn], *, start: date, end: date, period: str) -> dict[str, Any]:
     cur = [t for t in rows if start <= t.day <= end]
     out_rows = [t for t in cur if t.direction == "out"]

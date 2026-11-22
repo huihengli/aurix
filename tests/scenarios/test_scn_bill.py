@@ -6,6 +6,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Any
 
+from agent_harness import agent_harness
 from aurix_agent.analysis.cache import Txn, parse_txn
 from aurix_agent.analysis.reports import summary, year_report
 from aurix_agent.llm import LLMError
@@ -126,6 +127,56 @@ async def test_wrongly_attributed_category_total_is_rewritten() -> None:
         )
         r = await a.say("上个月哪项花得最多")
         assert "居住花了 3,500.00" in r.text and "餐饮" not in r.text
+        assert_invariants(a, r)
+
+
+# ---------------- 多个账户一起看 ----------------
+
+
+def _two_accounts(clock: FixedClock) -> ScenarioLantai:
+    """储蓄账户也有 9 月支出：问"两个账户一共花了多少"时合并统计与分账户小计才看得出区别。"""
+    b = ScenarioLantai(clock)
+    b.transactions.append(
+        b._txn(
+            "txn_sav01",
+            "2026-09-09T10:00:00+01:00",
+            "out",
+            "800.00",
+            "购物",
+            "家电",
+            counterparty="澜选家电",
+            account_id="acc_002",
+        )
+    )
+    return b
+
+
+async def test_all_accounts_are_merged_in_one_call() -> None:
+    """account_id=all：合计与分账户小计都由工具算好，模型不必跨账户心算。
+
+    审计 trc_3176a7ca545c61ac：问"上个月钱都花哪了"时模型对两个账户各查一次，跨账户的合计、
+    笔数、占比全靠自己算，被数字溯源打回后整段回答落到兜底文案。
+    """
+    b = _two_accounts(FixedClock(T0))
+    sept_out = lambda t: t["occurred_at"].startswith("2026-09") and t["direction"] == "out"  # noqa: E731
+    total = sum((Decimal(t["amount"]) for t in b.transactions if sept_out(t)), Decimal("0"))
+    saving = sum(
+        (
+            Decimal(t["amount"])
+            for t in b.transactions
+            if sept_out(t) and t["account_id"] == "acc_002"
+        ),
+        Decimal("0"),
+    )
+    text = f"上个月两个账户一共支出 {_fmt(str(total))} 元，其中储蓄账户 {_fmt(str(saving))} 元。"
+    async with agent_harness(bank_factory=_two_accounts) as a:
+        a.script([C("bill_summary", account_id="all", **SEPT), C("reply", text=text)])
+        r = await a.say("上个月两个账户一共花了多少")
+        assert r.text == text
+        content = _tool_content(a, "bill_summary")
+        # 合并口径写清楚，并给出分账户小计
+        assert '"by_account"' in content and '"acc_002"' in content
+        assert f'"total": "{total:.2f}"' in content
         assert_invariants(a, r)
 
 

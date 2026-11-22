@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 
 import pytest
 
+from aurix_agent.analysis._sql_worker import run as worker_run
 from aurix_agent.analysis.cache import AnalysisError, Txn
-from aurix_agent.analysis.sandbox import MAX_ROWS, run_sql
+from aurix_agent.analysis.sandbox import MAX_ROWS, run_sql, to_rows
 
 
 def _txn(i: int, amount: str, mc: str = "餐饮", cp: str = "澜小馆", hour: int = 12) -> Txn:
@@ -28,6 +30,29 @@ def _txn(i: int, amount: str, mc: str = "餐饮", cp: str = "澜小馆", hour: i
 
 
 ROWS = [_txn(1, "35.10"), _txn(2, "64.90"), _txn(3, "12888.00", "购物", "澜选数码旗舰店")]
+
+
+def test_worker_table_carries_account_id_for_merged_queries() -> None:
+    """`account_id=all` 时沙箱里是全部账户的流水，SQL 能按 account_id 列分开统计。
+
+    直接调用子进程里的 `run()`（同一个函数，只是不走管道），子进程在受限环境里起不来时这条
+    覆盖仍然有效。
+    """
+    merged = [
+        *to_rows(ROWS),
+        *to_rows([replace(_txn(9, "800.00", "购物", "澜选家电"), account_id="acc_002")]),
+    ]
+    out = worker_run(
+        {
+            "rows": merged,
+            "sql": "SELECT account_id, SUM(amount_cents) AS total_cents FROM txns "
+            "GROUP BY account_id ORDER BY account_id",
+            "max_rows": 50,
+            "max_seconds": 2.0,
+        }
+    )
+    assert out["ok"] and out["columns"] == ["account_id", "total_cents"]
+    assert out["rows"] == [["acc_001", 1298800], ["acc_002", 80000]]
 
 
 async def test_group_sum_in_cents_is_exact_and_renamed() -> None:

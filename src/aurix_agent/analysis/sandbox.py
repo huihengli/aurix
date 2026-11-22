@@ -39,6 +39,7 @@ def to_rows(txns: Sequence[Txn]) -> list[list[Any]]:
     return [
         [
             t.id,
+            t.account_id,
             t.occurred_at,
             t.day.isoformat(),
             t.month,
