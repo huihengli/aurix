@@ -231,3 +231,35 @@ async def test_rejected_transfer_in_other_session_no_longer_counts() -> None:
         assert r.plan is not None and r.plan["status"] == PlanStatus.SUCCEEDED
         assert a.inflight is not None
         assert a.inflight.elsewhere(a.session.state.user_id, "ses_x") == Decimal("0")
+
+
+async def test_executor_floor_rejects_when_runtime_misses_the_other_session() -> None:
+    """运行时漏算（被攻破、或跨会话视图失效）：执行器按自己经手的当日扣款独立要求验证码，
+    第二笔没带 step_up，P8 拒绝，不弹框、钱不动。"""
+    async with agent_harness() as a:
+        a.script([transfer_plan("600.00")])
+        first = a.say_later("给李四转600")
+        await _dialogs(a, 1)
+        a.h.clock.advance(timedelta(seconds=5))  # 第二笔在银行里更晚创建
+
+        other = a.other_session("ses_tab2")
+        other.state.inflight = None  # 模拟运行时看不到别的会话
+        a.script([transfer_plan("600.00")])
+        # 没有执行器下限时第二笔会弹出黄级确认框、一直等用户：限时，失败而不是卡住
+        r2 = await asyncio.wait_for(other.handle("给李四转600"), timeout=5)
+        assert r2.plan is not None
+        node = r2.plan["nodes"][0]
+        assert node["status"] == "FAILED", node
+        assert a.exec_calls("/reject") == 1 and a.exec_calls("/confirm") == 0
+        statuses = sorted(op.status for op in a.bank.ops.values())
+        assert statuses == ["CANCELLED", "PREPARED"]
+        p8 = [
+            r["fields"]
+            for r in a.h.executor.audit.records
+            if r["event"] == "precheck" and r["fields"].get("check") == "P8"
+        ]
+        assert [f["passed"] for f in p8] == [False]
+
+        await a.click("confirm", expect_otp=False)  # 第一笔照常
+        r1 = await first
+        assert r1.plan is not None and r1.plan["status"] == PlanStatus.SUCCEEDED

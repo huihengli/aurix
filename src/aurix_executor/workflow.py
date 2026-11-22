@@ -32,6 +32,7 @@ from pydantic import SecretStr, ValidationError
 from aurix_common.clock import BackendSyncedClock, Clock
 from aurix_executor.audit import AuditLog
 from aurix_executor.breaker import ExecutorBreaker
+from aurix_executor.debit_book import DebitBook
 from aurix_executor.dialog import (
     OTP_HINT,
     Dialog,
@@ -181,6 +182,7 @@ class ConfirmationManager:
         self._by_id: dict[str, ConfirmationSession] = {}
         self._by_op: dict[str, ConfirmationSession] = {}
         self._tasks: set[asyncio.Task[None]] = set()
+        self._debits = DebitBook()  # P8 的日累计下限：本用户各会话经手的扣款
         breaker.add_listener(self._on_locked)
         breaker.add_grant_listener(self._on_grant_locked)
 
@@ -421,7 +423,8 @@ class ConfirmationManager:
         if view is None:
             return
         self._sync_clock(s, view)
-        verdict = run_view_prechecks(s.request, view, self._clock.now())
+        prior = self._debits.prior(s.user_id, view)
+        verdict = run_view_prechecks(s.request, view, self._clock.now(), prior)
         if isinstance(verdict, PrecheckFailure):
             self._precheck_audit(s, verdict.check, passed=False, reason=verdict.reason)
             if verdict.reject:
@@ -433,9 +436,10 @@ class ConfirmationManager:
             return
         if isinstance(verdict, OperationStatus):
             self._precheck_audit(s, "P6", passed=False, reason=f"已是终态 {verdict.value}")
+            self._debits.open(s.user_id, view)  # 用户已在银行界面确认过：同样计入当日
             self._close(s, _TERMINAL_OUTCOME[verdict], backend_status=verdict.value)
             return
-        floor, floor_reason = executor_floor(view)
+        floor, floor_reason = executor_floor(view, prior)
         self._precheck_audit(
             s,
             "P1-P9",
@@ -444,6 +448,7 @@ class ConfirmationManager:
         )
         s.op = view
         s.state = SessionState.AWAITING_USER
+        self._debits.open(s.user_id, view)
         self._show(s)
 
     def _sync_clock(self, s: ConfirmationSession, view: ExecOperation) -> None:
@@ -740,6 +745,7 @@ class ConfirmationManager:
             signals=list(s.signals),
         )
         s.state = SessionState.CLOSED
+        self._debits.settle(s.operation_id, status)
         s.op = None  # 丢弃完整视图
         s.nonce = None
         s.message = None
