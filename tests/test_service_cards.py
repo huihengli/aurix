@@ -138,6 +138,17 @@ def test_account_name_is_whitelisted_like_a_label() -> None:
     assert card is not None and card["account_tail"] == "1001" and "account_name" not in card
 
 
+def test_account_name_falls_back_to_type() -> None:
+    """澜台的账户记录只有 type（活期 / 储蓄），没有 name：补成「活期账户」。"""
+    card = bill_card(MONTH, {"account_no_masked": "****1001", "type": "活期"})
+    assert card is not None and card["account_name"] == "活期账户"
+    card = bill_card(MONTH, {"type": "储蓄账户"})
+    assert card is not None and card["account_name"] == "储蓄账户"
+    # type 不合格（带数字）就不显示账户名
+    card = bill_card(MONTH, {"account_no_masked": "****1001", "type": "6222"})
+    assert card is not None and "account_name" not in card
+
+
 # ---------------------------------------------------------------- 端到端
 
 
@@ -196,3 +207,5 @@ async def test_two_account_bill_reports_each_get_their_own_card() -> None:
         bills = [c for c in r.cards if c["type"] == "bill"]
         assert len(bills) == 2
         assert len({c["account_tail"] for c in bills}) == 2
+        # 账户名来自 list_accounts 的 type（模拟银行与澜台一样没有 name 字段）
+        assert [c.get("account_name") for c in bills] == ["活期账户", "储蓄账户"]
