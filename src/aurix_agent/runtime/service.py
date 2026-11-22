@@ -37,6 +37,7 @@ from aurix_agent.graph.history import MAX_TURNS, HistoryStore
 from aurix_agent.graph.persist import SessionStore
 from aurix_agent.llm import LLMClient, LLMError, create_guard_client, create_llm_client
 from aurix_agent.memory import MemoryStore
+from aurix_agent.policy.inflight import InflightDebits
 from aurix_agent.policy.user_guard import UserGuardStore
 from aurix_agent.refs import RefVault, new_key
 from aurix_agent.reserve import ReservationLedger
@@ -90,6 +91,8 @@ class AgentRuntime:
         root.mkdir(parents=True, exist_ok=True)
         self.audit = AuditLog(clock, root / "audit.jsonl")
         self.ledger = ReservationLedger(clock, str(root / "reserve.sqlite3"))
+        # 跨会话日累计：各会话未终态的转账 / 支付按用户汇总（安全自评 K15）
+        self.inflight = InflightDebits(clock, str(root / "inflight.sqlite3"))
         if settings.ref_vault_key is not None:
             key = settings.ref_vault_key.get_secret_value().encode("ascii")
         else:
@@ -128,6 +131,7 @@ class AgentRuntime:
         if self._engine is not None:
             await self._engine.bank.aclose()
         self.ledger.close()
+        self.inflight.close()
         self.memory.close()
         self.triggers.close()
         self.store.close()
@@ -257,6 +261,7 @@ class AgentRuntime:
             memory=self.memory,
             triggers=self.triggers,
             on_auth_invalid=self.on_auth_invalid,
+            inflight=self.inflight,
         )
 
     def _current_grant(self) -> str | None:

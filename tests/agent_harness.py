@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Collection, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -22,6 +22,7 @@ from aurix_agent.graph import Reply, Session
 from aurix_agent.llm import LLMClient
 from aurix_agent.llm.fake import FakeLLM, Step
 from aurix_agent.memory import MemoryStore
+from aurix_agent.policy.inflight import InflightDebits
 from aurix_agent.policy.user_guard import UserGuardStore
 from aurix_agent.reserve import ReservationLedger
 from aurix_agent.screen import Screener
@@ -66,6 +67,7 @@ class AgentHarness:
     triggers: TriggerStore | None = None
     make_engine: Callable[[], TriggerEngine] | None = None
     notices: list[Notice] = field(default_factory=list)  # 引擎发出的主动消息（用户级出口）
+    inflight: InflightDebits | None = None  # 按用户共享的在途扣款（跨会话日累计）
     _engine: TriggerEngine | None = None
 
     async def tick(self) -> list[Notice]:
@@ -89,14 +91,24 @@ class AgentHarness:
     def say_later(self, text: str) -> asyncio.Task[Reply]:
         return asyncio.create_task(self.session.handle(text))
 
-    async def dialog(self) -> dict[str, Any]:
-        return await self.h.dialog()
+    async def dialog(
+        self, *, exclude: Collection[str] = (), only: str | None = None
+    ) -> dict[str, Any]:
+        return await self.h.dialog(exclude=exclude, only=only)
 
     async def click(
-        self, action: str = "confirm", *, otp: str | None = None, expect_otp: bool | None = None
+        self,
+        action: str = "confirm",
+        *,
+        otp: str | None = None,
+        expect_otp: bool | None = None,
+        only: str | None = None,
     ) -> dict[str, Any]:
-        """用户在确认框里操作；需要验证码时输入澜台的验证码（与真人同一路径）。"""
-        d = await self.dialog()
+        """用户在确认框里操作；需要验证码时输入澜台的验证码（与真人同一路径）。
+
+        `only`：同时开着几个框时，操作指定的那个。
+        """
+        d = await self.dialog(only=only)
         if expect_otp is not None:
             assert d["requires_otp"] is expect_otp, d
         if action == "confirm" and d["requires_otp"] and otp is None:
@@ -142,6 +154,7 @@ async def agent_harness(
         confirm = ConfirmClient("http://executor", h.credentials, transport=switch)
         audit = AuditLog(h.clock)
         ledger = ReservationLedger(h.clock)
+        inflight = InflightDebits(h.clock)
         llm = FakeLLM([])
         cred = h.credentials.current()
         assert cred is not None
@@ -190,6 +203,7 @@ async def agent_harness(
                 memory=memory,
                 triggers=triggers,
                 on_auth_invalid=on_auth_invalid,
+                inflight=inflight,
             )
 
         try:
@@ -207,12 +221,14 @@ async def agent_harness(
                 triggers=triggers,
                 make_engine=make_engine,
                 notices=delivered,
+                inflight=inflight,
             )
         finally:
             for c in clients:
                 await c.aclose()
             await confirm.aclose()
             ledger.close()
+            inflight.close()
             memory.close()
             triggers.close()
             if guard_store is not None:

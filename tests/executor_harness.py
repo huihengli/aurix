@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Collection
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -100,11 +100,26 @@ class Harness:
             )
         )
 
-    async def dialog(self, timeout: float = 2.0) -> dict[str, Any]:
-        """等确认框出现（用户的确认 UI 轮询）。"""
+    async def dialog(
+        self,
+        timeout: float = 2.0,
+        *,
+        exclude: Collection[str] = (),
+        only: str | None = None,
+    ) -> dict[str, Any]:
+        """等确认框出现（用户的确认 UI 轮询）。
+
+        同时开着几个框时（多个会话）：`exclude` 跳过已经认领的框，`only` 只等指定的那个。
+        """
         for _ in range(int(timeout / 0.01)):
             r = await self.user.get("/ui/dialogs")
-            dialogs = [d for d in r.json()["dialogs"] if d["state"] == "awaiting_user"]
+            dialogs = [
+                d
+                for d in r.json()["dialogs"]
+                if d["state"] == "awaiting_user"
+                and d["confirmation_id"] not in exclude
+                and (only is None or d["confirmation_id"] == only)
+            ]
             if dialogs:
                 d: dict[str, Any] = dialogs[0]
                 return d

@@ -159,6 +159,7 @@ class PlanContext:
     reservation_ids_seen: set[str] = field(default_factory=set)  # 本会话 reserve_list 返回过的
     fraud_suspected: bool = False
     local: LocalFacts = field(default_factory=LocalFacts)  # 长期记忆与提醒的现状
+    pending_elsewhere: Decimal = Decimal("0")  # 本用户其它会话的在途转账/支付（日累计用）
 
 
 @dataclass(frozen=True)
@@ -608,7 +609,11 @@ def validate_plan(plan: Plan, ctx: PlanContext) -> ValidationResult:
     if counting and not incomplete:
         try:
             cumulative = compute(
-                ctx.baseline, ctx.clock, pending=ctx.pending, plan_amounts=plan_amounts
+                ctx.baseline,
+                ctx.clock,
+                pending=ctx.pending,
+                plan_amounts=plan_amounts,
+                pending_elsewhere=ctx.pending_elsewhere,
             )
             cumulative_after = cumulative.total
         except StaleBaselineError as e:
@@ -743,6 +748,7 @@ def recheck_node(
                 pending=ctx.pending,
                 plan_amounts=remaining_plan_amounts,
                 exclude_pending=exclude_pending,
+                pending_elsewhere=ctx.pending_elsewhere,
             )
             d = decide(node.tool, cumulative_after=cum.total, floor=floor)
         except StaleBaselineError as e:

@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
 from collections.abc import Awaitable, Callable, Mapping
@@ -73,6 +74,7 @@ from aurix_agent.policy import (
     IntentFingerprint,
     PolicyError,
     Tier,
+    ToolMeta,
     ensure_enforced,
     tool_meta,
 )
@@ -140,6 +142,28 @@ def _trim_result(result: Mapping[str, Any] | None) -> dict[str, Any] | None:
 def _tail(text: object) -> str | None:
     digits = "".join(c for c in str(text or "") if c.isdigit())
     return digits[-4:] if len(digits) >= 4 else None
+
+
+class _PrepareGate:
+    """可提前释放的锁：`release()` 可重复调用，退出时若还持有就释放。"""
+
+    def __init__(self, lock: asyncio.Lock | None) -> None:
+        self._lock = lock
+        self._held = False
+
+    async def __aenter__(self) -> _PrepareGate:
+        if self._lock is not None:
+            await self._lock.acquire()
+            self._held = True
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        self.release()
+
+    def release(self) -> None:
+        if self._held and self._lock is not None:
+            self._held = False
+            self._lock.release()
 
 
 class PlanExecutor:
@@ -456,6 +480,28 @@ class PlanExecutor:
         if not meta.is_write:
             await self._query(run, node, decision, bound_args, nr)
             return
+        lock = (
+            self.state.inflight.lock(self.state.user_id)
+            if (meta.counts_daily_cumulative and self.state.inflight is not None)
+            else None
+        )
+        async with _PrepareGate(lock) as gate:
+            await self._write(run, node, bound_args, nr, meta, gate)
+
+    async def _write(
+        self,
+        run: PlanRun,
+        node: PlanNode,
+        bound_args: dict[str, Any],
+        nr: NodeRun,
+        meta: ToolMeta,
+        gate: _PrepareGate,
+    ) -> None:
+        """写节点：刷新当日数据 → 复核 → prepare / 直接生效。
+
+        转账 / 支付持有同一用户的跨会话锁（`gate`），prepare 结果登记进在途表后即释放：
+        两个会话同时各转一笔，后到的一定能在日累计里看到先到的那笔。
+        """
         if (
             meta.counts_daily_cumulative
             or node.tool in DEBIT_TOOLS
@@ -496,8 +542,9 @@ class PlanExecutor:
         nr.display = self._display(node.tool, args, d)
         self.audit.append(AuditEvent.POLICY_DECISION, {"node": nr.key, "decision": d.audit_view()})
         if meta.is_prepare:
-            await self._prepare_and_confirm(run, node, d, nr)
+            await self._prepare_and_confirm(run, node, d, nr, prepared=gate.release)
         else:
+            gate.release()
             await self._direct(run, node, d, nr)
 
     def _remaining_amounts(self, run: PlanRun) -> list[Decimal]:
@@ -559,7 +606,12 @@ class PlanExecutor:
     # ---------------- prepare → 确认 ----------------
 
     async def _prepare_and_confirm(
-        self, run: PlanRun, node: PlanNode, d: NodeDecision, nr: NodeRun
+        self,
+        run: PlanRun,
+        node: PlanNode,
+        d: NodeDecision,
+        nr: NodeRun,
+        prepared: Callable[[], None] = lambda: None,
     ) -> None:
         args = nr.bank_args
         if node.tool == "prepare_merchant_payment":
@@ -572,7 +624,10 @@ class PlanExecutor:
         )
         try:
             step_up: Literal["otp"] | None = "otp" if d.step_up == "otp" else None
-            result = await self.bank.call(node.tool, args, step_up=step_up, context=ctx)
+            try:
+                result = await self.bank.call(node.tool, args, step_up=step_up, context=ctx)
+            finally:
+                prepared()  # 结果已登记进在途表（或 prepare 失败）：放开跨会话锁
         except BankError as e:
             await self._prepare_failed(run, nr, e)
             return
@@ -678,9 +733,7 @@ class PlanExecutor:
         op_id = nr.operation_id or outcome.operation_id
         bank_status = _BANK_STATUS.get(st)
         if bank_status is not None:
-            entry = self.state.pending.get(op_id)
-            if entry is not None:
-                entry.status = bank_status
+            self.state.pending.set_status(op_id, bank_status)
             self.state.ledger.settle(op_id, bank_status)
         fp = IntentFingerprint.of(nr.tool, nr.bank_args)
         aborted = outcome.error is not None and outcome.error.code == "ABORTED"
@@ -723,9 +776,7 @@ class PlanExecutor:
 
     def _apply_view(self, run: PlanRun, nr: NodeRun, view: OperationView) -> None:
         """按澜台的操作视图收尾（用户在银行界面确认 / 事件同步 / prepare 即终态）。"""
-        entry = self.state.pending.get(view.operation_id)
-        if entry is not None:
-            entry.status = view.status
+        self.state.pending.set_status(view.operation_id, view.status)
         self.state.ledger.settle(view.operation_id, view.status)
         nr.outcome = view.status.value
         status = _VIEW_TO_NODE.get(view.status, NodeStatus.FAILED)

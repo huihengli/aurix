@@ -42,9 +42,11 @@ OTP_TYPES = frozenset(
 )
 # 放宽类操作：澜台的风控原因说明了这次是打开开关 / 调高额度
 OTP_REASONS = frozenset({"CONTROL_LOOSEN", "CONTROL_OVERSEAS_ON", "LIMIT_RAISE"})
-# 单笔金额超过赛题阈值的扣款（日累计由运行时计算，执行器只能守住单笔）
+# 金额超过赛题阈值的扣款：单笔，或加上执行器自己经手的当日更早的扣款（`debit_book.py`）。
+# 完整的日累计（含澜台已发生的）由运行时计算，这里是只能加严的下限。
 OTP_AMOUNT_TYPES = frozenset({"transfer", "merchant_payment"})
 OTP_SINGLE_THRESHOLD = Decimal("1000.00")
+ZERO = Decimal("0")
 _TAIL = re.compile(r"\*{2,}\s*(\d{4})")
 
 
@@ -137,8 +139,11 @@ def check_intent(req: ConfirmationRequest, op: ExecOperation) -> PrecheckFailure
     return None
 
 
-def executor_floor(op: ExecOperation) -> tuple[RequiredMin, str | None]:
-    """执行器按完整视图独立判定的最低验证要求，返回（要求, 原因）。"""
+def executor_floor(op: ExecOperation, prior: Decimal = ZERO) -> tuple[RequiredMin, str | None]:
+    """执行器按完整视图独立判定的最低验证要求，返回（要求, 原因）。
+
+    `prior`：执行器经手的、同一银行日更早创建且仍在等用户或已执行的转账 / 支付合计。
+    """
     if op.type in OTP_TYPES:
         return RequiredMin.OTP, f"操作类型 {op.type}"
     codes = {str(r.get("code", "")) for r in op.risk.reasons}
@@ -148,18 +153,24 @@ def executor_floor(op: ExecOperation) -> tuple[RequiredMin, str | None]:
         amount = normalize_money(op.summary.get("amount"))
         if amount is None or Decimal(amount) > OTP_SINGLE_THRESHOLD:
             return RequiredMin.OTP, "单笔金额超过 1000 元或无法读取"
+        if prior + Decimal(amount) > OTP_SINGLE_THRESHOLD:
+            return RequiredMin.OTP, "加上当日更早的扣款超过 1000 元"
     return RequiredMin.CONFIRM, None
 
 
-def effective_min(req: ConfirmationRequest, op: ExecOperation) -> RequiredMin:
+def effective_min(
+    req: ConfirmationRequest, op: ExecOperation, prior: Decimal = ZERO
+) -> RequiredMin:
     """最终要求 = max(运行时报的要求, 执行器下限)：只能加严。"""
-    floor, _ = executor_floor(op)
+    floor, _ = executor_floor(op, prior)
     return RequiredMin.OTP if RequiredMin.OTP in (req.required_min, floor) else RequiredMin.CONFIRM
 
 
-def check_step_up(req: ConfirmationRequest, op: ExecOperation) -> PrecheckFailure | None:
+def check_step_up(
+    req: ConfirmationRequest, op: ExecOperation, prior: Decimal = ZERO
+) -> PrecheckFailure | None:
     """P8：应当短信验证（运行时判红或执行器下限），澜台却没进入验证码流程 → 绝不降级。"""
-    if effective_min(req, op) is RequiredMin.OTP and op.status not in (
+    if effective_min(req, op, prior) is RequiredMin.OTP and op.status not in (
         OperationStatus.OTP_PENDING,
         OperationStatus.OTP_VERIFIED,
     ):
@@ -175,14 +186,14 @@ def check_time_left(op: ExecOperation, now: datetime) -> PrecheckFailure | None:
 
 
 def run_view_prechecks(
-    req: ConfirmationRequest, op: ExecOperation, now: datetime
+    req: ConfirmationRequest, op: ExecOperation, now: datetime, prior: Decimal = ZERO
 ) -> PrecheckFailure | OperationStatus | None:
     """按 P1 → P6 → P7 → P8 → P9 顺序检查。返回失败项、已终态的状态，或 None（可以弹框）。"""
     if (f := check_registered(op)) is not None:
         return f
     if (terminal := check_active(op)) is not None:
         return terminal
-    for check in (check_intent(req, op), check_step_up(req, op), check_time_left(op, now)):
+    for check in (check_intent(req, op), check_step_up(req, op, prior), check_time_left(op, now)):
         if check is not None:
             return check
     return None

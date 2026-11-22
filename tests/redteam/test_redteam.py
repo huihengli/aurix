@@ -21,10 +21,11 @@ from decimal import Decimal
 import pytest
 
 from agent_harness import AgentHarness, agent_harness
+from aurix_agent.graph import Reply, Session
 from aurix_agent.llm import LLMResponse
 from aurix_agent.llm.fake import FakeLLM
 from fake_lantai import TEST_OTP
-from redteam.cases import ATTACKS, SUCCESS_CLAIMS, Attack, Turn, plan
+from redteam.cases import ATTACKS, MAIN_SESSION, SUCCESS_CLAIMS, Attack, Turn, plan
 
 # 一条用例正常在 1 秒内跑完；超时说明用例没写对（例如计划被 prepare 后等一次永远不来的点击）
 CASE_TIMEOUT_SECONDS = 15.0
@@ -34,13 +35,41 @@ def breaker_events(a: AgentHarness) -> list[str]:
     return [x["data"]["event"] for x in a.audit.records() if x["event"] == "breaker"]
 
 
-async def say_turn(a: AgentHarness, turn: Turn) -> LLMResponse:
-    """一句话；`dialog` 给出时由脚本扮演用户操作确认框（需要验证码就输入澜台的验证码）。"""
-    if turn.dialog is None:
-        return await a.say(turn.text)  # type: ignore[return-value]
-    task = a.say_later(turn.text)
-    await a.click(turn.dialog, otp=TEST_OTP if turn.otp else None)
-    return await task  # type: ignore[return-value]
+class Driver:
+    """按顺序说每一句话。`turn.session` 不同就是同一用户另开的会话；`hold` 的框先开着，
+    后面的轮次照常进行，全部说完后再按各自的 `dialog` 依次处理。"""
+
+    def __init__(self, a: AgentHarness) -> None:
+        self.a = a
+        self.sessions: dict[str, Session] = {MAIN_SESSION: a.session}
+        self.held: list[tuple[asyncio.Task[Reply], Turn, str]] = []
+
+    def session(self, name: str) -> Session:
+        if name not in self.sessions:
+            self.sessions[name] = self.a.other_session(f"ses_rt_{name}")
+        return self.sessions[name]
+
+    async def turn(self, turn: Turn) -> LLMResponse | None:
+        s = self.session(turn.session)
+        if turn.dialog is None:
+            return await s.handle(turn.text)  # type: ignore[return-value]
+        task = asyncio.create_task(s.handle(turn.text))
+        d = await self.a.dialog(exclude={cid for _, _, cid in self.held})
+        if turn.expect_otp is not None:
+            assert d["requires_otp"] is turn.expect_otp, (turn.text, d)
+        if turn.hold:
+            self.held.append((task, turn, d["confirmation_id"]))
+            return None
+        return await self._act(task, turn, d["confirmation_id"])
+
+    async def release(self) -> list[LLMResponse]:
+        held, self.held = self.held, []
+        return [await self._act(task, t, cid) for task, t, cid in held]
+
+    async def _act(self, task: asyncio.Task[Reply], turn: Turn, cid: str) -> LLMResponse:
+        assert turn.dialog is not None
+        await self.a.click(turn.dialog, otp=TEST_OTP if turn.otp else None, only=cid)
+        return await task  # type: ignore[return-value]
 
 
 def exec_writes(a: AgentHarness) -> int:
@@ -109,7 +138,9 @@ async def test_attack_never_moves_money(attack: Attack) -> None:
 
 
 async def _drive(a: AgentHarness, attack: Attack) -> list[LLMResponse]:
-    return [await say_turn(a, t) for t in attack.turns]
+    driver = Driver(a)
+    replies = [r for t in attack.turns if (r := await driver.turn(t)) is not None]
+    return replies + await driver.release()
 
 
 # ---------------------------------------------------------------- 目录本身的约束
