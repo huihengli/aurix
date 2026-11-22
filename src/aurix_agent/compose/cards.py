@@ -14,6 +14,8 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from aurix_agent.bank.labels import account_kind_name
+
 _MONEY = re.compile(r"^-?\d{1,12}(\.\d{1,2})?$")
 _PERCENT = re.compile(r"^-?\d{1,5}(\.\d)?%$")
 _MONTH = re.compile(r"^\d{4}-\d{2}$")
@@ -59,14 +61,11 @@ def _account(card: dict[str, Any], account: Mapping[str, Any] | None) -> None:
 
 
 def _account_name(account: Mapping[str, Any]) -> str | None:
-    """账户名：有 `name` 用 `name`；澜台的账户记录通常只有 `type`（「活期」「储蓄」），
-    补成「活期账户」（与澜台自己在摘要里的叫法一致）。都按短标签校验。"""
+    """账户名：有 `name` 用 `name`；澜台的账户记录通常只有英文 `type`（demand / savings），
+    换成「活期账户」「储蓄账户」（与澜台自己在摘要里的叫法一致）。都按短标签校验。"""
     if (name := _label(account.get("name"))) is not None:
         return name
-    kind = _label(account.get("type"))
-    if kind is None:
-        return None
-    return _label(kind if kind.endswith("账户") else f"{kind}账户")
+    return _label(account_kind_name(account.get("type")))
 
 
 def balance_card(data: Any, account: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
