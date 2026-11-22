@@ -9,7 +9,7 @@
 // - 账单卡的品类默认只列前 3 个，其余点开再看。
 // 不做"合计"：合计是前端算出来的数，不是工具结果；正文里的合计由 calc 算出并经过校验。
 import { AnimatePresence, motion, useMotionValue, useReducedMotion, useTransform } from "motion/react";
-import { type KeyboardEvent, useId, useRef, useState } from "react";
+import { forwardRef, type KeyboardEvent, useId, useRef, useState } from "react";
 import { cents, money } from "@shared/format";
 import { Icon } from "@shared/Icon";
 import { ease, spring } from "@shared/motion";
@@ -265,21 +265,16 @@ const FLY = {
 };
 
 /** 顶上那张：可左右拖，拖动时随位移微微倾斜；松手不够远就弹回原位 */
-function TopCard({
-  c,
-  dir,
-  reduce,
-  onSwipe,
-}: {
-  c: Bill;
-  dir: number;
-  reduce: boolean;
-  onSwipe: (dir: number) => void;
-}) {
+// forwardRef：AnimatePresence 的 popLayout 要拿到 DOM 节点，才能把飞出的牌移出布局
+const TopCard = forwardRef<
+  HTMLElement,
+  { c: Bill; dir: number; reduce: boolean; onSwipe: (dir: number) => void }
+>(function TopCard({ c, dir, reduce, onSwipe }, ref) {
   const x = useMotionValue(0);
   const rotate = useTransform(x, [-240, 0, 240], reduce ? [0, 0, 0] : [-6, 0, 6]);
   return (
     <motion.section
+      ref={ref}
       aria-label={billLabel(c)}
       custom={dir}
       variants={FLY}
@@ -300,7 +295,7 @@ function TopCard({
       <BillBody c={c} />
     </motion.section>
   );
-}
+});
 
 /**
  * 多张账单卡：叠成一摞，像搓牌一样左右拖动顶牌翻到下一张（向左拖看下一张，向右拖看上一张，
@@ -364,7 +359,7 @@ function BillDeck({ bills }: { bills: Bill[] }) {
         role="tabpanel"
         id={`${base}-p`}
         aria-labelledby={`${base}-t${active}`}
-        className="mt-2.5 grid"
+        className="relative mt-2.5 grid"
         style={{ paddingBottom: peeks * PEEK_STEP }}
       >
         {/* 牌边：与顶牌同格叠放，往下错开、略缩小，露出底边 */}
@@ -382,7 +377,9 @@ function BillDeck({ bills }: { bills: Bill[] }) {
             }}
           />
         ))}
-        <AnimatePresence initial={false} custom={dir}>
+        {/* popLayout：飞出的牌立刻脱离布局（转为绝对定位继续飞），这一摞的高度马上换成新顶牌的，
+            不会等飞出动画结束才把高牌多出来的部分收掉 */}
+        <AnimatePresence initial={false} custom={dir} mode="popLayout">
           <TopCard key={active} c={current} dir={dir} reduce={reduce} onSwipe={(d) => show(active - d, d)} />
         </AnimatePresence>
       </div>
