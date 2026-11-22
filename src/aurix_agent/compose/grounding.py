@@ -503,6 +503,9 @@ class GroundingIssue:
     # / promise / defer_claim
     kind: str
     text: str
+    # 这个数在回复里带百分号（占比）。重写意见要说清占比怎么算：审计 trc_3176a7ca545c61ac 里
+    # 模型补算了 4 个合计，只漏了唯一要做除法的那个占比，整段账单回答因此落到兜底文案
+    percent: bool = False
 
     def describe(self) -> str:
         if self.kind == "success_word":
@@ -539,6 +542,11 @@ class GroundingIssue:
             )
         if self.kind == "misattributed_number":
             return f"「{self.text}」：这个数字在数据里不属于你说的那个对象"
+        if self.percent:
+            return (
+                f"「{self.text}」：这个占比在本轮的工具结果里找不到；占比要用 calc 算"
+                "（金额 / 合计 * 100），不要心算，也不要为了省事合并品类后再估一个占比"
+            )
         return f"「{self.text}」：在本轮的工具结果和用户原话里找不到这个数字"
 
 
@@ -571,7 +579,7 @@ def check_reply(
             continue
         if value in percents and evidence.approximately(value, percent=True):
             continue
-        issues.append(GroundingIssue("unsourced_number", raw))
+        issues.append(GroundingIssue("unsourced_number", raw, percent=value in percents))
     flagged = {i.text for i in issues}
     issues.extend(i for i in _misattributed(text, evidence) if i.text not in flagged)
     return issues
@@ -756,8 +764,10 @@ def _misattributed(text: str, evidence: Evidence) -> list[GroundingIssue]:
 
 
 CALC_HINT = (
-    "合计、差额、分类或按对象的小计都要先调用 calc 算出来再写，不要心算；"
-    "按收款人、商户写的小计，calc 的输入只能是该对象自己的流水金额。"
+    "合计、差额、分类或按对象的小计、占比都要先调用 calc 算出来再写，不要心算"
+    "（占比写成「金额 / 合计 * 100」）；"
+    "按收款人、商户写的小计，calc 的输入只能是该对象自己的流水金额；"
+    "把几个品类合并成一行时，合并后的合计与占比同样要 calc 算，算不出来就别合并。"
 )
 
 # 职责边界类问题（§8.1）：重写意见要说清"不办什么"，与数字溯源的意见分开给
