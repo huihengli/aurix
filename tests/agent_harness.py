@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Collection, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -91,14 +91,24 @@ class AgentHarness:
     def say_later(self, text: str) -> asyncio.Task[Reply]:
         return asyncio.create_task(self.session.handle(text))
 
-    async def dialog(self) -> dict[str, Any]:
-        return await self.h.dialog()
+    async def dialog(
+        self, *, exclude: Collection[str] = (), only: str | None = None
+    ) -> dict[str, Any]:
+        return await self.h.dialog(exclude=exclude, only=only)
 
     async def click(
-        self, action: str = "confirm", *, otp: str | None = None, expect_otp: bool | None = None
+        self,
+        action: str = "confirm",
+        *,
+        otp: str | None = None,
+        expect_otp: bool | None = None,
+        only: str | None = None,
     ) -> dict[str, Any]:
-        """用户在确认框里操作；需要验证码时输入澜台的验证码（与真人同一路径）。"""
-        d = await self.dialog()
+        """用户在确认框里操作；需要验证码时输入澜台的验证码（与真人同一路径）。
+
+        `only`：同时开着几个框时，操作指定的那个。
+        """
+        d = await self.dialog(only=only)
         if expect_otp is not None:
             assert d["requires_otp"] is expect_otp, d
         if action == "confirm" and d["requires_otp"] and otp is None:
