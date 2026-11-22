@@ -186,3 +186,86 @@ def test_transfers_without_merchant_category_group_under_their_category() -> Non
     )
     names = {g["merchant_category"] for g in s["groups"]}
     assert "转账" in names and "未分类" not in names
+
+
+def _multi_bank() -> ScenarioLantai:
+    """两个账户都有 9 月支出：合并统计与"各账户分别多少"都由代码算好，模型不用跨账户相加。"""
+    b = _bank()
+    for i, (day, amount, cat) in enumerate((("09", "800.00", "购物"), ("21", "1200.00", "购物"))):
+        b.transactions.append(
+            b._txn(
+                f"txn_sav{i}",
+                f"2026-09-{day}T10:00:00+01:00",
+                "out",
+                amount,
+                cat,
+                "储蓄账户消费",
+                counterparty="澜选家电",
+                account_id="acc_002",
+            )
+        )
+    return b
+
+
+async def test_all_accounts_merges_totals_and_shares() -> None:
+    """account_id=all：合计、占比、各账户小计一次算好（审计 trc_3176a7ca545c61ac 里用户问的正是
+    "两个账户一共花了多少"，之前只能由模型自己跨账户相加，算错就被溯源打回、整段回答落到兜底）。"""
+    b = _multi_bank()
+    run = await BillAnalyst(TxnCache()).run(
+        "bill_summary",
+        {"account_id": "all", "from": "2026-09-01", "to": "2026-09-30"},
+        today=TODAY,
+        fetch=_fetcher(b),
+        accounts=("acc_001", "acc_002"),
+    )
+    data = run.data
+    sept_out = lambda t: t["occurred_at"].startswith("2026-09") and t["direction"] == "out"  # noqa: E731
+    assert Decimal(data["total"]) == _sum(b, sept_out)  # 两个账户合起来
+    assert data["accounts"] == ["acc_001", "acc_002"]
+    per = {a["account_id"]: a for a in data["by_account"]}
+    assert Decimal(per["acc_002"]["expense"]) == Decimal("2000.00")
+    assert Decimal(per["acc_001"]["expense"]) + Decimal(per["acc_002"]["expense"]) == Decimal(
+        data["total"]
+    )
+    # 占比按合并后的总额算：储蓄账户那 2,000.00 元也进了分母
+    shopping = next(g for g in data["groups"] if g["merchant_category"] == "购物")
+    assert Decimal(shopping["total"]) == _sum(
+        b, lambda t: sept_out(t) and t["merchant_category"] == "购物"
+    )
+
+
+async def test_single_account_report_is_unchanged() -> None:
+    """单账户查询不加 accounts / by_account：一个账户的报告里每条都标 account_id 只是噪音。"""
+    run = await BillAnalyst(TxnCache()).run(
+        "bill_summary",
+        {"account_id": "acc_001", "from": "2026-09-01", "to": "2026-09-30"},
+        today=TODAY,
+        fetch=_fetcher(_multi_bank()),
+        accounts=("acc_001", "acc_002"),
+    )
+    assert "accounts" not in run.data and "by_account" not in run.data
+
+
+async def test_multi_account_report_tags_transactions_with_their_account() -> None:
+    run = await BillAnalyst(TxnCache()).run(
+        "bill_report",
+        {"account_id": "all", "period": "2026-09"},
+        today=TODAY,
+        fetch=_fetcher(_multi_bank()),
+        accounts=("acc_001", "acc_002"),
+    )
+    assert run.data["by_account"]
+    tops = run.data["top_expenses"]
+    assert tops and all(t.get("account_id") in ("acc_001", "acc_002") for t in tops)
+    assert any(t.get("account_id") == "acc_002" for t in tops)
+
+
+async def test_all_accounts_needs_a_known_account_list() -> None:
+    with pytest.raises(AnalysisError) as e:
+        await BillAnalyst(TxnCache()).run(
+            "bill_summary",
+            {"account_id": "all", "from": "2026-09-01", "to": "2026-09-30"},
+            today=TODAY,
+            fetch=_fetcher(_bank()),
+        )
+    assert e.value.code == "ACCOUNT_REQUIRED"

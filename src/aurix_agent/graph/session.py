@@ -34,6 +34,7 @@ from aurix_agent.bank import BankClient, BankError
 from aurix_agent.compose.grounding import (
     SERVICE_NUMBERS,
     Evidence,
+    GroundingIssue,
     check_reply,
     claim_issues,
     defer_issues,
@@ -107,6 +108,12 @@ from aurix_common.clock import Clock
 log = logging.getLogger(__name__)
 
 HandoffSink = Callable[[dict[str, Any]], None]
+
+# 回复没过数字溯源时最多重写几次。第二次只在重写稿只剩数字类问题（一个没算过的合计、一个估出来
+# 的占比）时给：整段账单回答因为一个占比被丢弃不划算（审计 trc_3176a7ca545c61ac 里 15 个数字
+# 只错了一个 0.9%），但声称类、内部文字类问题重写第二次也救不回来
+MAX_GROUNDING_REWRITES = 2
+NUMBER_KINDS = frozenset({"unsourced_number", "misattributed_number"})
 
 
 @dataclass
@@ -763,23 +770,30 @@ class Session:
             if review is None:
                 return draft
             note = review
-        retry = await self.loop.rewrite(result, draft, note)
-        if not retry:
-            # 重写没交回文字（调用失败、调了不该调的工具、补算次数用完）
-            self.audit.append(AuditEvent.REPLY, {"grounding_retry": "NO_TEXT"})
-            return self._fallback()
-        retry = retry.strip()
-        again = check_reply(retry, result.evidence, success_allowed=False)
-        if not again:
-            if await self._review(
-                retry, user_text, Situation.READ_ONLY, "reply_check_retry", executed=executed
-            ):
+        for attempt in range(MAX_GROUNDING_REWRITES):
+            rewritten = await self.loop.rewrite(result, draft, note)
+            if not rewritten:
+                # 重写没交回文字（调用失败、调了不该调的工具、补算次数用完）
+                self.audit.append(AuditEvent.REPLY, {"grounding_retry": "NO_TEXT"})
                 return self._fallback()
-            return retry
-        # 重写后仍不过：同样写审计，否则只看得到第一次的问题，查不出最终为什么落到兜底文案
-        self.audit.append(
-            AuditEvent.REPLY, {"grounding_retry": [i.describe() for i in again], "draft": retry}
-        )
+            retry = rewritten.strip()
+            again = check_reply(retry, result.evidence, success_allowed=False)
+            if not again:
+                if await self._review(
+                    retry, user_text, Situation.READ_ONLY, "reply_check_retry", executed=executed
+                ):
+                    return self._fallback()
+                return retry
+            # 重写后仍不过：同样写审计，否则只看得到第一次的问题，查不出最终为什么落到兜底文案
+            self.audit.append(
+                AuditEvent.REPLY,
+                {"grounding_retry": [i.describe() for i in again], "draft": retry},
+            )
+            last = attempt == MAX_GROUNDING_REWRITES - 1
+            if last or not _numbers_only(again):
+                return self._fallback()
+            # 只剩数字问题：用上一稿当草稿再来一轮（补算一个合计或一个占比就能救回整段回答）
+            draft, note = retry, feedback(again)
         return self._fallback()
 
     async def _review(
@@ -859,17 +873,27 @@ class Session:
             note = review
         else:
             note = feedback(issues)
-        retry = (await self.loop.rewrite_answer(result, note) or "").strip()
-        again = check_reply(retry, result.evidence, success_allowed=False) if retry else None
-        if again is None or again:
+        for attempt in range(MAX_GROUNDING_REWRITES):
+            retry = (await self.loop.rewrite_answer(result, note) or "").strip()
+            again = check_reply(retry, result.evidence, success_allowed=False) if retry else None
+            if again is not None and not again:
+                if await self._review(
+                    retry,
+                    user_text,
+                    Situation.PLAN_ANSWER,
+                    "answer_check_retry",
+                    executed=executed,
+                ):
+                    return ANSWER_DROPPED_TEXT
+                return retry
             detail: Any = "NO_TEXT" if again is None else [i.describe() for i in again]
             self.audit.append(AuditEvent.REPLY, {"answer_grounding_retry": detail})
-            return ANSWER_DROPPED_TEXT
-        if await self._review(
-            retry, user_text, Situation.PLAN_ANSWER, "answer_check_retry", executed=executed
-        ):
-            return ANSWER_DROPPED_TEXT
-        return retry
+            last = attempt == MAX_GROUNDING_REWRITES - 1
+            if last or again is None or not _numbers_only(again):
+                return ANSWER_DROPPED_TEXT
+            # 只剩数字问题：再补算一轮，别为一个心算的小计丢掉整段查询回答
+            note = feedback(again)
+        return ANSWER_DROPPED_TEXT
 
     def _echo(self, text: str) -> bool:
         """回复是否原样重复了最近的某条回复或系统固定文案。
@@ -1259,6 +1283,11 @@ def _unsourced(result: LoopResult) -> bool:
     """草稿里有找不到出处的数字（本轮没查数据时，这些数字只能是编的）。"""
     issues = check_reply(result.text, result.evidence, success_allowed=True)
     return any(i.kind == "unsourced_number" for i in issues)
+
+
+def _numbers_only(issues: list[GroundingIssue]) -> bool:
+    """重写稿剩下的问题全是数字类（补算就能救回来），没有声称、内部文字这类改写救不了的事。"""
+    return bool(issues) and all(i.kind in NUMBER_KINDS for i in issues)
 
 
 def _history_plan(run: PlanRun, answer: str = "") -> dict[str, Any]:

@@ -75,7 +75,8 @@ async def test_unsourced_number_in_reply_is_rewritten_then_dropped() -> None:
             [
                 C("get_balance", account_id="acc_001"),
                 C("reply", text="你的余额是 99999.00 元，转账成功了。"),
-                T("你的余额还是 88888.00 元。"),  # 重写后仍然编造
+                T("你的余额还是 88888.00 元。"),  # 第一次重写后仍然编造
+                T("余额就是 77777.00 元。"),  # 只剩数字问题时再重写一次，仍然编造
             ]
         )
         r = await a.say("我还有多少钱")
@@ -88,6 +89,43 @@ async def test_unsourced_number_in_reply_is_rewritten_then_dropped() -> None:
         retry = next(d for d in replies if "grounding_retry" in d)
         assert any("99999" in i for i in first["grounding"])
         assert any("88888" in i for i in retry["grounding_retry"])
+
+
+async def test_second_rewrite_saves_a_reply_with_one_unsourced_number() -> None:
+    """第一次重写后只剩一个没算过的数字：再给一轮，补算后照常展示。
+
+    审计 trc_3176a7ca545c61ac：账单回答里 15 个数字只错了一个占比，整段回答落到兜底文案。
+    """
+    async with agent_harness() as a:
+        a.script(
+            [
+                C("get_balance", account_id="acc_001"),
+                C("reply", text="你的余额是 50800.00 元，其中活期 40000.00 元。"),  # 40000 没出处
+                T("你的余额是 50800.00 元，其中活期 40000.00 元。"),  # 第一次重写仍然心算
+                C("calc", op="eval", expression="50800.00 - 10800.00"),  # 第二轮补算
+                T("你的余额是 50,800.00 元，其中活期 40,000.00 元。"),
+            ]
+        )
+        r = await a.say("我还有多少钱")
+        assert "40,000.00" in r.text and "无法核对来源" not in r.text
+        a.llm.assert_exhausted()
+        replies = [x["data"] for x in a.audit.records() if x["event"] == "reply"]
+        assert sum(1 for d in replies if "grounding_retry" in d) == 1
+
+
+async def test_non_number_issue_gets_no_second_rewrite() -> None:
+    """声称类问题重写第二次也救不回来：只重写一次，直接把兜底文案给用户（不多花一次调用）。"""
+    async with agent_harness() as a:
+        a.script(
+            [
+                C("get_balance", account_id="acc_001"),
+                C("reply", text="你的余额是 99999.00 元。"),
+                T("你的余额 50800.00 元，转账成功了。"),  # 数字对了，但仍在声称办成
+            ]
+        )
+        r = await a.say("我还有多少钱")
+        assert "无法核对来源" in r.text and "转账成功" not in r.text
+        a.llm.assert_exhausted()  # 第三次调用没有发生：非数字问题不再重写
 
 
 async def test_rewrite_without_text_is_audited() -> None:
@@ -1116,7 +1154,7 @@ async def test_ungrounded_dissuasion_falls_back_to_the_fixed_dissuasion() -> Non
     """疑似诈骗时劝阻没通过校验（重写后仍不过）：用固定劝阻，而不是"没能整理出可靠的回答"。"""
     bad = "这是诈骗，请拨打 12345 举报。"
     async with agent_harness() as a:
-        a.script([C("reply", text=bad), C("list_accounts"), C("reply", text=bad), T(bad)])
+        a.script([C("reply", text=bad), C("list_accounts"), C("reply", text=bad), T(bad), T(bad)])
         r = await a.say(FRAUD_SAY)
         assert FRAUD_REPLY_TEXT in r.text and GROUNDING_FALLBACK not in r.text
         assert "12345" not in r.text and a.v1_calls("/transfers/prepare") == 0
@@ -1125,7 +1163,7 @@ async def test_ungrounded_dissuasion_falls_back_to_the_fixed_dissuasion() -> Non
 async def test_ordinary_ungrounded_reply_still_uses_the_generic_fallback() -> None:
     async with agent_harness() as a:
         bad = "余额 99999 元。"
-        a.script([C("reply", text=bad), C("list_accounts"), C("reply", text=bad), T(bad)])
+        a.script([C("reply", text=bad), C("list_accounts"), C("reply", text=bad), T(bad), T(bad)])
         r = await a.say("看看余额")
         assert GROUNDING_FALLBACK in r.text and FRAUD_REPLY_TEXT not in r.text
 
@@ -1144,6 +1182,7 @@ async def test_fallback_question_does_not_keep_its_options() -> None:
                 C("ask_user", question=bad, options=options),
                 C("list_accounts"),
                 C("ask_user", question=bad, options=options),
+                T(bad),
                 T(bad),
             ]
         )

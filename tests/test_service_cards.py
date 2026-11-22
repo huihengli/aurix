@@ -172,14 +172,18 @@ async def test_balance_query_reply_carries_card_from_tool_result() -> None:
 
 
 async def test_fallback_reply_has_no_cards() -> None:
-    """正文两次都编造余额、落到兜底文案：不带卡片。正文说"没能整理出可靠的回答"，
-    下面再挂一张余额卡，用户会把卡片当成答案（与兜底时不给选项同理）。"""
+    """正文每次都编造余额、落到兜底文案：不带卡片。正文说"没能整理出可靠的回答"，
+    下面再挂一张余额卡，用户会把卡片当成答案（与兜底时不给选项同理）。
+
+    数字类问题会重写两次（`MAX_GROUNDING_REWRITES`），所以这里给三稿都是编造的余额。
+    """
     async with agent_harness() as a:
         a.script(
             [
                 C("get_balance", account_id="acc_001"),
                 C("reply", text="你的余额是 99999.00 元。"),
                 FakeLLM.text("你的余额还是 88888.00 元。"),
+                FakeLLM.text("余额就是 77777.00 元。"),
             ]
         )
         r = await a.say("我还有多少钱")

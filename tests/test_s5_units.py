@@ -784,6 +784,39 @@ def test_feedback_asks_for_calc_only_when_numbers_failed() -> None:
     assert words and "calc" not in feedback(words)
 
 
+def test_percentage_without_calc_is_reported_as_a_share_issue() -> None:
+    """占比没算过：意见要说清占比怎么算（金额 / 合计 * 100），而不只是"找不到这个数字"。
+
+    审计 trc_3176a7ca545c61ac：模型补算了 4 个合计，只漏了唯一需要除法的那个占比。
+    """
+    ev = _category_month()
+    issues = check_reply("转账占 37.0%，娱乐占 2.2%", ev, success_allowed=False)
+    assert [i.kind for i in issues] == ["unsourced_number", "unsourced_number"]
+    assert all(i.percent for i in issues)
+    note = feedback(issues)
+    assert "占比" in note and "* 100" in note and "37.0" in note
+
+
+def test_percentage_that_matches_a_reported_share_passes() -> None:
+    """报告里已经算好的占比（bill_summary 的 share 字段）直接引用不算问题。"""
+    ev = Evidence()
+    ev.add_data(
+        {
+            "groups": [
+                {"merchant_category": "转账", "total": "2700.01", "count": 5, "share": "37.0%"}
+            ]
+        }
+    )
+    assert check_reply("转账 2,700.01 元，占 37.0%", ev, success_allowed=False) == []
+
+
+def test_percentage_from_calc_ratio_passes() -> None:
+    """自己用 calc 算占比（179.23 / 22,370.74 * 100）同样放行：写 0.8% 对得上。"""
+    ev = _category_month()
+    ev.add_calc([Decimal("179.23"), Decimal("22370.74")], [Decimal("179.23") / Decimal("22370.74")])
+    assert check_reply("其余几类合计占 0.8%", ev, success_allowed=False) == []
+
+
 def test_numeric_strings_for_integer_args_are_coerced() -> None:
     """复测（通义）：limit 写成 "50"，银行客户端按类型拒绝，模型要多试两次才查到流水。"""
     got = coerce_ints({"account_id": "acc_001", "limit": " 50 ", "cursor": "3", "q": "20"})

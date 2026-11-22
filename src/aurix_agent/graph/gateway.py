@@ -22,7 +22,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from aurix_agent.analysis.cache import AnalysisError, TxnCache
-from aurix_agent.analysis.tools import ANALYSIS_TOOLS, BillAnalyst
+from aurix_agent.analysis.tools import ALL_ACCOUNTS, ANALYSIS_TOOLS, BillAnalyst
 from aurix_agent.audit import AuditEvent, AuditLog
 from aurix_agent.bank import BankClient, BankError, ErrorCode
 from aurix_agent.compose.cards import TurnCards
@@ -238,9 +238,14 @@ class ToolGateway:
 
     async def _analysis(self, name: str, args: Mapping[str, Any]) -> ToolOutcome:
         account = args.get("account_id")
-        if not isinstance(account, str) or account not in self.state.accounts:
+        # account_id 写 all：本会话全部账户合并统计（账户清单来自本会话的 list_accounts）
+        if account == ALL_ACCOUNTS and self.state.accounts:
+            pass
+        elif not isinstance(account, str) or account not in self.state.accounts:
             return self._refuse(
-                name, "ID_UNKNOWN", "account_id 必须是本会话查询结果里的账户（如 list_accounts）"
+                name,
+                "ID_UNKNOWN",
+                f"account_id 必须是本会话查询结果里的账户（如 list_accounts），或 {ALL_ACCOUNTS}",
             )
 
         async def fetch(page_args: dict[str, Any]) -> Any:
@@ -252,7 +257,12 @@ class ToolGateway:
 
         try:
             run = await self.analyst.run(
-                name, args, today=self.state.clock.now().date(), fetch=fetch, mandates=mandates
+                name,
+                args,
+                today=self.state.clock.now().date(),
+                fetch=fetch,
+                mandates=mandates,
+                accounts=tuple(self.state.accounts),
             )
         except AnalysisError as e:
             self.audit.append(

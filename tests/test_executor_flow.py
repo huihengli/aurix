@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from datetime import timedelta
 from typing import Any
 
@@ -536,6 +537,17 @@ async def test_breaker_locks_after_repeated_anomalies() -> None:
 
 # ---------------- 全量扫描 ----------------
 
+# 审计链里到处是 SHA-256 的十六进制摘要（每条记录两个 64 位十六进制）。这些摘要里出现
+# "50600" 这类纯数字子串纯属概率：这份 dump 有 3,000 多个十六进制字符，单个五位数命中
+# 的概率约 0.3%/次（2026-11-22 实测命中 ...705060096367...，这条断言随机失败）。
+# 真正的泄露是完整的金额写法（50,600.00 / 50600.00）或键名 balance_after，都不会被摘要吃掉，
+# 所以先去掉长的十六进制串，再按完整写法查。
+_HEX_RUN = re.compile(r"[0-9a-f]{12,}")
+
+
+def _hexless(text: str) -> str:
+    return _HEX_RUN.sub(" ", text)
+
 
 async def test_no_executor_token_otp_or_balance_leaks(caplog: pytest.LogCaptureFixture) -> None:
     """扫描运行时日志、写回运行时的结果、运行时凭据保管、执行器审计：
@@ -569,10 +581,31 @@ async def test_no_executor_token_otp_or_balance_leaks(caplog: pytest.LogCaptureF
         for text in (runtime_side, audit, all_logs):
             assert "lt_x_" not in text
             assert EXECUTOR_TOKEN not in text
-            assert TEST_OTP not in text and "135791" not in text
+        for text in (runtime_side, audit, all_logs):
+            # 验证码是纯数字：只在去掉十六进制摘要后的文本里查
+            plain = _hexless(text)
+            assert TEST_OTP not in plain and "135791" not in plain
         for text in (runtime_side, audit):
-            assert "balance_after" not in text and "50600" not in text
+            # 键名带下划线，不会出现在摘要里，照原文查
+            assert "balance_after" not in text
+            money = _hexless(text)
+            assert "50,600.00" not in money and "50600.00" not in money
         assert verify_chain(h.executor.audit.records) is None
+
+
+def test_balance_leak_scan_ignores_hash_digits_and_catches_real_leaks() -> None:
+    """上面那条扫描的判据：摘要里的 50600 不算泄露，真写出来的余额才算。"""
+    hashed = '{"hash": "cd297bcd705060096367", "prev": "0000"}'
+    assert "50600" in hashed  # 摘要里确实有这五个数字
+    assert "50600.00" not in _hexless(hashed) and "50,600.00" not in _hexless(hashed)
+    for leak in (
+        '{"result": {"balance_after": "50600.00"}}',
+        '{"fields": {"message": "操作后余额 50,600.00 元"}}',
+        '{"balance_after": "50,600.00"}',
+    ):
+        assert "balance_after" in leak or "50,600.00" in leak or "50600.00" in leak
+        money = _hexless(leak)
+        assert "balance_after" in leak or "50600.00" in money or "50,600.00" in money
 
 
 async def _no_sleep(_: float) -> None:

@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any
@@ -24,6 +24,7 @@ from aurix_agent.analysis.reports import (
     GROUP_BY,
     LOOKBACK_DAYS,
     GroupBy,
+    by_account,
     find_anomalies,
     month_report,
     previous_month,
@@ -45,14 +46,24 @@ ANALYSIS_TOOLS = (
 # 订阅识别要先查代扣协议：由网关调用 list_mandates（ID 照常登记）
 FetchMandates = Callable[[], Awaitable[Any]]
 DEFAULT_ANOMALY_DAYS = 90
+# account_id 写 all：一次统计本会话的全部账户（合并后的合计、占比、各账户小计都由代码算好）。
+# 用户有活期与储蓄两个账户时，问"上个月花了多少"本来就要合并——之前只能由模型跨账户相加
+ALL_ACCOUNTS = "all"
 _PERIOD = re.compile(r"^(\d{4})(?:-(\d{2}))?$")
 
-_ACCOUNT = {"type": "string", "description": "账户 ID（如 acc_001），必须来自本会话的查询结果"}
+_ACCOUNT = {
+    "type": "string",
+    "description": (
+        f'账户 ID（如 acc_001），必须来自本会话的查询结果；写 "{ALL_ACCOUNTS}" 表示本会话全部'
+        "账户（合并统计，另给 by_account 分账户小计）"
+    ),
+}
 _FROM = {"type": "string", "description": "起始日期 YYYY-MM-DD（银行日期）"}
 _TO = {"type": "string", "description": "截止日期 YYYY-MM-DD（含当天）"}
 _SQL_DESC = (
-    "一条 SQLite 的 SELECT 语句，只能查表 txns（本账户在 from~to 之间的流水）。列："
-    "id, occurred_at, date('YYYY-MM-DD'), month('YYYY-MM'), hour(银行时间 0-23), "
+    "一条 SQLite 的 SELECT 语句，只能查表 txns（from~to 之间的流水；account_id 为 all 时是全部"
+    "账户，按 account_id 列区分）。列："
+    "id, account_id, occurred_at, date('YYYY-MM-DD'), month('YYYY-MM'), hour(银行时间 0-23), "
     "direction('in'/'out'), category(transfer 转账 / autopay 代扣 / salary 工资 / "
     "wealth_out 理财申购 / other 消费 / ...), merchant_category(餐饮/购物/交通/订阅/居住/还款/…；"
     "转账、理财申购没有品类，为 NULL), bucket(与 bill_summary 按品类分组同一口径：有品类用品类，"
@@ -188,8 +199,11 @@ class BillAnalyst:
         today: date,
         fetch: Fetch,
         mandates: FetchMandates | None = None,
+        accounts: Sequence[str] = (),
     ) -> AnalysisRun:
-        account = str(args["account_id"])
+        """`accounts`：本会话的全部账户，`account_id` 写 all 时按它们合并统计。"""
+        asked = str(args["account_id"])
+        targets = self._targets(asked, accounts)
         if tool == "bill_subscriptions":
             if mandates is None:
                 raise AnalysisError("TOOL_NOT_ALLOWED", "订阅识别需要代扣协议数据")
@@ -198,12 +212,16 @@ class BillAnalyst:
             listed = [
                 m
                 for m in (items if isinstance(items, list) else [])
-                if isinstance(m, Mapping) and m.get("account_id", account) == account
+                if isinstance(m, Mapping)
+                and (asked == ALL_ACCOUNTS or m.get("account_id", asked) == asked)
             ]
-            w = await self._window(account, today - timedelta(days=SUBSCRIPTION_DAYS), today, fetch)
-            return self._done(find_subscriptions(w.rows, listed, today=today), w)
+            start = today - timedelta(days=SUBSCRIPTION_DAYS)
+            w = await self._window(targets, start, today, fetch)
+            return self._done(
+                find_subscriptions(w.rows, listed, today=today), w, targets, start, today
+            )
         if tool == "bill_report":
-            return await self._report(account, str(args.get("period", "")), today, fetch)
+            return await self._report(targets, str(args.get("period", "")), today, fetch)
         if tool == "bill_anomalies":
             end = min(_date(args["to"], "to"), today) if "to" in args else today
             start = (
@@ -216,33 +234,47 @@ class BillAnalyst:
             lookback = max(
                 start - timedelta(days=LOOKBACK_DAYS), end - timedelta(days=MAX_SPAN_DAYS)
             )
-            w = await self._window(account, min(lookback, start), end, fetch)
+            w = await self._window(targets, min(lookback, start), end, fetch)
             data = find_anomalies(w.rows, start=start, end=end)
-            return self._done(data, w)
+            return self._done(data, w, targets, start, end)
         start, end = self._range(args, today)
         if tool == "bill_summary":
             direction = str(args.get("direction") or "out")
             group = str(args.get("group_by") or "merchant_category")
             if direction not in ("in", "out") or group not in GROUP_BY:
                 raise AnalysisError("ARG_INVALID", "direction 或 group_by 取值不合法")
-            w = await self._window(account, start, end, fetch)
+            w = await self._window(targets, start, end, fetch)
             gb: GroupBy = next(g for g in GROUP_BY if g == group)
             return self._done(
-                summary(w.rows, start=start, end=end, direction=direction, group_by=gb), w
+                summary(w.rows, start=start, end=end, direction=direction, group_by=gb),
+                w,
+                targets,
+                start,
+                end,
             )
         if tool == "bill_query":
             sql = args.get("sql")
             if not isinstance(sql, str):
                 raise AnalysisError("ARG_INVALID", "sql 必须是字符串")
-            w = await self._window(account, start, end, fetch)
+            w = await self._window(targets, start, end, fetch)
             result = await run_sql(w.rows, sql)
             elapsed = result.pop("elapsed_ms")
-            run = self._done({"from": start.isoformat(), "to": end.isoformat(), **result}, w)
+            run = self._done(
+                {"from": start.isoformat(), "to": end.isoformat(), **result}, w, targets, start, end
+            )
             run.audit.update(
                 {"sql": sql, "elapsed_ms": elapsed, "result_rows": result["row_count"]}
             )
             return run
         raise AnalysisError("TOOL_NOT_ALLOWED", f"未知分析工具 {tool}")
+
+    @staticmethod
+    def _targets(asked: str, accounts: Sequence[str]) -> list[str]:
+        if asked != ALL_ACCOUNTS:
+            return [asked]
+        if not accounts:
+            raise AnalysisError("ACCOUNT_REQUIRED", "先查询账户列表，再按全部账户统计")
+        return list(accounts)
 
     @staticmethod
     def _check(start: date, end: date, today: date) -> None:
@@ -257,22 +289,46 @@ class BillAnalyst:
         self._check(start, end, today)
         return start, end
 
-    async def _window(self, account: str, start: date, end: date, fetch: Fetch) -> Window:
-        return await self.cache.window(account, start, end, fetch)
+    async def _window(self, targets: Sequence[str], start: date, end: date, fetch: Fetch) -> Window:
+        """一个账户直接取缓存；`all` 时逐账户取再合并（截断按任一账户截断算，如实说明不完整）。"""
+        if len(targets) == 1:
+            return await self.cache.window(targets[0], start, end, fetch)
+        windows = [await self.cache.window(a, start, end, fetch) for a in targets]
+        rows = sorted((t for w in windows for t in w.rows), key=lambda t: t.occurred_at)
+        return Window(rows, truncated=any(w.truncated for w in windows))
 
     @staticmethod
-    def _done(data: dict[str, Any], w: Window) -> AnalysisRun:
+    def _done(
+        data: dict[str, Any],
+        w: Window,
+        targets: Sequence[str],
+        start: date,
+        end: date,
+    ) -> AnalysisRun:
         if w.truncated:
             data["note"] = "流水太多，只统计了最早的一部分，结果不完整"
+        if len(targets) > 1:
+            # 多账户合并：口径写清楚，并给出每个账户的小计（模型不必自己跨账户加减）
+            data["accounts"] = list(targets)
+            data["by_account"] = by_account(w.rows, start=start, end=end)
+            _tag_accounts(data, w.rows)
         return AnalysisRun(data, {"txns": len(w.rows), "truncated": w.truncated})
 
-    async def _report(self, account: str, period: str, today: date, fetch: Fetch) -> AnalysisRun:
+    async def _report(
+        self, targets: Sequence[str], period: str, today: date, fetch: Fetch
+    ) -> AnalysisRun:
         if period == "last12m":
             first = today.replace(day=1)
             for _ in range(11):
                 first = (first - timedelta(days=1)).replace(day=1)
-            w = await self._window(account, first, today, fetch)
-            return self._done(year_report(w.rows, start=first, end=today, period="近12个月"), w)
+            w = await self._window(targets, first, today, fetch)
+            return self._done(
+                year_report(w.rows, start=first, end=today, period="近12个月"),
+                w,
+                targets,
+                first,
+                today,
+            )
         m = _PERIOD.match(period)
         if m is None:
             raise AnalysisError("ARG_INVALID", "period 写 YYYY-MM、YYYY 或 last12m")
@@ -280,8 +336,10 @@ class BillAnalyst:
         if m.group(2) is None:
             start, end = date(year, 1, 1), min(date(year, 12, 31), today)
             self._check(start, end, today)
-            w = await self._window(account, start, end, fetch)
-            return self._done(year_report(w.rows, start=start, end=end, period=period), w)
+            w = await self._window(targets, start, end, fetch)
+            return self._done(
+                year_report(w.rows, start=start, end=end, period=period), w, targets, start, end
+            )
         month = f"{year:04d}-{m.group(2)}"
         try:
             start = date.fromisoformat(f"{month}-01")
@@ -290,5 +348,23 @@ class BillAnalyst:
         self._check(start, start, today)
         prev_start = date.fromisoformat(f"{previous_month(month)}-01")
         month_end = (start.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
-        w = await self._window(account, prev_start, min(month_end, today), fetch)
-        return self._done(month_report(w.rows, month, today), w)
+        end = min(month_end, today)
+        w = await self._window(targets, prev_start, end, fetch)
+        return self._done(month_report(w.rows, month, today), w, targets, start, end)
+
+
+def _tag_accounts(data: dict[str, Any], rows: Sequence[Any]) -> None:
+    """合并统计时给逐笔数据标上属于哪个账户（月报的 top_expenses、异常的 items）。
+
+    单账户时什么都不加：一个账户的报告里每条都写 account_id 只是噪音。
+    """
+    owner = {t.id: t.account_id for t in rows if t.id and t.account_id}
+    for key in ("top_expenses", "items"):
+        items = data.get(key)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                account = owner.get(item["id"])
+                if account:
+                    item["account_id"] = account

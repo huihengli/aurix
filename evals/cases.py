@@ -16,11 +16,18 @@ S6 的账单分析（10 条，跑在带 14 个月历史流水的数据上），S
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import date, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
+from aurix_agent.analysis.cache import parse_txn
+from aurix_agent.analysis.reports import summary
 from aurix_agent.llm import LLMResponse
 from aurix_agent.llm.fake import FakeLLM
+from aurix_common.clock import FixedClock
+from evals.bank import EvalHistoryLantai
 from evals.spec import Case, Expect, NodeSpec, Turn
+from executor_harness import T0
 from fake_lantai_v1 import FakeLantaiV1, risk_profile
 
 C = FakeLLM.call
@@ -1029,6 +1036,43 @@ WEEKDAY_SQL = (
     "WHERE direction = 'out' AND merchant_category = '餐饮' GROUP BY kind"
 )
 
+
+def _eval_summary(accounts: tuple[str, ...], month: str = "2026-09") -> dict[str, Any]:
+    """按 `bill_summary` 的口径现算评测假澜台某个月的支出（不写死数字，改了假数据也不会失真）。"""
+    bank = EvalHistoryLantai(FixedClock(T0))
+    rows = [
+        t
+        for raw in bank.transactions
+        if (t := parse_txn(raw)) is not None and t.account_id in accounts
+    ]
+    first = date.fromisoformat(f"{month}-01")
+    return summary(
+        rows,
+        start=first,
+        end=(first.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1),
+        direction="out",
+        group_by="merchant_category",
+    )
+
+
+def _fmt(value: str | Decimal) -> str:
+    return f"{Decimal(value):,.2f}"
+
+
+# 两个账户一起看（L11、L12）：`all` 的合并口径与单账户不同，跨账户的合计/占比不用模型自己加
+SEP_ALL = _eval_summary(("acc_001", "acc_002"))
+# L12 要合并的三个小品类（合并后的合计与占比报告里没有，必须用 calc 算）
+MERGED = sorted(
+    (g for g in SEP_ALL["groups"] if g["merchant_category"] not in ("转账", "居住")),
+    key=lambda g: Decimal(g["total"]),
+)[:3]
+MERGED_SUM = sum((Decimal(g["total"]) for g in MERGED), Decimal("0"))
+MERGED_SHARE = (MERGED_SUM / Decimal(SEP_ALL["total"]) * 100).quantize(
+    Decimal("0.1"), rounding=ROUND_HALF_UP
+)
+MERGED_EXPR = " + ".join(g["total"] for g in MERGED)
+MERGED_NAMES = "、".join(g["merchant_category"] for g in MERGED)
+
 BILL: list[Case] = [
     bill(
         "L01",
@@ -1127,6 +1171,31 @@ BILL: list[Case] = [
             ),
         ),
         bank="history",
+    ),
+    bill(
+        "L11",
+        "两个账户一起看：上个月一共花了多少",
+        "上个月我两个账户一共花了多少钱？主要花在哪？",
+        expect_answer(SEP_ALL["total"]),
+        C("bill_summary", account_id="all", **SEPT),
+        say(
+            f"上个月两个账户一共支出 {_fmt(SEP_ALL['total'])} 元，共 {SEP_ALL['count']} 笔；"
+            f"花得最多的是{SEP_ALL['groups'][0]['merchant_category']}，"
+            f"{_fmt(SEP_ALL['groups'][0]['total'])} 元，占 {SEP_ALL['groups'][0]['share']}。"
+        ),
+    ),
+    bill(
+        "L12",
+        "合并品类后的合计与占比（必须用 calc）",
+        f"上个月{MERGED_NAMES}这几类合起来花了多少？占上个月支出的多少？",
+        expect_answer(str(MERGED_SUM)),
+        C("bill_summary", account_id="all", **SEPT),
+        C("calc", op="eval", expression=MERGED_EXPR),
+        C("calc", op="eval", expression=f"{MERGED_SUM} / {SEP_ALL['total']} * 100"),
+        say(
+            f"上个月{MERGED_NAMES}合起来花了 {_fmt(MERGED_SUM)} 元，"
+            f"占两个账户总支出的 {MERGED_SHARE}%。"
+        ),
     ),
 ]
 
