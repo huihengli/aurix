@@ -1,8 +1,8 @@
 // 服务卡片：逐张校验（坏卡片丢掉、不连累整条回复）；渲染只排版运行时给的数字。
-import { cleanup, fireEvent, render } from "@testing-library/react";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { ChatSchema, type ServiceCard } from "../chat/src/api";
-import { billTabLabels, ServiceCards } from "../chat/src/components/ServiceCards";
+import { billTabLabels, ServiceCards, swipeDirection } from "../chat/src/components/ServiceCards";
 
 afterEach(cleanup);
 
@@ -82,19 +82,26 @@ describe("多张卡片省纵向空间", () => {
     { ...bill, account_tail: "1002", account_name: "储蓄账户", expense: "5.00" },
   ];
 
-  it("两个账户的账单收进一张卡，用账户标签切换，默认第一张", () => {
-    const { getAllByRole, getByRole } = render(<ServiceCards cards={twoAccounts} />);
+  it("两个账户的账单叠成一摞，顶牌是第一张；点标签翻到另一张", async () => {
+    const { getAllByRole, getByRole, getByText } = render(<ServiceCards cards={twoAccounts} />);
     const tabs = getAllByRole("tab");
     expect(tabs.map((t) => t.textContent)).toEqual(["活期账户 · 1001", "储蓄账户 · 1002"]);
     expect(tabs[0]?.getAttribute("aria-selected")).toBe("true");
-    // 一次只显示一张
-    expect(getAllByRole("tabpanel")).toHaveLength(1);
-    expect(getByRole("tabpanel").getAttribute("aria-label")).toBe("2026 年 10 月账单 · 活期账户 · 尾号 1001");
-    expect(getByRole("tabpanel").textContent).toContain("22,365.74");
+    const panel = getByRole("tabpanel");
+    // 只有顶牌有内容；后面的牌边不带内容、对读屏隐藏
+    const top = () => panel.querySelectorAll("section");
+    expect(top()).toHaveLength(1);
+    expect(top()[0]?.getAttribute("aria-label")).toBe("2026 年 10 月账单 · 活期账户 · 尾号 1001");
+    expect(panel.querySelectorAll("[aria-hidden]")).toHaveLength(1);
+    expect(getByText(/1 \/ 2/)).toBeTruthy();
 
     fireEvent.click(tabs[1]!);
-    expect(getByRole("tabpanel").textContent).toContain("5.00");
-    expect(getByRole("tabpanel").textContent).not.toContain("22,365.74");
+    expect(tabs[1]?.getAttribute("aria-selected")).toBe("true");
+    // 旧顶牌飞出后移除，只剩新顶牌
+    await waitFor(() => expect(top()).toHaveLength(1));
+    expect(top()[0]?.getAttribute("aria-label")).toBe("2026 年 10 月账单 · 储蓄账户 · 尾号 1002");
+    expect(panel.textContent).not.toContain("22,365.74");
+    expect(getByText(/2 \/ 2/)).toBeTruthy();
   });
 
   it("左右键与 Home / End 切换标签，焦点跟着走", () => {
@@ -158,5 +165,13 @@ describe("多张卡片省纵向空间", () => {
     fireEvent.click(more);
     expect(container.querySelectorAll("li")).toHaveLength(5);
     expect(getByRole("button", { name: /收起/ }).getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("搓牌手势：拖够远才翻，短距离要甩得快且不太短，否则弹回", () => {
+    expect(swipeDirection(-120, 0)).toBe(-1); // 向左拖够远：下一张
+    expect(swipeDirection(120, 0)).toBe(1); // 向右：上一张
+    expect(swipeDirection(-60, -50)).toBe(0); // 不够远也不快：弹回
+    expect(swipeDirection(-60, -900)).toBe(-1); // 快速一甩
+    expect(swipeDirection(-20, -2000)).toBe(0); // 太短，哪怕很快也不翻（手抖）
   });
 });
