@@ -989,7 +989,10 @@ class Session:
         self.state.history.append(
             Turn(user=user_text, assistant=history, plan=plan, trace_id=trace)
         )
-        cards = self.gateway.cards.snapshot()
+        # 落到兜底文案（校验没过、模型不可用、步骤用完…）或出错时不带卡片：正文说"没能整理出
+        # 可靠的回答"，下面却挂着一张账单卡，用户会以为卡片就是答案；与上面不给选项同理
+        canned = kind == "error" or text.strip() in FIXED_REPLIES
+        cards = [] if canned else self.gateway.cards.snapshot()
         self._record(user_text, body, trace, kind, options, cards)
         self.audit.append(
             AuditEvent.REPLY,

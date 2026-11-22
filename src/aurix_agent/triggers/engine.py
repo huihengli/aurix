@@ -36,6 +36,7 @@ from aurix_agent.analysis.subscriptions import (
 )
 from aurix_agent.audit import AuditEvent, AuditLog
 from aurix_agent.bank import BankClient, BankError
+from aurix_agent.bank.labels import account_kind_name
 from aurix_agent.ingress.guard import scan_external
 from aurix_agent.memory import MemoryStore
 from aurix_agent.reserve import ReservationLedger
@@ -461,7 +462,7 @@ class TriggerEngine:
                         "tail": _tail(a.get("account_no_masked")),
                     }
         a = self._accounts.get(account, {})
-        kind = f"{a.get('type')}账户" if a.get("type") else "账户"
+        kind = account_kind_name(a.get("type")) or "账户"
         return f"{kind}（尾号{a['tail']}）" if a.get("tail") else kind
 
 

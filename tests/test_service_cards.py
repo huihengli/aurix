@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from agent_harness import agent_harness
 from aurix_agent.compose.cards import MAX_CARDS, TurnCards, balance_card, bill_card
+from aurix_agent.compose.templates import GROUNDING_FALLBACK
 from aurix_agent.llm.fake import FakeLLM
 
 C = FakeLLM.call
@@ -138,6 +139,17 @@ def test_account_name_is_whitelisted_like_a_label() -> None:
     assert card is not None and card["account_tail"] == "1001" and "account_name" not in card
 
 
+def test_account_name_falls_back_to_type() -> None:
+    """澜台的账户记录只有 type（活期 / 储蓄），没有 name：补成「活期账户」。"""
+    card = bill_card(MONTH, {"account_no_masked": "****1001", "type": "活期"})
+    assert card is not None and card["account_name"] == "活期账户"
+    card = bill_card(MONTH, {"type": "储蓄账户"})
+    assert card is not None and card["account_name"] == "储蓄账户"
+    # type 不合格（带数字）就不显示账户名
+    card = bill_card(MONTH, {"account_no_masked": "****1001", "type": "6222"})
+    assert card is not None and "account_name" not in card
+
+
 # ---------------------------------------------------------------- 端到端
 
 
@@ -159,8 +171,9 @@ async def test_balance_query_reply_carries_card_from_tool_result() -> None:
         assert r2.cards == []
 
 
-async def test_card_survives_even_when_reply_text_is_rejected() -> None:
-    """正文编造了余额被兜底改写，卡片里仍是工具返回的真实数字（卡片不经大模型）。"""
+async def test_fallback_reply_has_no_cards() -> None:
+    """正文两次都编造余额、落到兜底文案：不带卡片。正文说"没能整理出可靠的回答"，
+    下面再挂一张余额卡，用户会把卡片当成答案（与兜底时不给选项同理）。"""
     async with agent_harness() as a:
         a.script(
             [
@@ -170,8 +183,23 @@ async def test_card_survives_even_when_reply_text_is_rejected() -> None:
             ]
         )
         r = await a.say("我还有多少钱")
-        assert "99999" not in r.text
-        assert r.cards and "99999" not in repr(r.cards) and "88888" not in repr(r.cards)
+        assert r.text == GROUNDING_FALLBACK
+        assert r.cards == []
+
+
+async def test_card_kept_when_rewrite_passes() -> None:
+    """第一稿编造了数字、重写后通过校验：照常带卡片，卡片数字来自工具结果而不是任何一稿。"""
+    async with agent_harness() as a:
+        a.script(
+            [
+                C("get_balance", account_id="acc_001"),
+                C("reply", text="你的余额是 99999.00 元。"),
+                FakeLLM.text("你的可用余额见下方卡片。"),
+            ]
+        )
+        r = await a.say("我还有多少钱")
+        assert r.text != GROUNDING_FALLBACK
+        assert r.cards and "99999" not in repr(r.cards)
 
 
 async def test_out_of_scope_turn_has_no_cards() -> None:
@@ -196,3 +224,5 @@ async def test_two_account_bill_reports_each_get_their_own_card() -> None:
         bills = [c for c in r.cards if c["type"] == "bill"]
         assert len(bills) == 2
         assert len({c["account_tail"] for c in bills}) == 2
+        # 账户名来自 list_accounts 的 type（模拟银行与澜台一样没有 name 字段）
+        assert [c.get("account_name") for c in bills] == ["活期账户", "储蓄账户"]

@@ -611,7 +611,8 @@ class FakeLantaiV1(FakeLantai):
         bal = _money(self.balances[acc])
         return {
             "id": acc,
-            "type": "活期" if acc == "acc_001" else "储蓄",
+            # 与真实澜台一致：英文类型代码（展示名由 aurix_agent.bank.labels 映射）
+            "type": "demand" if acc == "acc_001" else "savings",
             "account_no_masked": _ACCOUNT_MASK[acc],
             "balance": bal,
             "available": bal,
