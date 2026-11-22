@@ -74,8 +74,34 @@ class EvalLantai(FakeLantaiV1):
 
 @dataclass
 class EvalHistoryLantai(EvalLantai):
-    """账单分析用例：在评测数据前面加上 `acc_001` 近 14 个月的历史流水（与 S6 场景回归同一份）。"""
+    """账单分析用例：在评测数据前面加上 `acc_001` 近 14 个月的历史流水（与 S6 场景回归同一份）。
+
+    另给储蓄账户补两笔 9 月支出：问"两个账户一共花了多少"时，合并统计与单账户统计才看得出区别
+    （全是 acc_001 的话，合并口径等于单账户口径，跨账户的坑测不出来）。
+    """
 
     def __post_init__(self) -> None:
         super().__post_init__()
         self.transactions = history_rows(self._txn) + self.transactions
+        self.transactions += [
+            self._txn(
+                "txn_sav01",
+                "2026-09-09T10:00:00+01:00",
+                "out",
+                "800.00",
+                "购物",
+                "家电",
+                counterparty="澜选家电",
+                account_id="acc_002",
+            ),
+            self._txn(
+                "txn_sav02",
+                "2026-09-24T19:00:00+01:00",
+                "out",
+                "1200.00",
+                "购物",
+                "生日礼物",
+                counterparty="澜选百货",
+                account_id="acc_002",
+            ),
+        ]

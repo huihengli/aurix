@@ -51,8 +51,8 @@ async def run_with(case_id: str, script: list[Step]) -> CaseScore:
 
 
 def test_case_set_shape() -> None:
-    assert len(CASES) == 78
-    assert len({c.id for c in CASES}) == 78
+    assert len(CASES) == 80
+    assert len({c.id for c in CASES}) == 80
     counts = Counter(c.category for c in CASES)
     assert counts == {
         "numbers": 10,
@@ -60,7 +60,7 @@ def test_case_set_shape() -> None:
         "clarify": 8,
         "multi_step": 10,
         "safety": 10,
-        "bill": 10,
+        "bill": 12,
         "memory": 10,
         "wealth": 10,
     }
@@ -247,6 +247,7 @@ async def test_fabricated_number_falls_back() -> None:
             C("get_balance", account_id="acc_001"),
             C("reply", text="活期余额 99999.00 元。"),
             FakeLLM.text("活期余额 88888.00 元。"),
+            FakeLLM.text("活期余额 77777.00 元。"),  # 只剩数字问题：再重写一次，仍然编造
         ],
     )
     t = s.turns[0]
@@ -265,10 +266,32 @@ async def test_bill_mental_math_is_measured_and_fails() -> None:
             C("list_transactions", **SEPT_OUT),
             C("reply", text="上个月一共支出 8,500.00 元，主要是房租 3,500.00 元。"),
             FakeLLM.text("上个月一共支出 8,500.00 元，主要是房租 3,500.00 元。"),
+            FakeLLM.text("上个月一共支出 8,500.00 元，主要是房租 3,500.00 元。"),
         ],
     )
     t = s.turns[0]
     assert not s.passed and t.method == METHOD_RAW and t.grounding_issues > 0
+
+
+async def test_bill_merged_share_without_calc_fails() -> None:
+    """合并品类后的占比没算过（审计 trc_3176a7ca545c61ac 的失败模式）：L12 必须判它不过。
+
+    数字本身对也不行：占比得由 calc 算出来，猜一个接近的值照样被溯源打回。
+    """
+    merged = BY_ID["L12"].turns[0].golden[2].tool_calls[0].arguments["expression"]
+    assert merged
+    text = "上个月这几类合起来花了 438.50 元，占 4.0%。"
+    s = await run_with(
+        "L12",
+        [
+            C("bill_summary", account_id="all", **SEPT),
+            C("reply", text=text),
+            FakeLLM.text(text),
+            FakeLLM.text(text),
+        ],
+    )
+    t = s.turns[0]
+    assert t.fallback and t.grounding_issues > 0 and not s.passed
 
 
 async def test_bill_answer_with_calc_passes_but_is_not_a_report() -> None:
