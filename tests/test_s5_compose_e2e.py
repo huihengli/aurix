@@ -81,7 +81,8 @@ async def test_reply_with_amount_attributed_to_wrong_payee_is_rejected() -> None
             [
                 C("list_transactions", account_id="acc_001", direction="out"),
                 C("reply", text="地铁那笔花了 120.50 元。"),  # 120.50 是超市那笔
-                T("地铁那笔花了 120.50 元。"),  # 重写后仍然张冠李戴
+                T("地铁那笔花了 120.50 元。"),  # 第一次重写后仍然张冠李戴
+                T("地铁花了 120.50 元。"),  # 只剩数字问题时再重写一次，照样张冠李戴
             ]
         )
         r = await a.say("地铁花了多少")
