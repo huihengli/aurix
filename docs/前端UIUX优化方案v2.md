@@ -389,5 +389,6 @@ P2 涉及消息结构改动，落地前需要更新 `docs/前端设计.md` 的�
 | 回复悬停工具行 | 已做 | `MessageView.tsx` 的 `ReplyTools`：复制、查看本轮审计（无重新生成） |
 | P2.11 结果卡 | 已做 | 运行时 `graph/state.py` 的 `run_view`（`effect` + 白名单 `result`）；前端 `ResultCard.tsx` |
 | P2.12 余额卡 / 账单卡 | 已做 | 运行时 `compose/cards.py` + `ToolGateway.cards`，`/chat` 与历史的 `cards` 字段；前端 `ServiceCards.tsx`（逐张 zod 校验） |
+| P2.12a 多张卡片省纵向空间 | 已做 | 一轮里常对每个账户各查一次：多张账单卡收进一张卡，顶部用账户标签切换（WAI-ARIA tabs，默认第一张，左右键 / Home / End）；多张余额卡在正文宽度内两列并排，免责说明只写一次；账单品类默认只列前 3 个，其余点开。不做横向铺到两侧空白（左右栏都打开时中间不到 720px）、不做叠层卡（要靠翻动动画才自然）、不做前端合计（合计不是工具结果） |
 | P2.13 确认框付款账户行 | 已做 | 执行器早已渲染；`DialogView.tsx` 把它并到金额 hero 下方 |
 | 澜台 L1 / L2 | 已确认 | 澜台已补接口文档 §4.2.1（result 字段）与 §4.2.2（`executed_at` 时间基准） |
