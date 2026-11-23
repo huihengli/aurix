@@ -30,7 +30,8 @@
 | `docs/澜台后端配合需求.md` | 需要澜台实现的接口改动（令牌身份查询 `GET /api/exec/me`、`/api/v1/me` 增加字段）；**澜台已实现、Aurix 已接入**，不再是待办 |
 | `docs/澜台Agent接口文档.md` | 澜台 `/api/v1`（42 个接口，资金预留已移除）与 `/api/exec` 的权威说明，**以它为准** |
 | `docs/演示脚本.md` | S10 演示手册：数据复位、授权接入、七幕主线、拨钟速查、彩排记录 |
-| `docs/参赛提交技术文档.md` | 参赛提交材料：系统架构（图 0-1、2-1～2-6，含执行器探活与断链提示）、核心算法（3.1～3.13，含伪代码）、安全设计（4.1～4.15，含威胁模型、追溯矩阵、答辩自检清单）、场景、测试证据（含 7 个国产模型横向实测与首发阵容）、工程实践与附录（常量、工具清单、错误码、Q&A） |
+| `docs/参赛提交技术文档.md` | 参赛提交材料：系统架构（图 0-1、2-1～2-6，含执行器探活与断链提示）、核心算法（3.1～3.13，含伪代码）、安全设计（4.1～4.15，含威胁模型、追溯矩阵、答辩自检清单）、场景、测试证据（含 12 个国产模型横向实测、适合度公式与榜单、辅助模型评测）、工程实践与附录（常量、工具清单、错误码、Q&A） |
+| `docs/模型适合度评分.md` | 候选模型的适合度公式、权重理由、误判复核口径与最近一次排名 |
 | `docs/安全自评.md` | 安全自评：一页结论、权限分级说明、四类风险的防御、已知风险清单、测试证据（红队 31 条 + 安全单测 849 + 场景回归 123）与复现命令 |
 | `docs/前端设计.md` / `docs/前端UIUX设计方案.md` | 前端架构（两个入口、同源 CSP、确认框 iframe 隔离、两条探活）与视觉方案 |
 | `docs/md-agent-agent-sharded-knuth.md` | v1 草案，已被取代，仅供参考 |
@@ -150,6 +151,7 @@ cp .env.example .env                               # 填写 LLM_BASE_URL / LLM_A
 | `.venv/Scripts/python -m mypy` | 类型检查（strict） |
 | `.venv/Scripts/python -m evals --candidates fake,env` | S5a 大模型实测（候选模型配置见 `.env.example` 的 `EVAL_*`） |
 | `.venv/Scripts/python -m evals.guard --candidates golden,ds` | S5a 辅助模型评测：注入分类与回复校验 |
+| `.venv/Scripts/python -m evals.suitability <results.jsonl>` | 按适合度公式给候选模型打分排名（不调用模型，报告写到同目录） |
 | `./scripts/run_full_evals.ps1` | 全量评测：本地检查 + 主评测 + 辅助模型评测（参数见脚本说明） |
 | `.venv/Scripts/python -m evals.replay <results.jsonl> --issues` | 把录下的模型响应喂给当前代码重新评分（不调用模型） |
 | `.venv/Scripts/python -m aurix_agent` | 启动运行时（默认 127.0.0.1:8100） |
