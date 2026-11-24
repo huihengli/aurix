@@ -116,10 +116,19 @@ Copy-Item .env.example .env
 
 ### 4) 授权接入（用户本人操作）
 
-1. 澜台前端 →「助手授权」页：签发带执行器的授权（`with_executor=true`），得到 `lt_a_…`
-   （Agent 令牌）与 `lt_x_…`（执行器令牌）。
-2. 打开 <http://127.0.0.1:8200/ui/authorize>，粘贴授权编号与两枚令牌，提交。
-3. 执行器自留 `lt_x_`，只把 `lt_a_` 转交给运行时；之后两枚令牌都只存在于进程内存。
+**一键授权（推荐）**：在聊天页的授权弹窗（或 <http://127.0.0.1:8200/ui/authorize>）点"连接澜台"，
+在打开的澜台窗口登录并同意即可。首次使用先配一次密钥：
+
+```powershell
+.venv\Scripts\python -c "import secrets,hashlib; s=secrets.token_urlsafe(32); print('LANTAI_CLIENT_SECRET=' + s); print('CONNECT_CLIENT_SECRET_SHA256=' + hashlib.sha256(s.encode()).hexdigest())"
+```
+
+第一行写进本仓库 `.env`，第二行作为澜台后端的环境变量；澜台前端不在 `http://localhost:5172` 时改
+`BANK_UI_URL`，执行器地址不是 `127.0.0.1:8200` 时同步改澜台的 `CONNECT_REDIRECT_URI`。
+
+**手工粘贴（备用）**：在澜台「助手授权」页签发带执行器的授权，把 `lt_a_…` 与 `lt_x_…` 粘贴到授权接入页。
+
+两种方式之后相同：执行器自留 `lt_x_`，只把 `lt_a_` 转交给运行时；两枚令牌都只存在于进程内存。
 
 > 也可以用命令行完成同样的接入：`.venv\Scripts\python -m aurix_executor.cli`（同时负责显示
 > 确认框、输入验证码）。`.env` 的 `LANTAI_AGENT_TOKEN` 只留给 S1 联调测试，不用于演示。

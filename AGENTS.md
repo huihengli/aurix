@@ -83,7 +83,7 @@
 - `executor_token` 只存在于执行器进程内存，不写磁盘、不进日志、不进 LLM 上下文。令牌通过执行器的授权接入页交付，不经过聊天。
 - `aurix_agent` 与 `aurix_executor` **互不导入**（`tests/test_services.py` 检查）。
 - 执行器只能调 `/api/exec/*`；运行时只能调 `/api/v1/*`。任何代码（**包括测试**）都不得调用 `/ui/*`、`/admin/*`：登录、签发授权、重置演示数据、拨银行时钟都由用户本人在澜台前端完成，Aurix 不具备扮演用户或管理员的能力，被注入也无从越权。`tests/test_services.py` 检查运行时源码和联调测试不出现这些路径。
-- 正式路径：用户把澜台签发的两枚令牌粘贴到执行器的授权接入页（`/ui/authorize` 或 `python -m aurix_executor.cli`），执行器自留执行器令牌，只把 Agent 令牌交给运行时（`POST /internal/credentials`）。`.env` 的 `LANTAI_AGENT_TOKEN` 只留给 S1 联调测试，配置校验只接受 `lt_a_` 前缀；执行器令牌不写入任何文件（执行器联调测试从 shell 环境变量读取）。
+- 正式路径：用户在执行器的授权接入页点"连接澜台"，到澜台登录并同意，执行器后台用一次性授权码换到两枚令牌（授权码 + PKCE，`docs/确认执行器设计.md` §3.1）；备用路径是把两枚令牌粘贴到授权接入页或 `python -m aurix_executor.cli`。两条路径之后完全相同：执行器自留执行器令牌，只把 Agent 令牌交给运行时（`POST /internal/credentials`）。登录和同意都由用户本人在澜台页面完成，Aurix 只把浏览器带过去。UI 会话只经同源 `postMessage` 交回确认应用，**不得改成轮询领取**（运行时也能轮询）。客户端密钥 `LANTAI_CLIENT_SECRET` 只属于执行器。`.env` 的 `LANTAI_AGENT_TOKEN` 只留给 S1 联调测试，配置校验只接受 `lt_a_` 前缀；执行器令牌不写入任何文件（执行器联调测试从 shell 环境变量读取）。
 - 运行时调用执行器用授权接入时拿到的通道密钥；确认框接口只认 UI 会话。运行时没有任何能让确认框"被点击"的路径。
 - 执行器不全信运行时：P8 的 OTP 下限由执行器按澜台完整视图独立判定（只能加严）；运行时报的银行时间夹到操作自身的有效期区间内；凭证与 Agent 侧确认框的有效期用执行器自己的单调时钟。
 - 两个服务只接受白名单 Host 与 `application/json` 写请求；执行器转交 Agent 令牌要用 `.env` 的 `INTERNAL_LINK_KEY` 签名（两个进程配同一个值，未配置则授权接入不可用）。
