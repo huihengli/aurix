@@ -1,71 +1,17 @@
-// 输入框（docs/前端UIUX优化方案v2.md §4.6）：大圆角，内含「场景」菜单与圆形发送键。
-// 首屏时居中作为主角（hero），有对话后落到底部（dock）。场景菜单只把话术填进输入框，不发送。
-import { motion } from "motion/react";
+// 输入框（docs/前端UIUX优化方案v2.md §4.6）：大圆角、圆形发送键。首屏时作为主角（hero），有对话后落到底部（dock）。
+// 预设提示词：首屏的入口是输入框下方的「更多」；底部输入框没有那一排，用「场景」按钮打开同一个弹框。只填不发。
+import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Icon } from "@shared/Icon";
 import { spring } from "@shared/motion";
-import { TierChip } from "@shared/Tier";
-import { SCENARIOS } from "../scenarios";
 import { useChat } from "../store";
-
-/** 首屏输入框在页面中部，菜单向下展开；底部输入框向上展开。 */
-function ScenarioMenu({
-  onPick,
-  onClose,
-  down,
-}: {
-  onPick: (text: string) => void;
-  onClose: () => void;
-  down: boolean;
-}) {
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const onDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) onClose();
-    };
-    const onKey = (e: globalThis.KeyboardEvent) => e.key === "Escape" && onClose();
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [onClose]);
-
-  return (
-    <div
-      ref={ref}
-      role="menu"
-      className={`absolute left-0 z-20 ${down ? "top-full mt-2" : "bottom-full mb-2"} max-h-[60vh] w-[360px] overflow-y-auto rounded-card border border-line bg-surface p-2 shadow-pop`}
-    >
-      {SCENARIOS.map((sc) => (
-        <div key={sc.id} className="px-2 py-1.5">
-          <div className="flex items-center gap-2 py-1 text-[12px] font-semibold text-ink-2">
-            <Icon name={sc.icon} size={15} />
-            <span className="flex-1">{sc.title}</span>
-            <TierChip tier={sc.maxTier} short />
-          </div>
-          {sc.examples.map((ex) => (
-            <button
-              key={ex}
-              type="button"
-              role="menuitem"
-              onClick={() => onPick(ex)}
-              className="block w-full rounded-lg px-2 py-1.5 text-left text-[13px] text-ink-2 hover:bg-hover hover:text-ink"
-            >
-              {ex}
-            </button>
-          ))}
-        </div>
-      ))}
-    </div>
-  );
-}
+import { PromptLibrary } from "./PromptLibrary";
 
 export function Composer({ variant = "dock" }: { variant?: "hero" | "dock" }) {
   const { draft, setDraft, send, pending, locked } = useChat();
   const ref = useRef<HTMLTextAreaElement>(null);
-  const [menu, setMenu] = useState(false);
+  const [library, setLibrary] = useState(false);
+  const sceneRef = useRef<HTMLButtonElement>(null);
   const hero = variant === "hero";
   const maxH = hero ? 200 : 160;
 
@@ -74,6 +20,8 @@ export function Composer({ variant = "dock" }: { variant?: "hero" | "dock" }) {
     if (!el) return;
     el.style.height = "0px";
     el.style.height = `${Math.min(el.scrollHeight, maxH)}px`;
+    // scrollHeight 是取整后的值（28.375 → 28），差的零点几像素会冒出滚动条；没到上限就不需要滚
+    el.style.overflowY = el.scrollHeight > maxH ? "auto" : "hidden";
   }, [draft, maxH]);
 
   useEffect(() => {
@@ -117,31 +65,35 @@ export function Composer({ variant = "dock" }: { variant?: "hero" | "dock" }) {
         spellCheck={false}
       />
       <div className="flex items-center gap-2">
-        <div className="relative">
+        {!hero && (
           <button
+            ref={sceneRef}
             type="button"
             disabled={disabled}
-            onClick={() => setMenu((v) => !v)}
-            aria-haspopup="menu"
-            aria-expanded={menu}
-            className={`flex h-8 items-center gap-1.5 rounded-chip border px-3 text-[13px] transition-colors disabled:opacity-40 ${
-              menu ? "border-brand/30 bg-brand-soft text-brand-ink" : "border-line bg-surface text-ink-2 hover:bg-hover"
-            }`}
+            onClick={() => setLibrary(true)}
+            aria-haspopup="dialog"
+            aria-expanded={library}
+            className="flex h-8 items-center gap-1.5 rounded-chip border border-line bg-surface px-3 text-[13px] text-ink-2 transition-colors hover:bg-hover disabled:opacity-40"
           >
             <Icon name="grid" size={15} />
             场景
           </button>
-          {menu && (
-            <ScenarioMenu
-              down={hero}
-              onClose={() => setMenu(false)}
+        )}
+        <AnimatePresence>
+          {library && (
+            <PromptLibrary
+              key="library"
+              onClose={() => {
+                setLibrary(false);
+                sceneRef.current?.focus();
+              }}
               onPick={(t) => {
+                setLibrary(false);
                 setDraft(t);
-                setMenu(false);
               }}
             />
           )}
-        </div>
+        </AnimatePresence>
         <div className="flex-1" />
         <motion.button
           type="button"

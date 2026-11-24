@@ -42,6 +42,49 @@ function availableHeight(): number {
   return Math.max(260, window.innerHeight - OVERLAY_PAD - HEAD_H - FOOT_H);
 }
 
+/** 还没收到"已加载"：稍等一会儿才显示，连得快时不闪一下 */
+function Connecting() {
+  return (
+    <motion.div
+      role="status"
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={{ duration: 0.2, delay: 0.3 }}
+      className="m-auto flex items-center gap-2 text-[13px] text-ink-3"
+    >
+      <Icon name="loader" size={16} className="animate-spin motion-reduce:animate-none" />
+      正在连接确认执行器…
+    </motion.div>
+  );
+}
+
+function Unreachable({ onReload }: { onReload: () => void }) {
+  return (
+    <div role="alert" className="m-auto flex max-w-[380px] flex-col items-center text-center">
+      <span className="grid size-11 place-items-center rounded-full bg-yellow-soft text-yellow">
+        <Icon name="alert" size={22} strokeWidth={1.75} />
+      </span>
+      <div className="mt-3.5 text-[16px] font-semibold text-ink">连不上确认执行器</div>
+      <div className="mt-1.5 text-[13px] leading-relaxed text-ink-2">
+        这个窗口的内容由独立的确认执行器提供，它现在没有响应，多半是进程没有启动。启动后点「重新加载」。
+      </div>
+      <code className="mt-3 rounded-lg bg-sunken px-3 py-1.5 font-mono text-[12.5px] text-ink">python -m aurix_executor</code>
+      <button
+        type="button"
+        onClick={onReload}
+        className="mt-4 flex h-9 items-center gap-1.5 rounded-[10px] bg-ink px-4 text-[13px] font-medium text-white transition-colors hover:bg-ink/85"
+      >
+        <Icon name="refresh" size={14} strokeWidth={2} />
+        重新加载
+      </button>
+      <div className="mt-4 text-[11.5px] leading-relaxed text-ink-3">
+        执行器已经在运行？检查浏览器扩展或系统代理有没有拦 <span className="font-mono">{EXECUTOR_ORIGIN}</span>，以及当前页面{" "}
+        <span className="font-mono">{location.origin}</span> 是否在执行器允许嵌入的名单里。
+      </div>
+    </div>
+  );
+}
+
 export function ConfirmModal({ mode, onClose }: { mode: ConfirmModalMode; onClose: () => void }) {
   const box = useRef<HTMLDivElement>(null);
   const seen = useChat((s) => s.dialogSeen);
@@ -157,8 +200,7 @@ export function ConfirmModal({ mode, onClose }: { mode: ConfirmModalMode; onClos
         className={`flex max-h-[calc(100vh-32px)] ${width} flex-col overflow-hidden rounded-[18px] bg-paper shadow-[0_28px_80px_-20px_rgba(16,24,40,0.45)] ring-1 ring-black/10 outline-none`}
       >
         <header className="flex h-9 shrink-0 items-center gap-2 border-b border-line bg-surface px-3.5">
-          {/* 确认窗口的琥珀色标记。amber 令牌只在确认应用里定义，聊天页这里直接写色值（与之相同） */}
-          <span className="grid size-4 shrink-0 place-items-center rounded-[5px] bg-[#e0a43a] text-white">
+          <span className="grid size-4 shrink-0 place-items-center rounded-[5px] bg-amber text-white">
             <Icon name="shieldCheck" size={11} strokeWidth={2.25} />
           </span>
           <span className="shrink-0 text-[12.5px] font-medium text-ink">{title}</span>
@@ -192,29 +234,13 @@ export function ConfirmModal({ mode, onClose }: { mode: ConfirmModalMode; onClos
             title={`${title} · 确认执行器`}
             scrolling="no"
             style={{ height: frameH }}
-            className="block w-full border-0 transition-[height] duration-[220ms] ease-out"
+            // 报"已加载"之前藏起来：没连上时框里是浏览器自带的错误页，不能露出来；
+            // 藏的时候用 visibility，看不见的确认页也就点不到、Tab 不进去
+            className={`block w-full border-0 transition-[height] duration-[220ms] ease-out ${frameReady ? "" : "invisible"}`}
           />
-          {unreachable && (
-            <div
-              className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-paper px-8 text-center"
-              style={{ minHeight: fallbackHeight }}
-            >
-              <div className="text-[14px] font-semibold text-ink">连不上确认执行器</div>
-              <div className="text-[12px] leading-relaxed text-ink-2">
-                弹窗内容由 <span className="font-mono">{EXECUTOR_ORIGIN}</span> 提供，浏览器没连上它。
-                请确认执行器进程已启动，然后重新加载。
-              </div>
-              <div className="text-[11px] leading-relaxed text-ink-3">
-                当前聊天页源：<span className="font-mono">{location.origin}</span>
-                （执行器只允许白名单里的父页嵌入，源对不上时弹窗就是空白）
-              </div>
-              <button
-                type="button"
-                onClick={reload}
-                className="rounded-lg bg-ink px-3.5 py-2 text-[13px] font-medium text-white transition-colors hover:bg-ink/85"
-              >
-                重新加载
-              </button>
+          {!frameReady && (
+            <div className="absolute inset-0 flex overflow-y-auto bg-paper px-8 py-6">
+              {unreachable ? <Unreachable onReload={reload} /> : <Connecting />}
             </div>
           )}
         </div>
@@ -223,7 +249,9 @@ export function ConfirmModal({ mode, onClose }: { mode: ConfirmModalMode; onClos
           <span className="truncate">
             {done || confirmIdle || confirmFinished || authorizeFinished
               ? "已处理完，弹窗即将自动关闭。"
-              : "关闭弹窗不会取消操作，可从「待你确认」再次打开。"}
+              : mode === "authorize"
+                ? "令牌只在确认执行器里填写，不经过聊天。"
+                : "关闭弹窗不会取消操作，可从「待你确认」再次打开。"}
           </span>
           <a
             href={EXECUTOR_URL}

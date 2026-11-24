@@ -6,10 +6,8 @@
 @theme {
   --color-frame: #1b1a17;
   --color-frame-2: #2a2824;
-  --color-amber: #e0a43a;
   --color-amber-soft: #fbf3e2;
   --color-amber-ink: #8a6418;
-  --color-paper: #fffdf8;
   --radius-panel: 16px;
 }
 
