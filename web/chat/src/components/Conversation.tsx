@@ -19,22 +19,30 @@ export function Conversation() {
     const el = scroller.current;
     const inner = el?.firstElementChild;
     if (!el || !inner) return;
+    // 首屏不跟随：展开示例会让内容变高，跟到底部就把问候和输入框往上顶了
     const ro = new ResizeObserver(() => {
-      if (follow) el.scrollTo({ top: el.scrollHeight });
+      if (follow && !empty) el.scrollTo({ top: el.scrollHeight });
     });
     ro.observe(inner);
     return () => ro.disconnect();
-  }, [follow]);
+  }, [follow, empty]);
 
   useEffect(() => {
+    if (empty) {
+      // 回到首屏（新对话）：从顶部开始，并恢复跟随，发出第一句后照常滚到底
+      setFollow(true);
+      scroller.current?.scrollTo({ top: 0 });
+      return;
+    }
     if (follow) scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: "smooth" });
-  }, [messages.length, pending, follow]);
+  }, [messages.length, pending, follow, empty]);
 
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div
         ref={scroller}
         onScroll={(e) => {
+          if (empty) return;
           const el = e.currentTarget;
           setFollow(el.scrollHeight - el.scrollTop - el.clientHeight < 48);
         }}
