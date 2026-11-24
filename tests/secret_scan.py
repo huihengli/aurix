@@ -160,6 +160,7 @@ FIXTURE_VALUES: frozenset[str] = frozenset(
         "secret-approval-token",  # tests/test_s5_persistence.py：验证快照会丢掉密钥
         "sk-test-0123456789abcdef",  # tests/test_llm_openai_compat.py
         "test-internal-link-key-0123456789abcdef",  # tests/executor_harness.py
+        "test-client-secret-0123456789abcdefgh",  # tests/fake_lantai.py：一键授权客户端密钥
     }
 )
 

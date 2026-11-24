@@ -59,6 +59,9 @@ class PagePolicy:
     csp: str
     frame_options: str | None = "DENY"
     corp: str = "same-origin"
+    # 一键授权的弹窗要能把结果交回打开它的确认应用（同源 postMessage），这几页需放宽；
+    # 其余页面保持 same-origin
+    coop: str = "same-origin"
 
 
 NOT_BUILT_PAGE = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
@@ -97,7 +100,7 @@ def install_security_headers(
             resp.headers["X-Frame-Options"] = chosen.frame_options
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["Referrer-Policy"] = "no-referrer"
-        resp.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+        resp.headers["Cross-Origin-Opener-Policy"] = chosen.coop
         resp.headers["Cross-Origin-Resource-Policy"] = chosen.corp
         if no_store:
             resp.headers["Cache-Control"] = "no-store"

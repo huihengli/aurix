@@ -139,6 +139,7 @@ export function App() {
       {/* 嵌入时标题由聊天页的弹窗头提供，卡片里不再重复一遍，也不再套一层边框 */}
       {!embed && <h1 className="mb-4 text-[18px] font-semibold">授权接入</h1>}
       <Authorize
+        connect={session.connect}
         onDone={finishAuthorize}
         // 用户刚提交令牌成功：让聊天页把弹窗收起（打开时"本来就有授权"不算）
         onAuthorized={() => toParent({ type: "authorized", fresh: true })}

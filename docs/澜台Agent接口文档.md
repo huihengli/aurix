@@ -968,8 +968,8 @@ Agent                         澜台后端                         用户（前�
 
 | 前缀 | 用途 | 说明 |
 |---|---|---|
-| `/ui/*` | 登录（含防暴破限频）、退出（可同时撤销全部 Agent / 执行器令牌）、签发/撤销 Agent 授权（可同时签发绑定的执行器令牌）、查看待确认操作、OTP 提示与验证、**确认/拒绝**、提交风险测评、审计 | 仅 `user_session`；生产模式下 `otp-hint` 关闭 |
-| `/api/exec/*` | 确认执行器：拉取操作详情、提交验证码、确认/拒绝 | 仅 `executor_token`（`lt_x_*`），见第 12 节。只能由执行器 workflow 在用户手动确认后调用；LLM 通过确认工具 `request_user_confirmation`（8.4）间接触发 |
+| `/ui/*` | 登录（含防暴破限频）、退出（可同时撤销全部 Agent / 执行器令牌）、签发/撤销 Agent 授权（可同时签发绑定的执行器令牌）、一键授权同意、查看待确认操作、OTP 提示与验证、**确认/拒绝**、提交风险测评、审计 | 仅 `user_session`；生产模式下 `otp-hint` 关闭 |
+| `/api/exec/*` | 确认执行器：拉取操作详情、提交验证码、确认/拒绝 | 仅 `executor_token`（`lt_x_*`），见第 12 节（`POST /api/exec/token` 除外，用授权码兑换）。只能由执行器 workflow 在用户手动确认后调用；LLM 通过确认工具 `request_user_confirmation`（8.4）间接触发 |
 | `/admin/*` | 重置数据、模拟时钟、黑名单、模拟商户扣款、调整净值、锁定卡片 | 需 `X-Admin-Key`，仅演示；生产模式默认关闭（`NOT_FOUND`），启用时要求强随机密钥 |
 
 ## 12. 确认执行器通道 `/api/exec`
@@ -997,12 +997,24 @@ Agent                         澜台后端                         用户（前�
 | `GET /ui/agent-grants` | `read` | 每条授权多一个 `executor` 布尔字段，表示是否绑定了执行器令牌；`revoked` 表示已撤销，`expired` 表示已按服务端时钟到期（二者互斥，到期时会话与执行器令牌同样不可再用；均不含任何令牌明文） |
 | `DELETE /ui/agent-grants/{grant_id}` | `grant` | 撤销授权，Agent 令牌与绑定的执行器令牌同时失效 |
 
+**一键授权（授权码 + PKCE）**：替代手工复制粘贴，令牌明文不经过浏览器、剪贴板与聊天。只能由执行器发起；未配置 `CONNECT_CLIENT_SECRET_SHA256` 时关闭（返回 `NOT_FOUND`）。
+
+1. 执行器在内存中生成 `state`（16–128 位 `A-Za-z0-9_-`）与 `code_verifier`（43–128 位），用顶层窗口打开澜台前端 `/authorize?client_id=aurix&redirect_uri=…&state=…&code_challenge=…&code_challenge_method=S256`。`code_challenge = BASE64URL(SHA256(code_verifier))`，无填充；`redirect_uri` 须与登记值 `CONNECT_REDIRECT_URI` 完全一致。授权页禁止被 iframe 嵌入。
+2. 用户登录并点“同意授权”后，浏览器跳到 `redirect_uri?code=lt_c_…&state=…`；取消则为 `?error=access_denied&state=…`。执行器**必须**先核对 `state` 与本次发起的一致（并绑定发起的浏览器），不一致即丢弃。
+3. 执行器后台调 `POST /api/exec/token`（见 12.3）换取令牌，**不要自动重试**：同一授权码第二次出现视为泄露，会撤销已换出的授权。
+
+| 接口 | scope | 说明 |
+|---|---|---|
+| `POST /ui/agent-connect/preview` | `grant` | 授权页展示用。body：`client_id`、`redirect_uri`、`state`、`code_challenge`、`code_challenge_method`。返回 `client_name`、`deny_url`；应用或回调地址不符返回 `VALIDATION_ERROR`，不跳转 |
+| `POST /ui/agent-connect/approve` | `grant` | 同上，另有 `ttl_seconds`、`long_lived`（含义与上限同 `POST /ui/agent-grants`）。只返回 `redirect_to`；授权码 60 秒有效、只能用一次。scope 固定为 `read/prepare/protect` + 执行器 `confirm/otp`，不接受请求方指定。每用户 10 分钟 20 次 |
+
 Agent 运行时拿到两枚令牌后：`agent_token` 交给 LLM 使用的 MCP 工具，`executor_token` 只交给执行器模块。
 
 ### 12.3 执行器接口
 
 | 接口 | scope | 说明 |
 |---|---|---|
+| `POST /api/exec/token` | 无令牌：客户端密钥 + 授权码 + PKCE | 一键授权兑换。body：`client_id`、`client_secret`、`redirect_uri`、`code`、`code_verifier`。返回与 `POST /ui/agent-grants` 相同（`grant_id`、`agent_token`、`executor_token`、`scopes`、`executor_scopes`、`expires_at`）。兑换时重新校验用户状态与点“同意”的会话仍有效；所有失败统一 `AUTH_INVALID`（格式错误 `VALIDATION_ERROR`）；同一来源 5 分钟失败 20 次后 `RATE_LIMITED` |
 | `GET /api/exec/me` | 无（有效执行器令牌即可） | 执行器用自己的令牌核验身份。返回 `token_kind`、`user_id`、`grant_id`、`scopes`、`issued_at`（所属授权签发时间）、`expires_at`（与 Agent 令牌 `token_expires_at` 相同）；时间均为银行时钟、带时区偏移。`grant_id` / `user_id` 与同一次签发的 Agent 令牌调用 `GET /api/v1/me` 所得一致。只读、不延长有效期；写审计 `exec_whoami`（`actor=executor`，`detail.grant_id`） |
 | `GET /api/exec/operations/{op_id}` | `confirm` | 渲染确认框用。内容与用户确认中心一致：`summary`（含 `balance_after`）、完整风控文案、`status`（`OTP_PENDING` 表示需要验证码）、`expires_at` |
 | `POST /api/exec/operations/{op_id}/verify-otp` | `otp` | body：`{"code": "123456"}`，提交用户在确认框输入的验证码；返回按 Agent 视图裁剪；错误返回 `OTP_INVALID`（`details.attempts_left`），3 次后 `OTP_LOCKED`；每用户 10 分钟错 10 次后 `RATE_LIMITED` |

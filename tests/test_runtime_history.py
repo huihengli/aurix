@@ -164,6 +164,27 @@ async def test_history_and_audit_readable_right_after_restart(tmp_path: Path) ->
             assert trace["records"]
 
 
+async def test_fallback_mark_reaches_the_page_and_history(tmp_path: Path) -> None:
+    """兜底标记随 `/chat` 返回；历史里只留提示框用的标记，没有「重试」（回看没有重放入口）。"""
+    script = FakeLLM(
+        [
+            FakeLLM.call("reply", text="  "),
+            FakeLLM.call("get_balance", account_id="acc_001"),
+            FakeLLM.call("reply", text=BALANCE_TEXT),
+        ]
+    )
+    async with harness(bank_factory=FakeLantaiV1) as h:
+        async with runtime_for(h, tmp_path, script) as (app, rt):
+            await authorize(app, h)
+            msg = {"session_id": "s1", "text": "我还有多少钱"}
+            bad, ok = [(await rt.post("/chat", json=msg)).json() for _ in range(2)]
+            assert bad["fallback"] is True and bad["retryable"] is True
+            assert ok["fallback"] is False and ok["retryable"] is False
+            turns = (await rt.get("/sessions/s1/history")).json()["turns"]
+            assert [t["fallback"] for t in turns] == [True, False]
+            assert all("retryable" not in t for t in turns)
+
+
 async def test_history_lists_conversations_and_turns(tmp_path: Path) -> None:
     async with harness(bank_factory=FakeLantaiV1) as h:
         async with runtime_for(h, tmp_path, plan_script()) as (app, rt):

@@ -109,6 +109,7 @@ class HistoryStore:
         plan: dict[str, Any] | None = None,
         plan_view: dict[str, Any] | None = None,
         cards: list[dict[str, Any]] | None = None,
+        fallback: bool = False,
     ) -> None:
         """记一轮对话。`user` 与 `assistant` 必须已经渲染过（尾号、通知），不接受号码原文。
 
@@ -125,6 +126,7 @@ class HistoryStore:
             "plan": plan,
             "plan_view": plan_view,
             "cards": list(cards or []),
+            "fallback": fallback,
         }
         blob = self._fernet.encrypt(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         row = self._db.execute(
@@ -245,6 +247,7 @@ class HistoryStore:
                     "plan": payload.get("plan"),
                     "plan_view": payload.get("plan_view"),
                     "cards": list(payload.get("cards") or []),
+                    "fallback": payload.get("fallback") is True,
                 }
             )
         return out

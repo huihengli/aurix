@@ -1,7 +1,7 @@
 """命令行确认框适配器（开发期用）：`python -m aurix_executor.cli`。
 
 它是确认 UI 通道的一个渠道适配器，和以后的网页确认框实现同一组 `/ui/*` 接口：
-1. 先做授权接入：在终端里粘贴授权编号和两枚令牌（不回显），提交给执行器；
+1. 先做授权接入：在终端里粘贴两枚令牌（不回显），提交给执行器；
 2. 然后轮询待确认的确认框，画出来，读取用户的选择；需要验证码时由用户在这里输入（不回显）。
 
 它只和执行器通信，不连运行时；令牌和验证码只经过这个终端和执行器。
@@ -74,13 +74,11 @@ class CliAdapter:
         self._session: str | None = None
 
     def authorize(self) -> bool:
-        grant_id = self._ask("授权编号（grt_…）：").strip()
         agent_token = self._ask_secret("Agent 令牌（lt_a_…，不回显）：").strip()
         executor_token = self._ask_secret("执行器令牌（lt_x_…，不回显）：").strip()
         r = self._http.post(
             "/ui/authorize",
             json={
-                "grant_id": grant_id,
                 "agent_token": agent_token,
                 "executor_token": executor_token,
             },

@@ -25,6 +25,8 @@ EXECUTOR_TOKEN = "lt_x_test_executor_token_0001"
 GRANT_ID = "grt_test01"
 USER_ID = "usr_001"
 TEST_OTP = "246810"
+CLIENT_SECRET = "test-client-secret-0123456789abcdefgh"
+CONNECT_CODE = "lt_c_test_connect_code_0001"
 
 _EXEC = re.compile(r"^/api/exec/operations/(op_[A-Za-z0-9]+)(?:/(verify-otp|confirm|reject))?$")
 ACTIVE = {"PREPARED", "OTP_PENDING", "OTP_VERIFIED"}
@@ -61,6 +63,8 @@ class FakeLantai:
     token_expires_at: datetime | None = None
     token_issued_at: datetime | None = None  # 默认取创建时的银行时间
     exec_identity_override: dict[str, Any] = field(default_factory=dict)  # 篡改 /api/exec/me
+    exchanges: list[dict[str, Any]] = field(default_factory=list)  # 一键授权的兑换请求
+    exchange_override: dict[str, Any] = field(default_factory=dict)  # 篡改兑换结果
     _seq: int = 0
 
     def __post_init__(self) -> None:
@@ -181,6 +185,22 @@ class FakeLantai:
                     "grant_id": GRANT_ID,
                     "token_issued_at": (self.token_issued_at or self.clock.now()).isoformat(),
                     "token_expires_at": self._expires().isoformat(),
+                }
+            )
+        if path == "/api/exec/token":
+            body = json.loads(request.content)
+            self.exchanges.append(body)
+            if token or body["client_secret"] != CLIENT_SECRET or body["code"] != CONNECT_CODE:
+                return _fail(401, "AUTH_INVALID", "授权码无效或已过期")
+            return _ok(
+                {
+                    "grant_id": GRANT_ID,
+                    "agent_token": AGENT_TOKEN,
+                    "executor_token": EXECUTOR_TOKEN,
+                    "scopes": ["prepare", "protect", "read"],
+                    "executor_scopes": ["confirm", "otp"],
+                    "expires_at": self._expires().isoformat(),
+                    **self.exchange_override,
                 }
             )
         if path == "/api/exec/me":

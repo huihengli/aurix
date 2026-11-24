@@ -145,7 +145,7 @@ def test_ui_host_default_differs_from_chat_host() -> None:
 async def test_ui_session_probe_reveals_no_credentials() -> None:
     async with harness(authorize=False) as h:
         r = await h.executor_http.get("/ui/session")
-        assert r.json() == {"authorized": False}
+        assert r.json()["authorized"] is False
         await h.authorize()
         r = await h.user.get("/ui/session")
         body = r.json()
@@ -155,7 +155,7 @@ async def test_ui_session_probe_reveals_no_credentials() -> None:
         for secret in (AGENT_TOKEN, EXECUTOR_TOKEN, h.ui_session, "rk_"):
             assert secret not in text
         # 没有 UI 会话的客户端仍是未授权
-        assert (await h.executor_http.get("/ui/session")).json() == {"authorized": False}
+        assert (await h.executor_http.get("/ui/session")).json()["authorized"] is False
 
 
 async def test_authorize_sets_strict_httponly_cookie() -> None:

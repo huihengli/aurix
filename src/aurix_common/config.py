@@ -140,7 +140,7 @@ class RuntimeSettings(CommonSettings):
 
 
 class ExecutorSettings(CommonSettings):
-    """执行器配置。不含任何令牌：执行器令牌只经授权接入页交付，只存在于进程内存。"""
+    """执行器配置。不含任何令牌：执行器令牌只经授权接入交付，只存在于进程内存。"""
 
     executor_host: str = "127.0.0.1"
     executor_port: int = 8200
@@ -157,6 +157,10 @@ class ExecutorSettings(CommonSettings):
     executor_frame_ancestors: list[str] | None = None
     # 授权接入后把 Agent 令牌转交给运行时的地址（运行时的内部接口，只接受本机连接）
     runtime_url: str = "http://127.0.0.1:8100"
+    # 一键授权：澜台前端的源（浏览器去那里登录并同意）
+    bank_ui_url: str = "http://localhost:5172"
+    # 一键授权的客户端密钥（澜台只存它的哈希）。只属于执行器；未配置则只能手工粘贴令牌
+    lantai_client_secret: SecretStr | None = None
     # /api/exec 请求超时
     exec_timeout_seconds: float = 10.0
     # 执行器向澜台核对执行器令牌的间隔（秒）：用 GET /api/exec/me 确认这次授权还在不在，
@@ -179,6 +183,33 @@ class ExecutorSettings(CommonSettings):
             f"http://{self.chat_host}:{self.runtime_port}",
             f"http://127.0.0.1:{self.runtime_port}",
         ]
+
+    @property
+    def connect_enabled(self) -> bool:
+        """一键授权可用：有客户端密钥，且换到令牌后能转交给运行时。"""
+        return self.lantai_client_secret is not None and self.internal_link_key is not None
+
+    @property
+    def connect_redirect_uri(self) -> str:
+        """授权回调地址：须与澜台登记的 CONNECT_REDIRECT_URI 完全一致。"""
+        return f"http://{self.executor_ui_host}:{self.executor_port}/ui/authorize/callback"
+
+    @field_validator("bank_ui_url")
+    @classmethod
+    def _check_bank_ui_url(cls, v: str) -> str:
+        if not re.match(r"^https?://[A-Za-z0-9.\-]+(:\d{1,5})?$", v):
+            raise ValueError("BANK_UI_URL 必须是精确源，例如 http://localhost:5172")
+        return v
+
+    @field_validator("lantai_client_secret")
+    @classmethod
+    def _check_client_secret(cls, v: SecretStr | None) -> SecretStr | None:
+        if v is None or not v.get_secret_value().strip():
+            return None
+        key = v.get_secret_value().strip()
+        if len(key) < 32:
+            raise ValueError("LANTAI_CLIENT_SECRET 至少 32 个字符")
+        return SecretStr(key)
 
     @field_validator("executor_frame_ancestors")
     @classmethod

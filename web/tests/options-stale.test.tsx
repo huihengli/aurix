@@ -61,6 +61,8 @@ describe("选项按钮跟着这一轮过期", () => {
       options: [],
       notices: [],
       cards: [],
+      fallback: false,
+      retryable: false,
     });
     useChat.setState({
       sessionId: "web_opt",
