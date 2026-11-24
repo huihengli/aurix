@@ -29,14 +29,16 @@ from typing import Any, Literal
 
 import httpx
 from fastapi import FastAPI, Request, Response
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from aurix_common.clock import BackendSyncedClock, Clock
 from aurix_common.config import ExecutorSettings
 from aurix_common.http_guard import install_local_guards
 from aurix_common.web import (
+    NOT_BUILT_PAGE,
     PagePolicy,
+    built,
     confirm_csp,
     install_security_headers,
     mount_static,
@@ -51,6 +53,17 @@ from aurix_executor.approvals import (
 )
 from aurix_executor.audit import AuditLog, CheckpointSigner
 from aurix_executor.breaker import ExecutorBreaker
+from aurix_executor.connect import (
+    ATTEMPT_TTL_SECONDS,
+    CLIENT_ID,
+    CONNECT_COOKIE,
+    COOKIE_PATH,
+    Attempt,
+    CompleteBody,
+    ConnectAttempts,
+    authorize_url,
+    form_from_issued,
+)
 from aurix_executor.dialog import Dialog
 from aurix_executor.errors import ExecError
 from aurix_executor.exec_client import ExecClient
@@ -78,6 +91,8 @@ UI_HEADER = "x-aurix-ui-session"
 MAX_WAIT_SECONDS = 60.0
 STATIC_DIR = Path(__file__).parent / "static"
 UI_APP_PATH = "/ui/app"
+CONNECT_START_PATH = "/ui/authorize/start"
+CONNECT_CALLBACK_PATH = "/ui/authorize/callback"
 # 聊天页把确认应用当弹窗嵌入时带上的布局参数（只允许这两个值，别的值直接丢掉）
 EMBED_VIEWS = frozenset({"dialog", "authorize"})
 SWEEP_INTERVAL_SECONDS = 1.0
@@ -129,6 +144,7 @@ class ExecutorState:
             clock, data_dir / "audit.jsonl" if data_dir else None, signer=CheckpointSigner()
         )
         self.breaker = ExecutorBreaker(clock)
+        self.connects = ConnectAttempts(monotonic)
         self.store = SessionStore(data_dir / "confirmations.sqlite3") if data_dir else None
         self.bank = ConfirmationManager(
             exec_client, self.vault, self.breaker, self.audit, clock, self.store
@@ -251,6 +267,7 @@ def create_app(
     app.state.executor = state
     # 默认政策（接口 + 独立标签页打开时）：谁都嵌不进来。只有确认应用那份文档允许被聊天页
     # 当弹窗嵌入，且父页是 `EXECUTOR_FRAME_ANCESTORS` 里的精确源——不是全局放开
+    popup_policy = PagePolicy(confirm_csp(("'none'",)), coop="unsafe-none")
     install_security_headers(
         app,
         PagePolicy(confirm_csp(("'none'",))),
@@ -260,7 +277,11 @@ def create_app(
                 confirm_csp(settings.frame_ancestors),
                 frame_options=None,  # 改由 CSP 的 frame-ancestors 白名单决定
                 corp="cross-origin",  # 静态文件本身不含凭据，允许跨源嵌入以便当 iframe 文档
-            )
+            ),
+            # 一键授权弹窗经过的两页：要保住 opener，回调页才能把 UI 会话交回确认应用。
+            # 换成轮询领取是不行的——运行时也能发起轮询，会领走 UI 会话替用户点确认
+            CONNECT_START_PATH: popup_policy,
+            CONNECT_CALLBACK_PATH: popup_policy,
         },
     )
     ui_host = settings.executor_ui_host
@@ -472,10 +493,11 @@ def create_app(
         user = ui_user(request)
         binding = state.vault.usable_binding_for_user(user) if user is not None else None
         if binding is None:
-            return JSONResponse({"authorized": False})
+            return JSONResponse({"authorized": False, "connect": settings.connect_enabled})
         return JSONResponse(
             {
                 "authorized": True,
+                "connect": settings.connect_enabled,
                 "grant_id": binding.grant_id,
                 "expires_at": binding.expires_at.isoformat(),
                 "audit_key_id": state.audit.key_id,
@@ -487,44 +509,45 @@ def create_app(
         try:
             form = AuthorizeForm.model_validate(await request.json())
         except (ValidationError, ValueError):
-            return _error(
-                422, "AUTHORIZE_INVALID", "请粘贴澜台签发的 Agent 令牌、执行器令牌和授权编号"
-            )
+            return _error(422, "AUTHORIZE_INVALID", "请粘贴澜台签发的 Agent 令牌和执行器令牌")
+        return await intake(form, via="paste", cookie=True)
+
+    async def intake(form: AuthorizeForm, *, via: str, cookie: bool) -> JSONResponse:
+        """核验两枚令牌、转交 Agent 令牌、签发 UI 会话。粘贴与一键授权共用。"""
         try:
             # 先用执行器令牌自己向澜台核验身份：令牌无效时 Agent 令牌根本不会交出去
             me = await state.exec_client.whoami(form.executor_token)
             ident = check_exec_identity(me.data, form.grant_id)
         except ExecError as e:
-            state.audit.append("authorize", grant_id=form.grant_id, ok=False, code=e.code)
+            state.audit.append("authorize", grant_id=form.grant_id, ok=False, code=e.code, via=via)
             return _error(400, e.code, "澜台未通过该执行器令牌")
         except IntakeError as e:
-            state.audit.append("authorize", grant_id=form.grant_id, ok=False, code=e.code)
+            state.audit.append("authorize", grant_id=form.grant_id, ok=False, code=e.code, via=via)
             return _error(400, e.code, e.message)
-        runtime_key = state.vault.new_runtime_key(form.grant_id)
+        grant_id = ident.grant_id  # 以澜台核验出的为准
+        runtime_key = state.vault.new_runtime_key(grant_id)
         try:
-            info = await state.runtime_link.deliver(
-                form.agent_token, form.grant_id, runtime_key, ident
-            )
+            info = await state.runtime_link.deliver(form.agent_token, grant_id, runtime_key, ident)
             check_runtime_info(info, ident)
         except IntakeError as e:
-            state.vault.remove(form.grant_id)
-            state.audit.append("authorize", grant_id=form.grant_id, ok=False, code=e.code)
+            state.vault.remove(grant_id)
+            state.audit.append("authorize", grant_id=grant_id, ok=False, code=e.code, via=via)
             return _error(400, e.code, e.message)
         # 用户、权限、到期时间以执行器自己核验出的为准
         state.vault.add(
-            form.grant_id,
+            grant_id,
             form.executor_token,
             user_id=ident.user_id,
             expires_at=ident.expires_at,
             scopes=tuple(ident.scopes),
         )
         ui_session = state.vault.new_ui_session(ident.user_id)
-        state.audit.append("authorize", grant_id=form.grant_id, user_id=ident.user_id, ok=True)
-        resumed = await state.bank.resume_user(ident.user_id, form.grant_id)
+        state.audit.append("authorize", grant_id=grant_id, user_id=ident.user_id, ok=True, via=via)
+        resumed = await state.bank.resume_user(ident.user_id, grant_id)
         resp = JSONResponse(
             {
                 "ok": True,
-                "grant_id": form.grant_id,
+                "grant_id": grant_id,
                 "user_id": info.user_id,
                 "expires_at": info.expires_at.isoformat(),
                 "ui_session": ui_session,
@@ -533,8 +556,72 @@ def create_app(
                 "audit_key_id": state.audit.key_id,
             }
         )
-        resp.set_cookie(UI_COOKIE, ui_session, httponly=True, samesite="strict")
+        if cookie:
+            resp.set_cookie(UI_COOKIE, ui_session, httponly=True, samesite="strict")
         return resp
+
+    # ---- 一键授权（授权码 + PKCE，见 connect） ----
+
+    @app.get(CONNECT_START_PATH)
+    async def connect_start(request: Request) -> Response:
+        """由确认应用自己打开：登记一次事务，再把浏览器带去澜台的授权页。"""
+        if not settings.connect_enabled:
+            return _error(404, "CONNECT_DISABLED", "未启用一键授权")
+        # 只接受确认应用（同源）或用户自己打开；聊天页与其它网页不能替用户发起
+        if request.headers.get("sec-fetch-site", "none") not in ("same-origin", "none"):
+            return _error(403, "CONNECT_ORIGIN_INVALID", "请在确认窗口里点“连接澜台”")
+        cookie, attempt = state.connects.begin()
+        resp = RedirectResponse(authorize_url(settings, attempt), status_code=302)
+        resp.set_cookie(
+            CONNECT_COOKIE,
+            cookie,
+            max_age=ATTEMPT_TTL_SECONDS,
+            path=COOKIE_PATH,
+            httponly=True,
+            samesite="strict",
+        )
+        return resp
+
+    @app.get(CONNECT_CALLBACK_PATH)
+    async def connect_callback() -> Response:
+        """澜台跳回来的地址：只给出确认应用的页面，由它同源提交授权码。"""
+        if not built(STATIC_DIR):
+            return HTMLResponse(NOT_BUILT_PAGE, status_code=503)
+        return FileResponse(STATIC_DIR / "index.html")
+
+    @app.post("/ui/authorize/complete")
+    async def connect_complete(request: Request) -> JSONResponse:
+        secret = settings.lantai_client_secret
+        if not settings.connect_enabled or secret is None:
+            return _error(404, "CONNECT_DISABLED", "未启用一键授权")
+        try:
+            body = CompleteBody.model_validate(await request.json())
+        except (ValidationError, ValueError):
+            return _error(422, "CONNECT_INVALID", "授权回调的内容不完整")
+        attempt = state.connects.take(request.cookies.get(CONNECT_COOKIE), body.state)
+        if attempt is None:
+            # 不是这个浏览器刚发起的：授权码直接丢弃，不向澜台兑换
+            state.audit.append("authorize", ok=False, code="CONNECT_STATE_INVALID", via="connect")
+            resp = _error(400, "CONNECT_STATE_INVALID", "授权请求已失效，请回到 Aurix 重新连接")
+        else:
+            resp = await exchange(attempt, body, secret)
+        resp.delete_cookie(CONNECT_COOKIE, path=COOKIE_PATH, httponly=True, samesite="strict")
+        return resp
+
+    async def exchange(attempt: Attempt, body: CompleteBody, secret: SecretStr) -> JSONResponse:
+        try:
+            issued = await state.exec_client.exchange_code(
+                client_id=CLIENT_ID,
+                client_secret=secret,
+                redirect_uri=settings.connect_redirect_uri,
+                code=body.code,
+                verifier=attempt.verifier,
+            )
+            form = form_from_issued(issued.data)
+        except (ExecError, IntakeError) as e:
+            state.audit.append("authorize", ok=False, code=e.code, via="connect")
+            return _error(400, e.code, "澜台未通过这次授权，请重新连接")
+        return await intake(form, via="connect", cookie=body.cookie)
 
     @app.get("/ui/dialogs")
     async def list_dialogs(request: Request) -> JSONResponse:

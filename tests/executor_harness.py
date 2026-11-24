@@ -27,7 +27,7 @@ from aurix_common.config import ExecutorSettings, RuntimeSettings
 from aurix_executor.app import UI_HEADER, ExecutorState
 from aurix_executor.app import create_app as create_executor
 from aurix_executor.intake import HttpRuntimeLink
-from fake_lantai import AGENT_TOKEN, EXECUTOR_TOKEN, GRANT_ID, FakeLantai, FakeOp
+from fake_lantai import AGENT_TOKEN, CLIENT_SECRET, EXECUTOR_TOKEN, GRANT_ID, FakeLantai, FakeOp
 
 PLUS1 = timezone(timedelta(hours=1))
 LINK_KEY = "test-internal-link-key-0123456789abcdef"
@@ -163,6 +163,8 @@ async def harness(
             bank_base_url="http://bank",
             executor_allowed_hosts=["executor"],
             executor_ui_host="executor",
+            internal_link_key=SecretStr(LINK_KEY),
+            lantai_client_secret=SecretStr(CLIENT_SECRET),
         ),
         clock=clock,
         exec_transport=bank_transport,

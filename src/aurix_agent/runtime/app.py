@@ -231,7 +231,8 @@ def create_app(
     # no-cache：改完前端刷新就能看到，不用手动清缓存
     install_security_headers(
         app,
-        PagePolicy(chat_csp(origin_of(settings.executor_url))),
+        # 顶层页若是 same-origin，内嵌的确认应用打开的授权弹窗会被浏览器切断 opener
+        PagePolicy(chat_csp(origin_of(settings.executor_url)), coop="same-origin-allow-popups"),
         no_store=False,
         cache_control="no-cache",
     )

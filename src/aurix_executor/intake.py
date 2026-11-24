@@ -1,9 +1,10 @@
 """授权接入（确认执行器设计 §3）。
 
-用户在澜台"助手授权"页签发授权后，把两枚令牌粘贴到执行器的授权接入页（不经过聊天）：
+两种来源：一键授权（`connect`，执行器后台用授权码换到），或用户在澜台"助手授权"页签发后把两枚
+令牌粘贴到执行器的授权接入页（都不经过聊天）。之后的核验与转交完全相同：
 1. 执行器检查格式：`agent_token` 必须是 `lt_a_`，`executor_token` 必须是 `lt_x_`；
 2. 执行器用**自己的**执行器令牌调 `GET /api/exec/me`，由澜台告诉它这枚令牌属于哪个用户、
-   哪次授权、何时签发与到期；授权编号必须等于用户填的那个（`check_exec_identity`）；
+   哪次授权、何时签发与到期；如果另外给了授权编号，必须与之相等（`check_exec_identity`）；
 3. 执行器生成运行时通道密钥，把 **只有** `agent_token`（连同授权编号、通道密钥和上一步核验出的
    身份）交给运行时的内部接口；运行时用它调 Agent 通道的 `get_me`，要求授权编号、用户、签发与到期
    时间与执行器核验出的完全一致，才接受；
@@ -38,7 +39,8 @@ class AuthorizeForm(BaseModel):
 
     agent_token: SecretStr
     executor_token: SecretStr
-    grant_id: str = Field(max_length=44)
+    # 可省：授权编号由澜台核验得出，两边再各自比对；给了就必须一致
+    grant_id: str | None = Field(None, max_length=44)
 
     @field_validator("agent_token")
     @classmethod
@@ -58,7 +60,9 @@ class AuthorizeForm(BaseModel):
 
     @field_validator("grant_id")
     @classmethod
-    def _grant(cls, v: str) -> str:
+    def _grant(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
         v = v.strip()
         if not _GRANT.match(v):
             raise ValueError("grant_id 应为 grt_ 开头的授权编号")
@@ -100,8 +104,8 @@ class IntakeError(Exception):
         self.message = message
 
 
-def check_exec_identity(raw: Any, grant_id: str) -> ExecIdentity:
-    """执行器令牌的身份：必须是执行器令牌、权限不超出 confirm/otp、属于用户填的那次授权。"""
+def check_exec_identity(raw: Any, grant_id: str | None) -> ExecIdentity:
+    """执行器令牌的身份：必须是执行器令牌、权限不超出 confirm/otp；给了授权编号则必须一致。"""
     try:
         ident = ExecIdentity.model_validate(raw)
     except ValidationError:
@@ -110,7 +114,7 @@ def check_exec_identity(raw: Any, grant_id: str) -> ExecIdentity:
         raise IntakeError("TOKEN_KIND_INVALID", "不是执行器令牌")
     if not set(ident.scopes) <= EXECUTOR_SCOPES:
         raise IntakeError("SCOPE_INVALID", "执行器令牌的权限超出范围")
-    if ident.grant_id != grant_id:
+    if grant_id is not None and ident.grant_id != grant_id:
         raise IntakeError("GRANT_MISMATCH", "执行器令牌与填写的授权编号不符")
     if ident.issued_at.tzinfo is None or ident.expires_at.tzinfo is None:
         raise IntakeError("EXEC_IDENTITY_INVALID", "澜台返回的时间缺少时区")
