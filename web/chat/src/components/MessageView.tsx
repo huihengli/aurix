@@ -187,7 +187,7 @@ export function MessageView({ m, current = false }: { m: Msg; current?: boolean 
           {m.text && <div className="mt-1 text-[13px] text-ink-2">{m.text}</div>}
           {m.kind === "auth" && (
             <div className="mt-1 text-[13px] text-ink-2">
-              请在澜台"助手授权"页签发令牌后，到授权接入弹窗粘贴。令牌不要发到聊天里。
+              请打开授权接入弹窗连接澜台。令牌不要发到聊天里。
             </div>
           )}
           {(m.kind === "auth" || m.kind === "relink") && (

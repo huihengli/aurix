@@ -32,6 +32,8 @@ export type Row = z.infer<typeof RowSchema>;
 
 const SessionSchema = z.object({
   authorized: z.boolean(),
+  // 一键授权是否可用（执行器配了客户端密钥）
+  connect: z.boolean().default(false),
   grant_id: z.string().optional(),
   expires_at: z.string().optional(),
   audit_key_id: z.string().optional(),
@@ -39,7 +41,7 @@ const SessionSchema = z.object({
 export type UiSession = z.infer<typeof SessionSchema>;
 
 // 授权成功的回执：ui_session 只在被嵌入时（Cookie 用不上）留作请求头令牌，别的场景不保存
-const AuthorizedSchema = z.object({
+export const AuthorizedSchema = z.object({
   ok: z.literal(true),
   grant_id: z.string(),
   user_id: z.string(),
@@ -117,7 +119,10 @@ const json = (body: unknown): RequestInit => ({
 
 export const api = {
   session: () => call(SessionSchema, "/ui/session"),
-  authorize: async (form: { grant_id: string; agent_token: string; executor_token: string }) => {
+  // 一键授权回调：会话交给打开窗口的确认应用，这里不保存
+  completeConnect: (body: { code: string; state: string; cookie: boolean }) =>
+    attempt(AuthorizedSchema, "/ui/authorize/complete", json(body)),
+  authorize: async (form: { agent_token: string; executor_token: string }) => {
     const r = await call(AuthorizedSchema, "/ui/authorize", json(form));
     // 嵌入模式续用：Cookie 在跨站 iframe 里带不上，改由请求头出示同一枚 UI 会话
     if (r.ui_session) rememberSession(r.ui_session);
