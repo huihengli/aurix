@@ -33,6 +33,11 @@
   --color-red: #c93636;
   --color-red-soft: #fbe8e8;
 
+  /* 确认窗口的纸面与琥珀标记：聊天页的弹窗外框也要用，所以放在共用令牌里。
+     只在确认应用里定义的颜色，聊天页用了不会报错，只会变成透明 */
+  --color-paper: #fffdf8;
+  --color-amber: #e0a43a;
+
   /* 柔光玻璃（澎湃式，仅浮层/控制台，不糊正文） */
   --color-glass: rgb(255 255 255 / 0.72);
   --color-glass-line: rgb(15 20 32 / 0.06);

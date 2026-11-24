@@ -214,6 +214,31 @@ describe("ConfirmModal", () => {
     }
   });
 
+  it("报「已加载」之前 iframe 一直藏着：先显示正在连接，连不上也不露出浏览器的错误页", () => {
+    vi.useFakeTimers();
+    try {
+      const { container, getByRole, getAllByRole } = render(<ConfirmModal mode="authorize" onClose={() => undefined} />);
+      const hidden = () => container.querySelector("iframe")!.classList.contains("invisible");
+      expect(hidden()).toBe(true);
+      expect(getByRole("status").textContent).toContain("正在连接");
+      act(() => {
+        vi.advanceTimersByTime(4100);
+      });
+      expect(hidden()).toBe(true);
+      expect(getByRole("alert").textContent).toContain("连不上确认执行器");
+      // 执行器后来起来了，点「重新加载」回到正在连接；报了已加载才露出来
+      fireEvent.click(getAllByRole("button", { name: "重新加载" })[0]!);
+      expect(getByRole("status")).toBeTruthy();
+      act(() => {
+        useChat.getState().setConfirmFrame("ready");
+      });
+      expect(hidden()).toBe(false);
+      expect(container.querySelector("[role=alert], [role=status]")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("执行器报了「已加载」就不显示连不上的提示", () => {
     vi.useFakeTimers();
     try {
