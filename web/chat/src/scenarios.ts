@@ -35,9 +35,9 @@ export const SCENARIOS: Scenario[] = [
     id: "cards",
     title: "卡片管理",
     icon: "card",
-    maxTier: "yellow",
-    hint: "紧急冻结一键确认；解冻、挂失需确认",
-    examples: ["我的卡好像丢了", "先把尾号 8821 的卡冻结", "关掉这张卡的境外交易"],
+    maxTier: "red",
+    hint: "冻结与收紧需确认；挂失、解冻、调高额度要验证码",
+    examples: ["我的卡好像丢了", "先帮我把储蓄卡冻结", "关掉这张卡的境外交易"],
   },
   {
     id: "subscriptions",
