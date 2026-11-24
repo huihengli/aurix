@@ -55,6 +55,22 @@ def turn(
 # ---------------- 往返 ----------------
 
 
+def test_fallback_mark_roundtrip_and_default_to_false(tmp_path: Path, clock: FixedClock) -> None:
+    store = make(tmp_path, clock)
+    try:
+        turn(store)  # 没有标记（旧记录同理）
+        store.append(
+            session_id="web_1",
+            user_id=USER,
+            user="看看余额",
+            assistant="抱歉",
+            fallback=True,
+        )
+        assert [t["fallback"] for t in store.turns("web_1", USER)] == [False, True]
+    finally:
+        store.close()
+
+
 def test_roundtrip(tmp_path: Path, clock: FixedClock) -> None:
     store = make(tmp_path, clock)
     try:

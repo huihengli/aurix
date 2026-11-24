@@ -323,6 +323,8 @@ def create_app(
                 "plan_view": reply.plan_view,
                 "anchor": reply.anchor,
                 "cards": reply.cards,
+                "fallback": reply.fallback,
+                "retryable": reply.retryable,
             }
         )
 

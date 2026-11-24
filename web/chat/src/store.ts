@@ -34,6 +34,8 @@ export type Msg =
       // 服务卡片（余额、账单）：数字取自本轮工具结果，不经大模型
       cards: ServiceCard[];
       fresh: boolean; // 新到达：做一次淡入
+      // 没答上来的兜底：null 不是；retryText 是「重试」要原样再发的那句用户原话，null 就不给按钮
+      fallback?: { retryText: string | null } | null;
       // 本轮办理过程（本页发出的轮次才有）：步骤文案与用时，回复上方收成一行显示步数与用时
       process?: { steps: string[]; ms: number };
     }
@@ -222,7 +224,10 @@ function kindOf(kind: string | null): ReplyKind {
   return kind && REPLY_KINDS.has(kind as ReplyKind) ? (kind as ReplyKind) : "reply";
 }
 
-/** 历史消息 → 消息流。选项不做成按钮：历史里的按钮点了会把文字发进当前这段对话。 */
+/**
+ * 历史消息 → 消息流。选项、重试都不做成按钮：历史里的按钮点了会把文字发进当前这段对话；
+ * 重试还多一层——历史里的原话是渲染成尾号的，重发出去已经不是用户说的那句。
+ */
 function messagesFrom(turns: HistoryTurn[]): Msg[] {
   const out: Msg[] = [];
   for (const t of turns) {
@@ -239,6 +244,7 @@ function messagesFrom(turns: HistoryTurn[]): Msg[] {
       anchor: null,
       traceId: t.trace_id ?? "",
       cards: t.cards,
+      fallback: t.fallback ? { retryText: null } : null,
       fresh: false,
     });
   }
@@ -344,6 +350,7 @@ export const useChat = create<State>((set, get) => ({
             anchor: r.anchor ?? null,
             traceId: r.trace_id,
             cards: r.cards,
+            fallback: r.fallback ? { retryText: r.retryable ? text : null } : null,
             fresh: true,
             process,
           },

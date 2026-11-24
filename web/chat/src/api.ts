@@ -134,6 +134,9 @@ export const ChatSchema = z.object({
   plan_view: PlanViewSchema.nullable().optional(),
   anchor: AnchorSchema.nullable().optional(),
   cards: Cards,
+  // 这一轮没答上来（固定兜底文案）：画成提示框；retryable 时带「重试」
+  fallback: z.boolean().default(false),
+  retryable: z.boolean().default(false),
 });
 export type ChatReply = z.infer<typeof ChatSchema>;
 
@@ -224,6 +227,7 @@ export const HistoryTurnSchema = z.object({
   // 与 /chat 的 plan_view 同源的脱敏预览；旧记录可能没有
   plan_view: PlanViewSchema.nullable().optional(),
   cards: Cards,
+  fallback: z.boolean().default(false), // 旧记录没有这个字段：按普通回复显示
 });
 export type HistoryTurn = z.infer<typeof HistoryTurnSchema>;
 

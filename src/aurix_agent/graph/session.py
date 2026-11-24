@@ -130,6 +130,10 @@ class Reply:
     anchor: dict[str, Any] | None = None
     # 服务卡片（compose/cards.py）：本轮只读工具结果的白名单整理，数字不经大模型
     cards: list[dict[str, Any]] = field(default_factory=list)
+    # 这一轮落到了"没答上来"的兜底文案（RETRY_REPLIES）：聊天页画成提示框
+    fallback: bool = False
+    # 可以给「重试」按钮（把用户上一句原样再发一次）：见 `_finish_turn`
+    retryable: bool = False
 
 
 @dataclass
@@ -1017,7 +1021,12 @@ class Session:
         # 可靠的回答"，下面却挂着一张账单卡，用户会以为卡片就是答案；与上面不给选项同理
         canned = kind == "error" or text.strip() in FIXED_REPLIES
         cards = [] if canned else self.gateway.cards.snapshot()
-        self._record(user_text, body, trace, kind, options, cards)
+        # 「重试」就是用户把同一句话再发一次，照样从 ingress 走完全部检查。计划轮的正文是办理
+        # 结果，不等于这几句，所以不会出现在已经提交过操作的轮次上；带安全提醒的轮次（疑似注入、
+        # 反诈）也不给：一键重发会让同一句话再计一次熔断分
+        fallback = plan is None and text.strip() in RETRY_REPLIES
+        retryable = fallback and not notices
+        self._record(user_text, body, trace, kind, options, cards, fallback=fallback)
         self.audit.append(
             AuditEvent.REPLY,
             {
@@ -1027,7 +1036,16 @@ class Session:
             },
             trace_id=trace,
         )
-        return Reply(body, trace, kind, options or [], list(dict.fromkeys(notices)), cards=cards)
+        return Reply(
+            body,
+            trace,
+            kind,
+            options or [],
+            list(dict.fromkeys(notices)),
+            cards=cards,
+            fallback=fallback,
+            retryable=retryable,
+        )
 
     def _record(
         self,
@@ -1037,6 +1055,8 @@ class Session:
         kind: str,
         options: list[str] | None,
         cards: list[dict[str, Any]] | None = None,
+        *,
+        fallback: bool = False,
     ) -> None:
         """把这一轮写进对话历史（聊天页回看用，`graph/history.py`）。
 
@@ -1059,6 +1079,7 @@ class Session:
                 plan=self._plan_brief(trace),
                 plan_view=self._plan_view(trace),
                 cards=cards,
+                fallback=fallback,
             )
         except Exception:  # 历史是只读回看用的，任何失败都不能影响对话本身
             log.exception("对话历史保存失败")
@@ -1242,6 +1263,9 @@ FIXED_REPLIES = (
     OUT_OF_SCOPE_TEXT,
     IDENTITY_TEXT,
 )
+# "这一轮没答上来"的兜底：同一句话再发一次可能就好了，聊天页给「重试」。反诈劝阻、越权说明是
+# 有意的答复；步骤用完要用户拆小；计划轮里的 ANSWER_DROPPED_TEXT 重发会再办一遍业务——都不算
+RETRY_REPLIES = (GROUNDING_FALLBACK, EMPTY_REPLY_TEXT, LLM_DOWN_TEXT)
 # 系统固定文案的核心句：模型改几个字模仿兜底（"抱歉，我这边无法整理出可靠的回答，请换个说法
 # 再试一次"）同样算照抄，实测 KIMI 这样连着几轮都没办成用户的事
 FIXED_CORES = ("整理出可靠的回答", "暂时无法理解你的请求")

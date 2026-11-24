@@ -93,6 +93,58 @@ function Options({ options, stale }: { options: string[]; stale: boolean }) {
 }
 
 /**
+ * 没答上来的兜底提示框：正文仍是后端的固定文案，下面一个「重试」——把用户上一句原样再发一次，
+ * 与手动重打一遍完全相同（照样走全部检查），不是让模型就同一轮另写一版。
+ * 能不能重试由后端决定（`retryable`）；只有最后一条消息才给按钮，与选项同理。
+ */
+function FallbackNotice({
+  id,
+  text,
+  fresh,
+  retryText,
+}: {
+  id: string;
+  text: string;
+  fresh: boolean;
+  retryText: string | null;
+}) {
+  const send = useChat((s) => s.send);
+  const setDraft = useChat((s) => s.setDraft);
+  const busy = useChat((s) => !!s.pending || s.locked);
+  return (
+    <div
+      role="note"
+      className="inline-block max-w-full rounded-2xl border border-yellow/25 bg-yellow-soft/60 px-4 py-3 text-[14px] leading-relaxed"
+    >
+      <div className="flex gap-2.5">
+        <Icon name="alert" size={18} strokeWidth={1.75} className="mt-0.5 shrink-0 text-yellow" />
+        <div className="min-w-0">
+          <FadeIn id={id} text={text} fresh={fresh} />
+          {retryText && (
+            <motion.button
+              type="button"
+              disabled={busy}
+              whileTap={{ scale: 0.97 }}
+              transition={spring.snappy}
+              title="把上一句话原样再发一次"
+              onClick={() => {
+                const { draft } = useChat.getState();
+                void send(retryText);
+                setDraft(draft); // 发送会清空输入框；这里发的不是输入框里的内容，正在写的别丢
+              }}
+              className="mt-2.5 flex h-8 items-center gap-1.5 rounded-chip border border-line-strong bg-surface px-3.5 text-[13px] text-ink-2 transition-colors hover:border-yellow/50 hover:text-ink disabled:opacity-40"
+            >
+              <Icon name="refresh" size={14} strokeWidth={2} />
+              重试
+            </motion.button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
  * 办理过程行（v2 §4.3）：本轮结束后阶段条收成一行，只显示步数与用时。
  * 不做展开：各步只是固定的进度文案，没有可看的细节；要看这一轮做了什么去「查看本轮审计」。
  */
@@ -108,6 +160,7 @@ function ProcessLine({ steps, ms }: { steps: string[]; ms: number }) {
 /**
  * 回复工具行（v2 §4.2）：悬停或键盘聚焦时出现。只有「复制」与「查看本轮审计」——
  * 刻意不做「重新生成」：那等于让模型对同一意图重试，与重试禁令冲突（AGENTS.md §4.7）。
+ * 没答上来的兜底另有「重试」（`FallbackNotice`）：那一轮什么都没提交，也没有被拦截或拒绝。
  */
 function ReplyTools({ text, traceId }: { text: string; traceId: string }) {
   const openReplay = useChat((s) => s.openReplay);
@@ -225,12 +278,21 @@ export function MessageView({ m, current = false }: { m: Msg; current?: boolean 
         {m.process && <ProcessLine steps={m.process.steps} ms={m.process.ms} />}
         {/* 助手正文不套卡片（v2 §4.2）：说话用正文，钱和风险才用卡片 */}
         <div className="text-[15px] leading-[1.75] text-ink">
-          {banner && (
+          {banner && !m.fallback && (
             <div className={`mb-2 inline-flex rounded-md border px-2 py-0.5 text-[11px] font-medium ${banner.tone}`}>
               {banner.label}
             </div>
           )}
-          <FadeIn id={m.id} text={m.text} fresh={m.fresh} />
+          {m.fallback ? (
+            <FallbackNotice
+              id={m.id}
+              text={m.text}
+              fresh={m.fresh}
+              retryText={current ? m.fallback.retryText : null}
+            />
+          ) : (
+            <FadeIn id={m.id} text={m.text} fresh={m.fresh} />
+          )}
           {m.kind === "auth" && (
             <button
               type="button"

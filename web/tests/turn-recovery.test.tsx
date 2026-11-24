@@ -42,6 +42,7 @@ const historyOf = (...replies: string[]) => ({
     options: [],
     plan: null,
     cards: [],
+    fallback: false,
   })),
 });
 
@@ -148,6 +149,8 @@ describe("回复回来时已经换了对话", () => {
       options: [],
       notices: [],
       cards: [],
+      fallback: false,
+      retryable: false,
     });
     await sending;
 
