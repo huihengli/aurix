@@ -20,6 +20,8 @@ export function Composer({ variant = "dock" }: { variant?: "hero" | "dock" }) {
     if (!el) return;
     el.style.height = "0px";
     el.style.height = `${Math.min(el.scrollHeight, maxH)}px`;
+    // scrollHeight 是取整后的值（28.375 → 28），差的零点几像素会冒出滚动条；没到上限就不需要滚
+    el.style.overflowY = el.scrollHeight > maxH ? "auto" : "hidden";
   }, [draft, maxH]);
 
   useEffect(() => {
