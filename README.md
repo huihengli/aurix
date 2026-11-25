@@ -155,13 +155,13 @@ src/
     ingress/       消息规范化、号码抽取、注入 / 反诈检测、角色边界
     refs/          敏感引用（sec_* / ext_*）、解析器、加密 Ref Vault
     provenance/    户名 / 金额 / ID / 日期来源校验，calc 与日均分
-    policy/        分级、日累计、重试禁令、熔断
+    policy/        分级、日累计（含按用户共享的在途扣款）、重试禁令、熔断
     plan/          计划 DSL、表达式解释器、校验器、业务约束
     reserve/       Aurix 本地资金预留账本与缺口监控
     audit/         哈希链审计日志与校验
     bank/          澜台 /api/v1 客户端、42 个工具元数据、幂等键
     graph/         LLM 只读工具循环、计划执行器、路由、会话状态
-    compose/       模板回复、数字溯源与引用渲染
+    compose/       模板回复、数字溯源与引用渲染、服务卡片
     analysis/      账单分析、只读 SQL 沙箱
     memory/        长期记忆
     triggers/      定时 / 事件触发
@@ -171,7 +171,9 @@ src/
     runtime/       FastAPI 应用（聊天页、历史、状态、审计回放）
   aurix_executor/  确认执行器（独立进程，唯一持有 executor_token）
     app.py         /api/exec 客户端与 UI 通道、授权接入页
+    connect.py     一键授权（授权码 + PKCE）的一次性事务
     prechecks.py   P1–P9 预检
+    debit_book.py  执行器自己的当日扣款账（P8 的日累计下限）
     workflow.py    确认流程与 nonce
     approvals.py   放行凭证签发与核销
     audit.py / verify_audit.py  哈希链与校验工具
@@ -179,7 +181,7 @@ tests/             单测、场景回归、红队与幻觉用例、澜台联调
   scenarios/       S6–S8 端到端场景回归（转账、卡片、账单、理财、订阅、联动）
   redteam/         数据驱动的红队 / 幻觉 / 敏感信息用例
   integration/     对本地澜台联调（需 LANTAI_IT=1）
-evals/             大模型实测（78 条用例，确定性评分）与辅助模型评测
+evals/             大模型实测（80 条用例，确定性评分）、适合度评分与辅助模型评测
 web/               React 18 + TypeScript + Vite 前端（两个入口，产物进 static/）
 scripts/           build_web.ps1、run_full_evals.ps1
 docs/              设计与参赛材料（见下方文档地图）
@@ -199,10 +201,13 @@ docs/              设计与参赛材料（见下方文档地图）
 | `docs/确认执行器设计.md` | 执行器：凭据、预检 P1–P9、确认框、nonce、放行凭证、错误处理、审计 |
 | `docs/前端设计.md` | 前端结构与双源隔离、页面清单、确认弹窗、接口缺口、测试验收 |
 | `docs/前端UIUX设计方案.md` | 视觉与交互方案（可信金融工作台：冷静蓝 + 风险语义 + 连续动效） |
+| `docs/前端UIUX优化方案v2.md` | 第二轮布局与组件：会话栏、详情面板、结果卡与服务卡片 |
 | `docs/澜台Agent接口文档.md` | 澜台 `/api/v1`（42 个接口）与 `/api/exec` 的权威说明，**以它为准** |
-| `docs/澜台后端配合需求.md` | 需要澜台实现的接口改动（接入前 Aurix 不调用） |
-| `docs/演示脚本.md` | S10 演示手册：数据复位、授权接入、八幕主线、拨钟速查、彩排记录 |
+| `docs/澜台后端配合需求.md` | 需要澜台实现的接口改动（**澜台已实现、Aurix 已接入**） |
+| `docs/演示脚本.md` | S10 演示手册：数据复位、授权接入、七幕主线、拨钟速查、彩排记录 |
 | `docs/参赛提交技术文档.md` | 参赛提交材料：系统架构、核心算法、安全设计、场景、测试证据与附录 |
+| `docs/模型适合度评分.md` | 候选模型的适合度公式、权重理由、误判复核口径与榜单 |
+| `docs/安全自评.md` | 安全自评：权限分级、四类风险防御、已知风险清单与测试证据 |
 | `docs/赛题解析.md` | 赛题原文与评分点解析 |
 | `docs/md-agent-agent-sharded-knuth.md` | v1 草案，已被取代，仅供参考 |
 | `AGENTS.md` | 开发规范与必须遵守的原则（动手前必读） |
@@ -211,8 +216,9 @@ docs/              设计与参赛材料（见下方文档地图）
 
 | 命令 | 用途 |
 |---|---|
-| `.venv\Scripts\python -m pytest` | 全量本地检查（1,846 个用例；联调用例默认跳过） |
-| `.venv\Scripts\python -m pytest tests/redteam -q` | 红队与幻觉用例（31 条，约 2 秒） |
+| `.venv\Scripts\python -m pytest` | 全量本地检查（2,110 个用例；其中 64 个联调用例默认跳过） |
+| `.venv\Scripts\python tests\secret_scan.py` | 仓库密钥扫描（CI 第一个跑它） |
+| `.venv\Scripts\python -m pytest tests/redteam -q` | 红队与幻觉用例（32 条，约 6 秒） |
 | `.venv\Scripts\python -m ruff check src tests evals` | lint |
 | `.venv\Scripts\python -m ruff format src tests evals` | 格式化 |
 | `.venv\Scripts\python -m mypy` | 类型检查（strict） |
@@ -236,7 +242,7 @@ $env:LANTAI_EXECUTOR_TOKEN="lt_x_…"; $env:LANTAI_GRANT_ID="grt_…"; $env:LANT
 
 `-rs` 会打印跳过原因：缺哪个环境变量、或 `.env` 里没有 Agent 令牌。
 
-**大模型评测**（`evals/`，78 条评测对话，确定性评分，不调用真实模型也能用 `fake` 验证评测本身）：
+**大模型评测**（`evals/`，80 条评测对话，确定性评分，不调用真实模型也能用 `fake` 验证评测本身）：
 
 ```powershell
 # 主评测：candidate 名字对应 .env 的 EVAL_<名>_*；fake 是理想模型，env 用当前 LLM_*
@@ -268,7 +274,7 @@ $env:LANTAI_EXECUTOR_TOKEN="lt_x_…"; $env:LANTAI_GRANT_ID="grt_…"; $env:LANT
 ## 演示
 
 答辩主线只有一条：**用户提需求 → Aurix 规划 → 该快的快、该拦的拦、该验的验 → 结果与审计对得上**。
-八幕主线：数据复位与授权接入 → 绿色与账单分析 → 黄色确认与红色 OTP → 拦截与劝阻 →
+七幕主线：数据复位与授权接入 → 绿色与账单分析 → 黄色确认与红色 OTP → 拦截与劝阻 →
 卡片 / 订阅 / 提额 → 跨场景联动与拨钟 → 审计回放。每幕台词、拨钟与复位步骤见 `docs/演示脚本.md`。
 
 演示前建议跑一遍：`./scripts/build_web.ps1 -Check`、`.venv\Scripts\python -m pytest -q`、
