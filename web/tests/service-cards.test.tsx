@@ -71,6 +71,37 @@ describe("卡片渲染", () => {
     expect(text).toContain("统计不完整");
     expect(container.querySelector("table")?.textContent).toContain("2026-09");
   });
+  it("存钱计划卡：已攒 / 目标、进度、每期与截止日，并写明钱没被转走", () => {
+    const cards: ServiceCard[] = [
+      {
+        type: "savings",
+        account_tail: "1001",
+        account_name: "活期账户",
+        purpose: "买手机",
+        target: "600.00",
+        saved: "200.00",
+        per_amount: "200.00",
+        installments: 3,
+        cadence_days: 1,
+        next_date: "2026-12-02",
+        deadline: "2026-12-04",
+        status: "active",
+      },
+    ];
+    const { container } = render(<ServiceCards cards={cards} />);
+    const text = container.textContent ?? "";
+    expect(text).toContain("买手机");
+    expect(text).toContain("¥200.00");
+    expect(text).toContain("/ 600.00 元");
+    expect(text).toContain("33%");
+    expect(text).toContain("每天 200.00 元");
+    expect(text).toContain("3 期");
+    expect(text).toContain("2026-12-02");
+    expect(text).toContain("2026-12-04 释放");
+    expect(text).toContain("攒钱中");
+    // 边界要写在卡片上：钱一直在账户里，不是银行冻结
+    expect(text).toContain("不是银行冻结");
+  });
 });
 
 type Bill = Extract<ServiceCard, { type: "bill" }>;
