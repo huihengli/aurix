@@ -25,6 +25,7 @@ from aurix_agent.analysis.cache import AnalysisError, TxnCache
 from aurix_agent.analysis.tools import ALL_ACCOUNTS, ANALYSIS_TOOLS, BillAnalyst
 from aurix_agent.audit import AuditEvent, AuditLog
 from aurix_agent.bank import BankClient, BankError, ErrorCode
+from aurix_agent.budget.tools import BUDGET_TOOLS, BudgetToolError, run_budget_tool
 from aurix_agent.compose.cards import TurnCards
 from aurix_agent.compose.scope import Scope, from_tool_args
 from aurix_agent.graph.state import SessionState
@@ -172,6 +173,8 @@ class ToolGateway:
             return self._reserve_list(args)
         if name == "trigger_list":
             return self._trigger_list()
+        if name in BUDGET_TOOLS:
+            return await self._budget(name, args)
         if name in ANALYSIS_TOOLS:
             return await self._analysis(name, args)
         if name in WEALTH_TOOLS:
@@ -239,6 +242,61 @@ class ToolGateway:
         st.trigger_ids_seen.update(str(v["trigger_id"]) for v in data)
         self.audit.append(AuditEvent.TOOL_CALL, {"tool": "trigger_list", "count": len(data)})
         return ToolOutcome("trigger_list", True, wrap("trigger_list", data, []), data)
+
+    async def _budget(self, name: str, args: Mapping[str, Any]) -> ToolOutcome:
+        """攒钱测算：按预算日历推算"某个日子能不能拿出这笔钱"（绿色只读）。
+
+        数据装配与口径在 `budget/`：与 `GET /cash-calendar` 同一份，回复里的数字因此都有出处。
+        账户先按本会话见过的校验，省掉一次无谓的银行往返。
+        """
+        st = self.state
+        account = args.get("account_id")
+        if not isinstance(account, str) or (account not in st.accounts and account != ALL_ACCOUNTS):
+            return self._refuse(
+                name,
+                "ID_UNKNOWN",
+                "account_id 必须是本会话查询结果里的账户（如 list_accounts）",
+            )
+        try:
+            data = await run_budget_tool(
+                name,
+                args,
+                read=self.internal,
+                today=st.clock.now().date(),
+                user_id=st.user_id,
+                triggers=st.triggers,
+                ledger=st.ledger,
+                texts=st.provenance.names.user_texts(),
+                amounts=st.provenance.amounts,
+            )
+        except BudgetToolError as e:
+            self.audit.append(
+                AuditEvent.TOOL_CALL, {"tool": name, "args": dict(args), "error": e.code}
+            )
+            return ToolOutcome(name, False, error_content(name, e.code, str(e)))
+        except BankError as e:
+            self._on_bank_error(name, args, e)
+            self.audit.append(
+                AuditEvent.TOOL_CALL, {"tool": name, "args": dict(args), "error": e.code}
+            )
+            return ToolOutcome(name, False, error_content(name, e.code, e.message, e.details))
+        flagged = scan_data(data)
+        if flagged:
+            st.cb.record(BreakerEvent.INJECTION)
+            self.audit.append(
+                AuditEvent.BREAKER, {"event": "INJECTION", "source": name, "fields": flagged}
+            )
+        clean = ingest_data(data, st.vault, turn=st.turn)
+        self.audit.append(
+            AuditEvent.TOOL_CALL,
+            {"tool": name, "args": dict(args), "target": data["target_date"], "flagged": flagged},
+        )
+        # 期间与账户由返回数据自己声明：回复里"12 月 20 日""这个账户"才核对得到维度
+        scope = from_tool_args(
+            {"account_id": account, "from": data["from"], "to": data["to"]},
+            known_accounts=tuple(st.accounts),
+        )
+        return ToolOutcome(name, True, wrap(name, clean, flagged), clean, flagged, scope)
 
     async def _analysis(self, name: str, args: Mapping[str, Any]) -> ToolOutcome:
         account = args.get("account_id")

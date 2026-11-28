@@ -25,9 +25,11 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
+from aurix_agent.ingress.guard import scan_external
 from aurix_agent.local_change import LocalApproval, LocalChangeError
 from aurix_agent.provenance import add_months
 from aurix_common.clock import Clock
+from aurix_common.redact import redact
 
 MAX_SCHEDULES = 20
 MAX_AA = 10
@@ -36,9 +38,24 @@ AA_MAX_DAYS = 90
 SCHEDULE_MAX_DAYS = 366
 MAX_DAY_OF_MONTH = 28  # 29–31 日不是每个月都有，统一不支持，免得"月底"含糊
 MAX_NOTE_LEN = 30
+MAX_NAME = 30
 SCHEDULE_PREFIX = "sch_"
 AA_PREFIX = "aa_"
 CENT = Decimal("0.01")
+
+
+def safe_name(text: object) -> str:
+    """银行数据里的商户名 / 对方名称放进提醒与预算日历之前：含疑似指令的整段隐藏，号码打码，限长。
+
+    放在这里而不是调度引擎里：日历的装配（`budget/snapshot.py`）也要用，而引擎是有状态的调度器。
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return "未知对象"
+    if scan_external(raw).injected:
+        return "（名称含可疑文字，已隐藏）"
+    clean = redact(raw)
+    return clean if len(clean) <= MAX_NAME else clean[: MAX_NAME - 1] + "…"
 
 
 def calendar_reminder_source(text: str, day: object) -> str | None:

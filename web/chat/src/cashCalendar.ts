@@ -12,7 +12,8 @@ export type Income = {
 export type Reservation = { id: string; account: string; name: string; amount: string; until: string | null };
 export type CashCalendarData = {
   today: string;
-  accounts: { id: string; name: string; available: string }[];
+  /** pending：无 fund_from 的未终态扣款（已 prepare、等用户在确认框里处理）：占用可支配但不进余额 */
+  accounts: { id: string; name: string; available: string; pending?: string }[];
   bills: Bill[];
   /** 预计入账。缺省当空数组：老快照与示例数据没有这一项 */
   incomes?: Income[];
@@ -33,9 +34,17 @@ export function cents(value: string): number {
   return Number.isSafeInteger(total) ? total * (match[1] ? -1 : 1) : NaN;
 }
 
+/** 可以缺省的金额（老快照没有 `pending` 这类字段）：缺了或读不懂都当 0。 */
+function centsOrZero(value: string | undefined): number {
+  const total = cents(value ?? "0");
+  return Number.isFinite(total) ? total : 0;
+}
+
 export function forecast(data: CashCalendarData, account: string) {
   const opening = data.accounts.find((item) => item.id === account);
   let balance = opening ? cents(opening.available) : NaN;
+  // 未终态扣款：钱还没出去（余额里不减），但这笔钱已经不能再去花（可支配里要减，§17.3）
+  const pending = opening ? centsOrZero(opening.pending) : 0;
   const accountBills = data.bills.filter((bill) => bill.account === account);
   const accountIncomes = (data.incomes ?? []).filter((income) => income.account === account);
   const accountReservations = (data.reservations ?? []).filter((entry) => entry.account === account);
@@ -65,12 +74,12 @@ export function forecast(data: CashCalendarData, account: string) {
     return {
       date, bills: [...bills, ...unmappedBills], outgoing, scheduledOut, reservations, released, releasedAmount,
       incomes: [...incomes, ...unmappedIncomes], incomeTotal,
-      reserved, beforeBills, balance,
-      // 安全口径：可支配不含预计收入（没到账的钱不能当成能花的）
-      spendable: balance - reserved,
+      reserved, pending, beforeBills, balance,
+      // 安全口径：可支配不含预计收入（没到账的钱不能当成能花的），也不含已 prepare、等确认的扣款
+      spendable: balance - reserved - pending,
       // 展示口径：含预计收入，界面上必须与上面分开标注
       balanceWithIncome: balance + incomeTotal,
-      spendableWithIncome: balance + incomeTotal - reserved,
+      spendableWithIncome: balance + incomeTotal - reserved - pending,
       // 日历格子只显示当天净额：预计入账与预计支出、预留到期释放一样计一个方向
       // （收入为正、支出为负），格子按净额方向整格变色。注意它只是当天的"gross 变动"，
       // 不是可用余额：没到账的收入不进 balance / spendable。

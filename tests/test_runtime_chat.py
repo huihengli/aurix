@@ -137,6 +137,8 @@ async def test_chat_endpoint_end_to_end(tmp_path: Path) -> None:
             assert any(
                 a["id"] == "acc_001" and a["available"] == "50800" for a in snapshot["accounts"]
             )
+            # 未终态扣款占用可支配：没有正在确认的扣款时是 0，字段本身必须给出（前端据此减可支配）
+            assert all(a["pending"] == "0" for a in snapshot["accounts"])
             monthly = next(bill for bill in snapshot["bills"] if bill["id"] == "apy_001")
             assert monthly["date"] == add_months(old_date, 1).isoformat()
             assert monthly["projected"] is True

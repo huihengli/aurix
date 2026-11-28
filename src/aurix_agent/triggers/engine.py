@@ -37,15 +37,13 @@ from aurix_agent.analysis.subscriptions import (
 from aurix_agent.audit import AuditEvent, AuditLog
 from aurix_agent.bank import BankClient, BankError
 from aurix_agent.bank.labels import account_kind_name
-from aurix_agent.ingress.guard import scan_external
 from aurix_agent.memory import MemoryStore
 from aurix_agent.reserve import ReservationLedger
 from aurix_agent.reserve.ledger import ReservationStatus
 from aurix_agent.reserve.monitor import ShortfallMonitor, mandate_gap
-from aurix_agent.triggers.store import Notice, Schedule, TriggerStore, money
+from aurix_agent.triggers.store import Notice, Schedule, TriggerStore, money, safe_name
 from aurix_agent.wealth.facts import risk_level
 from aurix_common.clock import Clock
-from aurix_common.redact import redact
 
 log = logging.getLogger(__name__)
 
@@ -55,7 +53,6 @@ RENEWAL_DAYS = 3  # 代扣日前 3 天内提醒
 BIRTHDAY_SOON_DAYS = 2  # 生日前两天提醒订花、订蛋糕
 BIRTHDAY_EARLY_DAYS = 7  # 生日在月初时，至少提前一周提醒预留
 MAX_EVENT_PAGES = 20
-MAX_NAME = 30
 CURSOR_KEY = "event_cursor"
 DAILY_KEY = "daily_scan"
 FREEZE_OPTION = "冻结卡片"
@@ -72,17 +69,6 @@ def _md(d: date) -> str:
 def _tail(text: object) -> str | None:
     digits = "".join(c for c in str(text or "") if c.isdigit())
     return digits[-4:] if len(digits) >= 4 else None
-
-
-def safe_name(text: object) -> str:
-    """银行数据里的商户名 / 对方名称放进提醒之前：含疑似指令的整段隐藏，号码打码，限长。"""
-    raw = str(text or "").strip()
-    if not raw:
-        return "未知对象"
-    if scan_external(raw).injected:
-        return "（名称含可疑文字，已隐藏）"
-    clean = redact(raw)
-    return clean if len(clean) <= MAX_NAME else clean[: MAX_NAME - 1] + "…"
 
 
 def _decimal(value: Any) -> Decimal | None:
