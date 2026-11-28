@@ -1,4 +1,4 @@
-# Aurix 前端 UI/UX 优化方案 v2
+﻿# Aurix 前端 UI/UX 优化方案 v2
 
 > 在 `docs/前端UIUX设计方案.md`（v1，第一轮已落地）基础上的第二轮视觉与布局优化。
 > 参考 Claude、支付宝、通义千问三类产品的设计理念。**本轮不调整动画**：现有动效令牌（`web/shared/motion.ts`、`tokens.css` 里的 keyframes）原样保留，只改布局、层级、色彩、字体、组件形态。
@@ -117,6 +117,7 @@ v2 的方向一句话：**对话归 Claude 的克制，资金归支付宝的确�
 | 理财 | ◔ | `trending-up` |
 | 卡片管理 | ▭ | `credit-card` |
 | 订阅代扣 | ↻ | `repeat` |
+| 攒钱测算 | ⌛ | `calendar` |
 | 跨场景联动 | ✦ | `workflow` |
 | 任务岛 等确认 / 熔断 / 进行中 | ! × … | `shield-alert` / `octagon-x` / `loader`（静态） |
 | 安全提示 | — | `shield-check` |
