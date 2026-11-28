@@ -10,7 +10,11 @@
   - `risk_profile` → 用户在澜台完成风险测评后提醒一次（测评只能由用户本人提交，S8）。
 - **调度**（按银行日期）：续费提醒（代扣日前 3 天，附代扣预测）、定时转账 / 普通提醒到点、
   生日联动（生日所在月提醒预留、生日前两天提醒订花订蛋糕并带上预留余额）、预留到期释放通知、
-  AA 跟踪到期、每天一次的预留缺口检查。
+  AA 跟踪到期、自动存钱计划的逐期占用与到期释放（`_savings_due`）、每天一次的预留缺口检查。
+
+自动存钱（`docs/自动存钱设计.md` §8）与定时转账的区别：它动的是 **Aurix 本地账本里的占用**，
+不是银行写操作，所以能按用户创建时确认过的日程自动推进；到截止日占用释放，真正把钱转出去
+仍要用户点确认框。
 
 **到点只提醒，不办理**（§10.3）：这里只调用只读接口，没有 prepare、没有确认框；用户回应提醒后
 走正常的计划流程（校验、分级、确认框）。所有文案是模板，数字来自澜台数据或本地存储里用户确认过的
@@ -41,6 +45,8 @@ from aurix_agent.memory import MemoryStore
 from aurix_agent.reserve import ReservationLedger
 from aurix_agent.reserve.ledger import ReservationStatus
 from aurix_agent.reserve.monitor import ShortfallMonitor, mandate_gap
+from aurix_agent.savings import SavingsStore
+from aurix_agent.savings.model import PlanStatus, SavingsPlan
 from aurix_agent.triggers.store import Notice, Schedule, TriggerStore, money, safe_name
 from aurix_agent.wealth.facts import risk_level
 from aurix_common.clock import Clock
@@ -56,6 +62,7 @@ MAX_EVENT_PAGES = 20
 CURSOR_KEY = "event_cursor"
 DAILY_KEY = "daily_scan"
 FREEZE_OPTION = "冻结卡片"
+SAVINGS_CATCH_UP = 3  # 离线多日后一次最多补几期（`docs/自动存钱设计.md` §3.3）
 
 
 def _day_word(days: int) -> str:
@@ -106,6 +113,7 @@ class TriggerEngine:
         audit: AuditLog,
         deliver: Deliver | None = None,
         clock_sync: Callable[[], Awaitable[Any]] | None = None,
+        savings: SavingsStore | None = None,
     ) -> None:
         self.user_id = user_id
         self.bank = bank
@@ -115,7 +123,8 @@ class TriggerEngine:
         self.ledger = ledger
         self.audit = audit
         self.deliver = deliver
-        self.monitor = ShortfallMonitor(ledger, triggers, user_id)
+        self.savings = savings
+        self.monitor = ShortfallMonitor(ledger, triggers, user_id, savings)
         self._clock_sync = clock_sync
         self._accounts: dict[str, dict[str, Any]] = {}
         self._payees: dict[str, dict[str, Any]] | None = None
@@ -297,6 +306,7 @@ class TriggerEngine:
         today = self.clock.now().date()
         self._expired_reservations(out)
         self._expired_aa(out, today)
+        await self._savings_due(out, today)
         for s in self.triggers.due_schedules(self.user_id, today):
             await self._schedule_due(out, s, today)
         self._birthdays(out, today)
@@ -327,6 +337,114 @@ class TriggerEngine:
                 + (f"，{unpaid} 还没有转来。" if unpaid else "。")
             )
             self._emit(out, Notice(f"aa_expired:{a.id}", "aa_expired", text))
+
+    # ---- 自动存钱（`docs/自动存钱设计.md` §8）----
+
+    async def _savings_due(self, out: list[Notice], today: date) -> None:
+        """逐期占用 / 顺延 / 攒满 / 到期释放：只动本地账本，不调任何银行写接口。
+
+        每期占用是用户创建计划时确认过的日程（确认框里写着每期金额与期数），与预留"创建时同意
+        到期日、到点自动释放"同一性质；`at_risk` 的计划不再自动推进，等用户决定。
+        """
+        store = self.savings
+        if store is None:
+            return
+        for plan in store.release_due(today):
+            self._emit(out, self._savings_release(plan))
+        for plan in store.find(user_id=self.user_id):
+            if not store.verify(plan):
+                store.mark_at_risk(plan.id)
+                self.audit.append(
+                    AuditEvent.SAVINGS, {"plan": plan.id, "paused": "approved_hash_mismatch"}
+                )
+                self._emit(
+                    out,
+                    Notice(
+                        f"savings_paused:{plan.id}",
+                        "savings_paused",
+                        f"⚠️ 存钱计划「{plan.purpose}」的设置与你在确认框里同意的不一致，"
+                        "我已暂停自动存钱。要恢复请重新设置一个计划。",
+                    ),
+                )
+                continue
+            await self._savings_progress(out, plan, today)
+
+    async def _savings_progress(self, out: list[Notice], plan: SavingsPlan, today: date) -> None:
+        store = self.savings
+        if store is None:  # 调用方已检查，这里只是给类型收窄
+            return
+        if store.due_installments(plan.id, today):
+            bal = await self.read_bank("get_balance", {"account_id": plan.account_id})
+            available = _decimal(bal.get("available"))
+            if available is not None:
+                occupied = store.occupied_total(plan.account_id, today)
+                capacity = self.ledger.aurix_available(plan.account_id, available, occupied)
+                held, left = store.hold(plan.id, today, capacity, limit=SAVINGS_CATCH_UP)
+                if held:
+                    self.audit.append(
+                        AuditEvent.SAVINGS,
+                        {
+                            "plan": plan.id,
+                            "held": [i.seq for i in held],
+                            "amount": money(sum((i.amount for i in held), Decimal("0.00"))),
+                        },
+                    )
+                deferred, missed = store.defer_unaffordable(plan.id, today, affordable=left)
+                if deferred:
+                    self.audit.append(
+                        AuditEvent.SAVINGS,
+                        {
+                            "plan": plan.id,
+                            "deferred": {str(i.seq): i.due_date.isoformat() for i in deferred},
+                        },
+                    )
+                if missed:
+                    store.mark_at_risk(plan.id)
+                    short = sum((i.amount for i in missed), Decimal("0.00"))
+                    self.audit.append(
+                        AuditEvent.SAVINGS,
+                        {"plan": plan.id, "missed": [i.seq for i in missed]},
+                    )
+                    self._emit(
+                        out,
+                        Notice(
+                            f"savings_at_risk:{plan.id}:{missed[-1].seq}",
+                            "savings_at_risk",
+                            f"⚠️ 存钱计划「{plan.purpose}」有 {len(missed)} 期没存上"
+                            f"（要 {money(short)} 元，可用余额不够，后面的日子也排不下）。"
+                            "你可以：1) 等余额恢复后我接着补 2) 把目标或期限调整一下"
+                            " 3) 停用这个计划。停用后剩下的额度会回到可用余额。",
+                        ),
+                    )
+                    return
+        done = store.complete_if_done(plan.id)
+        if done is not None:
+            self.audit.append(
+                AuditEvent.SAVINGS, {"plan": done.id, "status": PlanStatus.COMPLETED.value}
+            )
+            self._emit(
+                out,
+                Notice(
+                    f"savings_done:{done.id}",
+                    "savings_done",
+                    f"🎉 存钱计划「{done.purpose}」已攒满 {money(done.target)} 元，"
+                    f"{done.deadline} 当天会释放回可用余额。",
+                ),
+            )
+
+    @staticmethod
+    def _savings_release(plan: SavingsPlan) -> Notice:
+        if plan.status is PlanStatus.COMPLETED:
+            text = (
+                f"⌛ 存钱计划「{plan.purpose}」已到 {plan.deadline}，攒满的 {money(plan.saved)} 元"
+                "占用已释放，回到可用余额。要转到你的储蓄账户吗？转账需要你在确认框里确认。"
+            )
+        else:
+            text = (
+                f"⌛ 存钱计划「{plan.purpose}」到 {plan.deadline} 只攒到 {money(plan.saved)} 元"
+                f"（目标 {money(plan.target)}），没有攒满，占用已释放。"
+            )
+        return Notice(f"savings_released:{plan.id}", "savings_released", text)
 
     async def _schedule_due(self, out: list[Notice], s: Schedule, today: date) -> None:
         if s.kind == "income":
@@ -418,14 +536,21 @@ class TriggerEngine:
                 bal = await self.read_bank("get_balance", {"account_id": account})
                 available = _decimal(bal.get("available"))
                 gap = (
-                    mandate_gap(self.ledger, account, available, amount)
+                    mandate_gap(
+                        self.ledger,
+                        account,
+                        available,
+                        amount,
+                        savings=self.savings,
+                        today=today,
+                    )
                     if available is not None
                     else Decimal("0")
                 )
                 if gap > 0:
                     text += (
-                        f"扣款后可用余额会低于你在 Aurix 的预留，这笔代扣可能会用到预留的钱"
-                        f"（约 {money(gap)} 元）。"
+                        f"扣款后可用余额会低于你在 Aurix 的预留与自动存钱合计，这笔代扣可能会用到"
+                        f"预留的钱（约 {money(gap)} 元）。"
                     )
             key = f"renewal:{m.get('id')}:{d.isoformat()}"
             self._emit(out, Notice(key, "renewal", text))

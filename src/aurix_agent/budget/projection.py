@@ -6,9 +6,11 @@
 
 两套口径是刻意的，不能混用：
 
-- **安全口径**（`spendable`）= 银行余额 − 仍有预留的剩余占用 − 无 `fund_from` 的未终态扣款
-  （与 `ReservationLedger.aurix_available` 同一口径，`docs/Agent详细设计.md` §17.3）。没到账的
-  固定收入**不算**——§10.7：没到账的钱不能当成已经有的钱；
+- **安全口径**（`spendable`）= 银行余额 − 仍有预留的剩余占用 − 自动存钱计划的期次占用
+  − 无 `fund_from` 的未终态扣款（与 `ReservationLedger.aurix_available` 同一口径，
+  `docs/Agent详细设计.md` §17.3、`docs/自动存钱设计.md` §3.2）。没到账的固定收入**不算**——
+  §10.7：没到账的钱不能当成已经有的钱。存钱的期次不改变银行余额（钱还在账户里），只减可支配；
+  它也不进 `net`（不是花掉，是自己的钱挪进信封）；
 - **含预计收入口径**：只用于告诉用户"如果工资按时到账就够"，不能当成可花的钱。有两个粒度——
   `Day.spendable_with_income` 是**当天**那笔预计入账（页面展示口径），
   `Goal.available_on_target_with_income` 是**累计到目标日**的所有预计入账（判定口径）：
@@ -61,13 +63,19 @@ class Flow:
 
 @dataclass(frozen=True)
 class Held:
-    """一笔仍有剩余的资金预留（`ReservationLedger` 的只读快照）。"""
+    """一笔仍占着可支配的额度：一笔资金预留，或自动存钱计划的一期。
+
+    `since` 是开始占用那天（自动存钱的期次用；预留为 `None` 表示一直都在占用）。
+    `until` 是到期释放日：当天释放，之前一直占用可支配。期次因此天然不重复计——
+    每期只在自己那一段 `[since, until)` 里占用。
+    """
 
     id: str
     account_id: str
     name: str
-    amount: Decimal  # remaining
+    amount: Decimal  # remaining / 该期金额
     until: date | None  # 到期释放日：当天释放，之前一直占用可支配
+    since: date | None = None  # 开始占用那天（自动存钱期次用）
 
 
 @dataclass(frozen=True)
@@ -103,7 +111,9 @@ class Day:
     scheduled_out: Decimal = ZERO  # 含账户未知的支出：只用于当天的"净额"
     income: Decimal = ZERO  # 当天预计入账（本账户）：只有展示口径用它
     released: Decimal = ZERO  # 当天到期释放的预留
-    reserved: Decimal = ZERO  # 当天仍有预留占用（remaining 之和）
+    reserved: Decimal = ZERO  # 当天仍占着的额度（有效预留 + 自动存钱期次）
+    # 当天刚开始占用的自动存钱期次（自己的钱挪进信封，不是花掉：不进 net）
+    savings: Decimal = ZERO
     pending: Decimal = ZERO  # 未终态扣款占用
     balance: Decimal = ZERO  # 当天日末银行余额（不含预计入账）
     spendable: Decimal = ZERO  # 安全口径：余额 − 预留占用 − 未终态扣款
@@ -172,9 +182,16 @@ def project(snapshot: Snapshot, account_id: str, until: date) -> tuple[Day, ...]
         # 账户未知的支出只进"当天净额"，不进本账户的余额：否则会把别的账户的钱算进来
         scheduled_out = outgoing + _sum(unmapped_outflows)
         income = _sum(inflows)
-        active = tuple(h for h in holds if h.until is None or h.until > day)
+        active = tuple(
+            h
+            for h in holds
+            if (h.until is None or h.until > day) and (h.since is None or h.since <= day)
+        )
         released = tuple(h for h in holds if h.until == day)
         released_amount = _sum_holds(released)
+        # 自动存钱：当天刚开始占用的期次。它是自己的钱挪进信封，不进 net（不是花掉），
+        # 只从可支配里扣（已经算在 `active` 里）
+        savings = _sum_holds(tuple(h for h in active if h.since == day))
         balance -= outgoing
         spendable = balance - _sum_holds(active) - pending
         out.append(
@@ -191,6 +208,7 @@ def project(snapshot: Snapshot, account_id: str, until: date) -> tuple[Day, ...]
                 income=income,
                 released=released_amount,
                 reserved=_sum_holds(active),
+                savings=savings,
                 pending=pending,
                 balance=balance,
                 spendable=spendable,

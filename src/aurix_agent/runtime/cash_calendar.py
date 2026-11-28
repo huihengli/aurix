@@ -5,18 +5,24 @@
 
 `bills`（预计支出）与 `incomes`（预计入账）是两类东西：后者只作展示口径，不进 `spendable`
 （`docs/前端设计.md` 预算日历）。
+
+自动存钱（`docs/自动存钱设计.md` §7）单列：`savingsPlans` 是计划摘要、`savings` 是窗口内的期次。
+它**不进 `bills`**（那不是花钱，是自己的钱挪进信封），只从可支配里扣——口径在 `Snapshot.holds`
+里，所以日期格的当天净额不受影响。
 """
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from typing import Any
 
 from aurix_agent.budget.projection import ZERO, Flow
 from aurix_agent.budget.snapshot import load_snapshot
+from aurix_agent.savings.model import OCCUPYING, InstallmentStatus, SavingsPlan
 from aurix_agent.triggers.engine import TriggerEngine
+from aurix_agent.triggers.store import safe_name
 
 WINDOW_DAYS = 30
 
@@ -30,6 +36,7 @@ async def cash_calendar(engine: TriggerEngine) -> dict[str, Any]:
         user_id=engine.user_id,
         triggers=engine.triggers,
         ledger=engine.ledger,
+        savings=engine.savings,
     )
     end = today + timedelta(days=WINDOW_DAYS)
     window = [flow for flow in snapshot.flows if today <= flow.date < end]
@@ -42,6 +49,15 @@ async def cash_calendar(engine: TriggerEngine) -> dict[str, Any]:
         ]
         bill["reminderKey"] = reminder_key
         bill["reminderSet"] = f"calendar:{reminder_key}" in reminder_sources
+    plans = (
+        [
+            plan
+            for plan in engine.savings.find(user_id=engine.user_id, states=tuple(OCCUPYING))
+            if plan.deadline > today
+        ]
+        if engine.savings is not None
+        else []
+    )
     return {
         "today": today.isoformat(),
         "accounts": [
@@ -66,11 +82,47 @@ async def cash_calendar(engine: TriggerEngine) -> dict[str, Any]:
                 "until": hold.until.isoformat() if hold.until else None,
             }
             for hold in snapshot.holds
+            # 自动存钱的期次由下面单列（`savingsPlans` / `savings`），不混进预留清单
+            if hold.since is None
+        ],
+        "savingsPlans": [_saving_plan(plan) for plan in plans],
+        "savings": [
+            _saving_item(plan, item.due_date, item.amount, item.status.value)
+            for plan in plans
+            for item in plan.installments
+            if item.status is not InstallmentStatus.MISSED and today <= item.due_date < end
         ],
         "mandateSummary": {
             "received": snapshot.mandate_received,
             "unusable": snapshot.mandate_unusable,
         },
+    }
+
+
+def _saving_plan(plan: SavingsPlan) -> dict[str, Any]:
+    return {
+        "id": plan.id,
+        "account": plan.account_id,
+        "purpose": safe_name(plan.purpose),
+        "target": _amount_text(plan.target, fixed=True),
+        "saved": _amount_text(plan.saved, fixed=True),
+        "perAmount": _amount_text(plan.per_amount, fixed=True),
+        "cadenceDays": plan.cadence_days,
+        "installments": plan.count,
+        "nextDate": plan.next_due_date.isoformat() if plan.next_due_date else None,
+        "deadline": plan.deadline.isoformat(),
+        "status": plan.status.value,
+        "progress": round(plan.progress, 4),
+    }
+
+
+def _saving_item(plan: SavingsPlan, day: date, amount: Decimal, status: str) -> dict[str, Any]:
+    return {
+        "planId": plan.id,
+        "account": plan.account_id,
+        "date": day.isoformat(),
+        "amount": _amount_text(amount, fixed=True),
+        "status": status,
     }
 
 

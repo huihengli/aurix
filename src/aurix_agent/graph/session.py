@@ -94,6 +94,7 @@ from aurix_agent.policy.user_guard import TicketKind, UserGuardStore
 from aurix_agent.provenance import ProvenanceContext, extract_amounts
 from aurix_agent.refs import RefResolutionError, RefSource, RefVault, render_text, resolve_tool_args
 from aurix_agent.reserve import ReservationLedger
+from aurix_agent.savings import SavingsStore
 from aurix_agent.screen import (
     FraudLabel,
     InjectionLabel,
@@ -180,6 +181,7 @@ class Session:
         screener: Screener | None = None,
         memory: MemoryStore | None = None,
         triggers: TriggerStore | None = None,
+        savings: SavingsStore | None = None,
         on_auth_invalid: Callable[[str], None] | None = None,
         inflight: InflightDebits | None = None,
     ) -> None:
@@ -194,6 +196,7 @@ class Session:
             ledger=ledger,
             memory=memory,
             triggers=triggers,
+            savings=savings,
             inflight=inflight,
         )
         if inflight is not None:
@@ -1247,7 +1250,15 @@ class Session:
 
     def aurix_available(self, account_id: str) -> Decimal | None:
         bank = self.state.balances.get(account_id)
-        return None if bank is None else self.state.ledger.aurix_available(account_id, bank)
+        if bank is None:
+            return None
+        savings = self.state.savings
+        occupied = (
+            savings.occupied_total(account_id, self.state.clock.now().date())
+            if savings is not None
+            else Decimal("0.00")
+        )
+        return self.state.ledger.aurix_available(account_id, bank, occupied)
 
 
 def _anchor_line(anchor: Mapping[str, Any]) -> str:

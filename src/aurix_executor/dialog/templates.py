@@ -254,6 +254,9 @@ AGENT_ACTION_TOOLS: Mapping[str, str] = {
     "income_create": "设置每月固定收入",
     "aa_track": "跟踪 AA 收款",
     "trigger_cancel": "取消提醒、AA 跟踪或固定收入",
+    # 自动存钱：只在 Aurix 账本里占用额度，不动银行（`docs/自动存钱设计.md` §9）
+    "savings_create": "设置自动存钱",
+    "savings_cancel": "停用自动存钱",
 }
 
 PLAN_STEP_TOOLS: Mapping[str, str] = {
@@ -302,9 +305,17 @@ PARAM_LABELS: Mapping[str, str] = {
     "income_name": "收入名称",
     "income_schedule": "每月入账日",
     "income_account": "入账账户",
+    # 自动存钱
+    "saving_purpose": "存钱用途",
+    "saving_account": "付款账户",
+    "saving_target": "目标金额",
+    "saving_deadline": "要攒到的日子",
+    "saving_plan": "分期安排",
 }
 
-PARAM_MONEY = frozenset({"amount", "single_limit", "daily_limit", "available_after"})
+PARAM_MONEY = frozenset(
+    {"amount", "single_limit", "daily_limit", "available_after", "saving_target"}
+)
 
 MEMORY_LABELS: Mapping[str, str] = {
     "relation": "关系",
@@ -330,6 +341,14 @@ INCOME_NOTICE = (
     "固定收入只作为预算日历里的预计入账，不会进入可用余额、资金预留或扣款判断；"
     "到点我也不会自动办理任何操作，是否到账请以流水为准。"
 )
+# 自动存钱的固定说明（`docs/自动存钱设计.md` §2、§9）：钱不离开账户，只是被账本占住
+SAVINGS_CREATE_NOTICE = (
+    "这笔钱不会从你的账户转走，我只在 Aurix 里把它占用起来、不再算作可用余额；"
+    "刷卡、自动代扣不经过我，仍可能用到它，余额不够时我会提醒你。"
+    "某天额度不够时这一期会顺延到余额够的日子（金额不变），到截止日还攒不满我会提前告诉你。"
+    "中途可以随时停用。"
+)
+SAVINGS_CANCEL_NOTICE = "停用后剩余占用的额度会立即释放，回到可用余额；已经攒下的钱仍在你的账户里。"
 
 _LONG_DIGITS = re.compile(r"\d{9,}")
 MAX_VALUE_LEN = 100
@@ -351,6 +370,13 @@ STRUCTURED_FORMATS: Mapping[str, re.Pattern[str]] = {
     "schedule": re.compile(r"^(每月 \d{1,2} 日|\d{4}-\d{2}-\d{2})$"),
     "income_schedule": re.compile(r"^每月 \d{1,2} 日$"),
     "income_account": re.compile(_MASKED),
+    # 自动存钱：每期金额、期数、起存日由代码算好，格式必须对得上（这是确认框里的"日程"）
+    "saving_account": re.compile(_MASKED),
+    "saving_target": re.compile(_MONEY_TEXT),
+    "saving_deadline": re.compile(r"^\d{4}-\d{2}-\d{2}$"),
+    "saving_plan": re.compile(
+        r"^\d{4}-\d{2}-\d{2} 起每(?:天| \d{1,2} 天) \d{1,12}\.\d{2} 元，共 \d{1,3} 期$"
+    ),
     "birthday": re.compile(r"^(\d{4}-)?\d{2}-\d{2}$"),
     "holding": re.compile(r"^[a-z]{1,5}_[A-Za-z0-9]{1,40}$"),
     "mandate": re.compile(r"^[a-z]{1,5}_[A-Za-z0-9]{1,40}$"),

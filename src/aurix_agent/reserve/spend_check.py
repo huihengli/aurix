@@ -7,6 +7,9 @@
 | 有 `fund_from`，预留有效、同一账户、金额 ≤ remaining | 通过 |
 | 有 `fund_from`，预留不存在 / 已关闭 / 账户不符 / 超过 remaining | 拒绝 |
 
+"Aurix 可用"里除了预留还有自动存钱计划的占用（`savings.SavingsStore`）：存的也是在账本里被占住的
+额度，扣款时同样不能动用（`docs/自动存钱设计.md` §3.2）。
+
 同一批里的多笔按账户（无 fund_from）、按预留（有 fund_from）合计后再比较，计划内两笔
 合起来超额同样被拒。计划校验时做一次，计划执行器在**每个节点 prepare 之前**按最新余额再做一次。
 """
@@ -16,9 +19,11 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 
 from aurix_agent.reserve.ledger import ReservationLedger
+from aurix_agent.savings.store import SavingsStore
 
 ZERO = Decimal("0.00")
 
@@ -43,6 +48,9 @@ def check_spends(
     ledger: ReservationLedger,
     requests: Sequence[SpendRequest],
     bank_available: Mapping[str, Decimal],
+    *,
+    savings: SavingsStore | None = None,
+    today: date | None = None,
 ) -> list[SpendIssue]:
     issues: list[SpendIssue] = []
     by_account: dict[str, list[SpendRequest]] = defaultdict(list)
@@ -63,7 +71,10 @@ def check_spends(
                 for r in reqs
             )
             continue
-        available = ledger.aurix_available(account_id, bank)
+        occupied = (
+            savings.occupied_total(account_id, today) if savings is not None and today else ZERO
+        )
+        available = ledger.aurix_available(account_id, bank, occupied)
         need = sum((r.amount for r in reqs), ZERO)
         if need > available:
             shortfall = need - available
@@ -73,6 +84,8 @@ def check_spends(
                 if held
                 else ""
             )
+            if occupied > ZERO:
+                note += f"；自动存钱占用 {occupied:.2f} 元"
             msg = f"金额超过 Aurix 可用余额，差 {shortfall:.2f} 元{note}"
             issues.extend(
                 SpendIssue(r.key, "AURIX_AVAILABLE_EXCEEDED", msg, shortfall) for r in reqs

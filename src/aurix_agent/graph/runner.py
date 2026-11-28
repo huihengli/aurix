@@ -69,6 +69,7 @@ from aurix_agent.plan.validator import NodeDecision, recheck_node
 from aurix_agent.policy import (
     DEBIT_TOOLS,
     MEMORY_TOOLS,
+    SAVINGS_WRITE_TOOLS,
     TRIGGER_WRITE_TOOLS,
     BreakerEvent,
     IntentFingerprint,
@@ -79,6 +80,7 @@ from aurix_agent.policy import (
     tool_meta,
 )
 from aurix_agent.reserve import LedgerApproval, LedgerError, change_hash, create_payload
+from aurix_agent.savings import SavingsError, cancel_change, savings_change
 from aurix_agent.triggers import trigger_change
 from aurix_agent.triggers.store import calendar_reminder_source, money, schedule_text
 
@@ -870,9 +872,24 @@ class PlanExecutor:
         args = nr.bank_args
         ledger_payload: dict[str, Any] | None = None
         local_payload: dict[str, Any] | None = None
+        savings_payload: dict[str, Any] | None = None
         if node.tool in TRIGGER_WRITE_TOOLS:
             local_payload = trigger_change(node.tool, dict(args))
             payload: Any = confirm_payload(node.tool, local_payload)
+        elif node.tool in SAVINGS_WRITE_TOOLS:
+            try:
+                savings_payload = (
+                    savings_change(dict(args), self.state.clock.now().date())
+                    if node.tool == "savings_create"
+                    else cancel_change(str(args["plan_id"]))
+                )
+            except (KeyError, ValueError):
+                self._fail(nr, "SAVINGS_INVALID", "存钱计划参数不完整")
+                return
+            except SavingsError as e:
+                self._fail(nr, e.code, str(e))
+                return
+            payload = confirm_payload(node.tool, savings_payload)
         elif node.tool == "reserve_create":
             until = args.get("until")
             ledger_payload = create_payload(
@@ -940,6 +957,9 @@ class PlanExecutor:
             return
         if local_payload is not None:
             await self._trigger_write(run, node, nr, local_payload)
+            return
+        if savings_payload is not None:
+            await self._savings_write(run, node, nr, savings_payload)
             return
         try:
             result = await self.bank.call(node.tool, args)
@@ -1100,6 +1120,47 @@ class PlanExecutor:
         nr.status = NodeStatus.DONE
         self.audit.append(AuditEvent.TRIGGER, {"node": nr.key, "op": node.tool, "trigger": view})
 
+    async def _savings_write(
+        self, run: PlanRun, node: PlanNode, nr: NodeRun, change: dict[str, Any]
+    ) -> None:
+        """凭证已核销：自动存钱计划的创建与停用（绑定同一份日程）。
+
+        分摊结果在 `change` 里，账本会按同一套算法重算一遍再核销哈希——模型改不了每期金额。
+        """
+        st = self.state
+        if st.savings is None:
+            self._fail(nr, "SAVINGS_UNAVAILABLE", "存钱计划暂不可用")
+            return
+        approval = LocalApproval(
+            node.tool, run.plan_id, nr.exec_node_id, local_hash(node.tool, change)
+        )
+        try:
+            if node.tool == "savings_create":
+                account = str(change["account_id"])
+                bank = st.balances.get(account)
+                if bank is None:
+                    self._fail(nr, "BALANCE_UNKNOWN", "需要先查询付款账户的余额（get_balance）")
+                    return
+                plan = st.savings.create(
+                    approval=approval,
+                    user_id=st.user_id,
+                    payload=change,
+                    bank_available=bank,
+                    created_from=f"{run.plan_id}/turn={run.turn}",
+                )
+            else:
+                plan = st.savings.cancel(approval=approval, plan_id=str(change["plan_id"]))
+        except LocalChangeError as e:
+            self._fail(nr, e.code, str(e))
+            return
+        st.savings_ids_seen.add(plan.id)
+        nr.result = plan.view()
+        nr.changed = True
+        nr.status = NodeStatus.DONE
+        self.audit.append(
+            AuditEvent.SAVINGS, {"node": nr.key, "op": node.tool, "plan": plan.view()}
+        )
+
     def _local_display(self, tool: str, args: Mapping[str, Any]) -> dict[str, str]:
         """记忆、提醒、AA 节点在结果模板里的说法（只用校验过的参数与本地存储里用户说过的话）。"""
         out: dict[str, str] = {}
@@ -1122,6 +1183,15 @@ class PlanExecutor:
             # 固定收入只进预算日历：结果句里不写"到账"，只说记进了日历（防幻觉，§4.6）
             out["schedule"] = f"每月 {int(args['day_of_month'])} 日"
             out["note"] = str(args.get("name") or "")
+        elif tool == "savings_create":
+            # 存钱计划：结果句里不写"扣款 / 转走"，钱一直在账户里（只占账本额度）
+            sched = self._savings_schedule(args)
+            out["note"] = str(args.get("purpose") or "")
+            out["amount"] = money(Decimal(str(args.get("target_amount"))))
+            if sched is not None:
+                out["saving_plan"] = _saving_plan_text(sched)
+        elif tool == "savings_cancel":
+            out["note"] = str(self._savings_purpose(args.get("plan_id")) or "")
         elif tool == "aa_track":
             out["note"] = str(args.get("title") or "")
             out["amount"] = money(_aa_total(args))
@@ -1153,10 +1223,43 @@ class PlanExecutor:
             params["participants"] = _clip("、".join(people))
             params["amount"] = money(_aa_total(args))
             params["note"] = _clip(str(args.get("title") or ""))
+        elif tool == "savings_create":
+            params["saving_purpose"] = _clip(str(args.get("purpose") or ""))
+            account = args.get("account_id")
+            masked = (
+                self.state.accounts.get(account, {}).get("account_no_masked")
+                if isinstance(account, str)
+                else None
+            )
+            tail = _tail(masked)
+            if tail:
+                params["saving_account"] = f"****{tail}"
+            params["saving_target"] = money(Decimal(str(args.get("target_amount"))))
+            params["saving_deadline"] = str(args.get("deadline") or "")
+            sched = self._savings_schedule(args)
+            if sched is not None:
+                params["saving_plan"] = _saving_plan_text(sched)
+        elif tool == "savings_cancel":
+            purpose = self._savings_purpose(args.get("plan_id"))
+            if purpose:
+                params["saving_purpose"] = _clip(purpose)
         elif tool == "trigger_cancel" and self.state.triggers is not None:
             what = self.state.triggers.describe(self.state.user_id, str(args.get("trigger_id")))
             params["note"] = _clip(what or str(args.get("trigger_id")))
         return {k: v for k, v in params.items() if v}
+
+    def _savings_schedule(self, args: Mapping[str, Any]) -> dict[str, Any] | None:
+        """按同一套分摊算法复算一遍（只用于确认框与结果句里的说法，不写库）。"""
+        try:
+            return savings_change(dict(args), self.state.clock.now().date())
+        except (KeyError, ValueError, SavingsError):
+            return None
+
+    def _savings_purpose(self, plan_id: object) -> str | None:
+        if not isinstance(plan_id, str) or self.state.savings is None:
+            return None
+        plan = self.state.savings.get(plan_id)
+        return plan.purpose if plan is not None else None
 
     async def _ledger_write(
         self, run: PlanRun, node: PlanNode, nr: NodeRun, payload: dict[str, Any]
@@ -1314,8 +1417,8 @@ class PlanExecutor:
             return None
         params: dict[str, str] = {}
         acc = args.get("from_account_id") or args.get("account_id")
-        if isinstance(acc, str) and node.tool != "income_create":
-            # 固定收入的账户是"入账账户"，由 `_local_params` 用单独的标签显示
+        if isinstance(acc, str) and node.tool not in ("income_create", "savings_create"):
+            # 固定收入是"入账账户"、自动存钱是"付款账户"：由 `_local_params` 用单独的标签显示
             masked = self.state.accounts.get(acc, {}).get("account_no_masked")
             if isinstance(masked, str) and _tail(masked):
                 params["account"] = f"****{_tail(masked)}"
@@ -1396,6 +1499,16 @@ _PRODUCT_TOOLS = frozenset(
 
 def _clip(text: str, n: int = 40) -> str:
     return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def _saving_plan_text(change: Mapping[str, Any]) -> str:
+    """确认框与结果句里的一句话日程：每期金额与期数由 `savings/planner.py` 算出来。"""
+    start = str(change.get("start_date") or "")
+    per = str(change.get("per_amount") or "")
+    count = int(change.get("installments") or 0)
+    cadence = int(change.get("cadence_days") or 1)
+    every = "每天" if cadence == 1 else f"每 {cadence} 天"
+    return f"{start} 起{every} {per} 元，共 {count} 期"
 
 
 def _aa_total(args: Mapping[str, Any]) -> Decimal:

@@ -1,18 +1,20 @@
-"""本地写工具的参数规则（长期记忆、定时提醒、AA 跟踪、每月固定收入），由计划校验器调用。
+"""本地写工具的参数规则（长期记忆、定时提醒、AA 跟踪、每月固定收入、自动存钱），由计划校验器调用。
 
 这些数据之后会进入上下文、决定提醒发给谁、多少钱，所以和户名一样只认用户自己说的：
-- 关系、称呼、备注、AA 名称与参与人、固定收入名称：必须**逐字**出现在用户本会话的话里
+- 关系、称呼、备注、AA 名称与参与人、固定收入名称、存钱用途：必须**逐字**出现在用户本会话的话里
   （工具返回里的备注、商户名、对方名称进不了记忆，§11 防记忆投毒）；不含号码、引用编号、占位符；
-- 生日、每月几号、提醒日期：用户原话里必须说过这个月日 / 日子（"11月22日""每月1号"）；
-- 金额：定时转账的金额按扣款金额校验（用户原话或 calc），AA 每人应收同样只认用户原话或 calc；
-- `payee_id`、账户 ID 由来源校验的 ID 登记表负责；要取消的提醒必须是本会话见过的。
+- 生日、每月几号、提醒日期、存钱截止日、"每 N 天"：用户原话里必须说过这个月日 / 日子 / 间隔；
+- 金额：定时转账的金额按扣款金额校验（用户原话或 calc），AA 每人应收、存钱目标金额同样只认
+  用户原话或 calc；**存钱的每期金额与期数不在这里**——那是 `savings/planner.py` 按目标与截止日算的，
+  模型填 `per_amount` 会被判成 `ARG_UNKNOWN`；
+- `payee_id`、账户 ID、存钱计划编号由来源校验的 ID 登记表 / 本会话查询结果负责。
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -28,6 +30,23 @@ from aurix_agent.memory.store import (
 )
 from aurix_agent.provenance import AmountProvenanceError, IdProvenanceError, ProvenanceContext
 from aurix_agent.provenance.ids import check_id
+from aurix_agent.savings import (
+    MAX_CADENCE_DAYS,
+    SavingsError,
+)
+from aurix_agent.savings import (
+    MAX_DAYS as SAVINGS_MAX_DAYS,
+)
+from aurix_agent.savings import (
+    MAX_PLANS_PER_ACCOUNT as SAVINGS_PER_ACCOUNT,
+)
+from aurix_agent.savings import (
+    MAX_PLANS_PER_USER as SAVINGS_PER_USER,
+)
+from aurix_agent.savings import (
+    schedule as savings_schedule,
+)
+from aurix_agent.savings.store import MAX_PURPOSE_LEN
 from aurix_agent.triggers.store import (
     AA_MAX_DAYS,
     MAX_AA,
@@ -66,6 +85,9 @@ class LocalFacts:
     trigger_ids: frozenset[str] = frozenset()  # 本会话见过的提醒 / 跟踪编号
     active_schedules: int = 0
     active_aa: int = 0
+    savings_ids: frozenset[str] = frozenset()  # 本会话见过的存钱计划编号
+    active_savings: int = 0  # 该用户进行中 / 待处理的存钱计划数
+    savings_by_account: Mapping[str, int] = field(default_factory=dict)  # 账户 → 计划数
 
 
 def _cn_to_int(text: str) -> int | None:
@@ -105,6 +127,35 @@ def day_mentioned(day: int, texts: Iterable[str]) -> bool:
         if pat.search(a) or (day == 1 and "月初" in a):
             return True
     return False
+
+
+_CN_SMALL = {
+    1: "一",
+    2: "两",
+    3: "三",
+    4: "四",
+    5: "五",
+    6: "六",
+    7: "七",
+    8: "八",
+    9: "九",
+    10: "十",
+}
+
+
+def cadence_mentioned(days: int, texts: Iterable[str]) -> bool:
+    """用户原话里说过"每 N 天 / 每 N 日"；"每天"对应 1 天，"每周"对应 7 天。"""
+    forms = {rf"每\s*0?{days}\s*[天日]"}
+    chinese = _CN_SMALL.get(days)
+    if chinese is not None:
+        forms.add(rf"每\s*{chinese}\s*[天日]")
+    if days == 1:
+        forms.add(r"每\s*天")
+    if days == 7:
+        forms.add(r"每\s*周")
+        forms.add(r"每\s*星期")
+    pats = [re.compile(f) for f in forms]
+    return any(p.search(to_halfwidth(t)) for t in texts for p in pats)
 
 
 def _decimal(value: Any) -> Decimal | None:
@@ -272,6 +323,80 @@ class _Rules:
         if self.facts.active_schedules >= MAX_SCHEDULES:
             self.add("TRIGGER_QUOTA", f"最多 {MAX_SCHEDULES} 个进行中的定时提醒与固定收入", None)
 
+    def savings_create(self, a: Mapping[str, Any]) -> None:
+        """自动存钱：只认用户说的用途、目标金额、截止日与"每 N 天"。
+
+        每期金额、期数、逐期日期由 `savings/planner.py` 按这几项算出来（模型多写 `per_amount`
+        之类的字段会被判成 `ARG_UNKNOWN`）：分摊结果要进确认框、进账本哈希，不能由大模型给。
+        """
+        self.user_text(a.get("purpose"), "purpose", "存钱用途", MAX_PURPOSE_LEN)
+        self.amount(a.get("target_amount"), "target_amount")
+        deadline = self.iso_date(a.get("deadline"), "deadline", SAVINGS_MAX_DAYS)
+        if deadline is not None:
+            if deadline <= self.today:
+                self.add(
+                    "DATE_INVALID",
+                    "截止日要晚于今天；当天就要用的钱请改成资金预留（reserve_create）",
+                    "deadline",
+                )
+            elif not (
+                month_day_mentioned(deadline.month, deadline.day, self.texts)
+                or day_mentioned(deadline.day, self.texts)
+            ):
+                self.add(
+                    "DATE_UNSOURCED", "截止日必须是用户原话里说过的日子，请向用户确认", "deadline"
+                )
+        cadence = a.get("cadence_days")
+        if cadence is not None:
+            if (
+                isinstance(cadence, bool)
+                or not isinstance(cadence, int)
+                or not 1 <= cadence <= MAX_CADENCE_DAYS
+            ):
+                self.add(
+                    "ARG_INVALID",
+                    f"每 N 天存一次的 N 须在 1–{MAX_CADENCE_DAYS} 之间",
+                    "cadence_days",
+                )
+            elif not cadence_mentioned(cadence, self.texts):
+                self.add(
+                    "DATE_UNSOURCED",
+                    "每 N 天存一次必须是用户原话里说过的（每周 = 7 天；没说过就填 null）",
+                    "cadence_days",
+                )
+        account = a.get("account_id")
+        if account is not None:
+            try:
+                check_id(account, (IdKind.ACCOUNT,), self.prov.ids)
+            except IdProvenanceError as e:
+                self.add(e.code, "付款账户必须是本会话查询结果里的账户 ID", "account_id")
+        if isinstance(account, str) and (
+            self.facts.savings_by_account.get(account, 0) >= SAVINGS_PER_ACCOUNT
+        ):
+            self.add(
+                "SAVINGS_QUOTA",
+                f"每个账户最多 {SAVINGS_PER_ACCOUNT} 个进行中的存钱计划",
+                "account_id",
+            )
+        if self.facts.active_savings >= SAVINGS_PER_USER:
+            self.add("SAVINGS_QUOTA", f"最多 {SAVINGS_PER_USER} 个存钱计划", None)
+        target = _decimal(a.get("target_amount"))
+        step = cadence if isinstance(cadence, int) and not isinstance(cadence, bool) else 1
+        if target is not None and deadline is not None and deadline > self.today:
+            try:
+                savings_schedule(self.today, deadline, target, step)
+            except SavingsError as e:
+                self.add(e.code, str(e), None)
+
+    def savings_cancel(self, a: Mapping[str, Any]) -> None:
+        plan_id = a.get("plan_id")
+        if not isinstance(plan_id, str) or plan_id not in self.facts.savings_ids:
+            self.add(
+                "SAVINGS_UNSEEN",
+                "要停用的存钱计划必须是本会话见过的（先调用 savings_list）",
+                "plan_id",
+            )
+
     def aa_track(self, a: Mapping[str, Any]) -> None:
         self.user_text(a.get("title"), "title", "AA 名称", MAX_TITLE_LEN)
         people = a.get("participants")
@@ -318,6 +443,8 @@ def check_local_args(
         "forget_memory": r.forget_memory,
         "schedule_create": r.schedule_create,
         "income_create": r.income_create,
+        "savings_create": r.savings_create,
+        "savings_cancel": r.savings_cancel,
         "aa_track": r.aa_track,
         "trigger_cancel": r.trigger_cancel,
     }

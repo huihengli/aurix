@@ -1,11 +1,16 @@
 """把银行与本地数据装成预算日历所需的 `Snapshot`（页面与对话共用这一处装配）。
 
 只有这里知道"日历上的预计收支从哪来"：银行代扣（`list_mandates`）、Aurix 定时转账提醒与
-每月固定收入（`triggers`）、资金预留账本、各账户可用余额。`runtime/cash_calendar.py` 与
-`budget/tools.py` 都从这里取，口径因此只有一份（`docs/实施计划.md` S12.1）。
+每月固定收入（`triggers`）、资金预留账本、自动存钱计划的期次、各账户可用余额。
+`runtime/cash_calendar.py` 与 `budget/tools.py` 都从这里取，口径因此只有一份
+（`docs/实施计划.md` S12.1、`docs/自动存钱设计.md` §3.2）。
 
 代扣与固定收入的"下次发生日"可能已经过去（离线一段时间、或银行数据本身滞后）：按月周期推算
 到不早于今天，与日历页原来的算法一致，并标 `projected=True` 让界面注明"按月推算"。
+
+自动存钱的每一期都装成一个 `Held`（`since` = 该期日期、`until` = 计划截止日）：它只减可支配、
+不减银行余额，且只在 `[该期, 截止日)` 里占用。**不重复计**因此天然成立——每期占用自己那一段，
+截止日当天整体释放。
 """
 
 from __future__ import annotations
@@ -19,6 +24,8 @@ from aurix_agent.analysis.subscriptions import mandate_amount, mandate_date
 from aurix_agent.budget.projection import ZERO, Flow, Held, Snapshot
 from aurix_agent.provenance import add_months
 from aurix_agent.reserve import ReservationLedger
+from aurix_agent.savings import InstallmentStatus, SavingsStore
+from aurix_agent.savings.model import OCCUPYING
 from aurix_agent.triggers.store import TriggerStore, safe_name
 
 # 只读查询：运行时的 `TriggerEngine.read_bank`（列表已包成 `{"items": …}`）与网关的 `internal`
@@ -45,6 +52,7 @@ async def load_snapshot(
     user_id: str,
     triggers: TriggerStore,
     ledger: ReservationLedger,
+    savings: SavingsStore | None = None,
 ) -> Snapshot:
     """读一次澜台与本地数据，装成推算用的 `Snapshot`。只调只读接口。"""
     accounts_data = await read("list_accounts", {})
@@ -158,6 +166,26 @@ async def load_snapshot(
                 until=entry.until,
             )
         )
+
+    # 自动存钱的期次：每期一段 [due_date, deadline)，只减可支配、不减银行余额。
+    # 没存上的期次（missed）不再计入——那笔钱已经不属于这个计划。
+    if savings is not None:
+        for plan in savings.find(user_id=user_id, states=tuple(OCCUPYING)):
+            if plan.deadline <= today:
+                continue  # 今天到期释放：占用当天起失效，日历上不再显示
+            for item in plan.installments:
+                if item.status is InstallmentStatus.MISSED:
+                    continue
+                holds.append(
+                    Held(
+                        id=f"{plan.id}#{item.seq}",
+                        account_id=plan.account_id,
+                        name=safe_name(plan.purpose),
+                        amount=item.amount,
+                        until=plan.deadline,
+                        since=item.due_date,
+                    )
+                )
 
     return Snapshot(
         today=today,

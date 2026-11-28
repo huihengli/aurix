@@ -240,10 +240,22 @@ class ReservationLedger:
             ).fetchone()
         return _yuan(int(row[0]))
 
-    def aurix_available(self, account_id: str, bank_available: Decimal) -> Decimal:
-        """§17.3：Aurix 可用 = 澜台 available − 有效预留 remaining − 无 fund_from 的未终态扣款。"""
+    def aurix_available(
+        self,
+        account_id: str,
+        bank_available: Decimal,
+        savings_reserved: Decimal = Decimal("0.00"),
+    ) -> Decimal:
+        """§17.3：Aurix 可用 = 澜台 available − 有效预留 remaining − 存钱计划占用 − 未终态扣款。
+
+        `savings_reserved` 由 `savings.SavingsStore.occupied_total()` 算好传进来：预留账本不认识
+        存钱计划，两边各自记账、只在"能花多少"这一处汇总（`docs/自动存钱设计.md` §3.2）。
+        """
         return (
-            bank_available - self.reserved_total(account_id) - self.unreserved_in_flight(account_id)
+            bank_available
+            - self.reserved_total(account_id)
+            - savings_reserved
+            - self.unreserved_in_flight(account_id)
         )
 
     # ---- 写：创建与释放（必须有用户确认） ----
