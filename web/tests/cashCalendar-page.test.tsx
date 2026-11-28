@@ -67,6 +67,8 @@ it("日期格只显示当天净额并按方向整格变色，且日历上不再�
       { id: "rent", account: "acc_1", date: "2026-12-02", amount: "3800", name: "房租", source: "澜台代扣" },
       { id: "card", account: "acc_1", date: "2026-12-03", amount: "100", name: "信用卡还款", source: "澜台定时转账" },
       { id: "cloud", account: "acc_1", date: "2026-12-04", amount: "9.9", name: "澜云盘", source: "澜台代扣" },
+      // 定时转账提醒：只提醒、不自动转出，也不是预留
+      { id: "plan1", account: "acc_1", date: "2026-12-06", amount: "50", name: "转给李四", source: "Aurix 定时转账提醒", remindOnly: true },
     ],
     mandateSummary: { received: 3, unusable: 1 },
     reservations: [
@@ -119,5 +121,11 @@ it("日期格只显示当天净额并按方向整格变色，且日历上不再�
   // 同一笔预留当天只出现一次：12-05 只剩"释放"这一条，没有再列成"预留至 12 月 5 日"
   expect(freed.getAllByText("备用金")).toHaveLength(1);
   expect(freed.queryByText(/12 月 5 日 到期释放/)).toBeNull();
+
+  // 定时转账提醒在详情里写明"只提醒、不会自动转出"，不会让人误以为钱已经预留/扣掉
+  fireEvent.click(screen.getByRole("button", { name: /12 月 6 日，当天净流出 ¥50/ }));
+  const reminder = within(screen.getByLabelText("资金去留"));
+  expect(reminder.getByText("转给李四")).toBeTruthy();
+  expect(reminder.getByText("Aurix 定时转账提醒 · 到点只提醒，确认后才转出")).toBeTruthy();
 });
 

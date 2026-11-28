@@ -13,6 +13,8 @@ from typing import Any
 
 from agent_harness import AgentHarness
 from aurix_agent.graph import PlanStatus
+from aurix_agent.local_change import LocalApproval
+from aurix_agent.local_change import change_hash as local_change_hash
 from aurix_agent.reserve import LedgerApproval, change_hash, create_payload
 from aurix_agent.reserve.ledger import ReservationStatus
 from aurix_agent.runtime.cash_calendar import cash_calendar
@@ -197,6 +199,34 @@ async def test_cash_calendar_keeps_the_release_on_its_own_day() -> None:
         assert a.ledger.get(rid).status is ReservationStatus.EXPIRED
         after = await cash_calendar(engine)
         assert [(r["id"], r["until"]) for r in after["reservations"]] == [(rid, "2026-10-20")]
+
+
+async def test_cash_calendar_marks_scheduled_transfer_as_reminder_only() -> None:
+    """定时转账在日历上是"提醒"而不是预留：来源写明只提醒，钱不会自己转出去。
+
+    用户释放预留之后这条提醒照样在（两件不同的事），所以界面上要让人分得清。
+    """
+    async with s7() as a:
+        assert a.triggers is not None and a.make_engine is not None
+        change = {
+            "kind": "transfer",
+            "payee_id": "pye_001",
+            "amount": "50.00",
+            "from_account_id": "acc_001",
+            "date": "2026-10-20",
+            "note": "转给李四",
+        }
+        approval = LocalApproval(
+            "schedule_create", "pln_seed", "n1", local_change_hash("schedule_create", change)
+        )
+        created = a.triggers.apply(
+            USER, "schedule_create", change, approval=approval, source="seed"
+        )
+        snapshot = await cash_calendar(a.make_engine())
+        bill = next(b for b in snapshot["bills"] if b["id"] == created["trigger_id"])
+        assert bill["date"] == "2026-10-20" and bill["amount"] == "50.00"
+        assert bill["source"] == "Aurix 定时转账提醒" and bill["remindOnly"] is True
+        assert snapshot["reservations"] == []  # 提醒不是预留，不占可用余额
 
 
 def _release(a: AgentHarness, rsv_id: str) -> None:
