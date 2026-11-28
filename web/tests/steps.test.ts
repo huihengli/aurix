@@ -8,7 +8,7 @@ describe("处理中步骤条文案", () => {
       "正在查你账户的可用余额",
     );
     expect(stepText({ event: "tool_call", detail: "   " })).toBe("正在查你需要的资料");
-    expect(stepText({ event: "reply", detail: "" })).toBe("正在整理话术，马上发给你");
+    expect(stepText({ event: "reply", detail: "" })).toBe("正在组织语言，马上发给你");
   });
 
   it("当前步骤跳过 user_message：那是用户原话，不是正在做什么", () => {
