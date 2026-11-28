@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from pydantic import SecretStr
 
 from aurix_agent.llm.client import LLMRequest, LLMResponse
 from aurix_agent.llm.fake import FakeLLM
+from aurix_agent.provenance import add_months
 from aurix_agent.reserve.ledger import LedgerApproval, change_hash, create_payload
 from aurix_agent.runtime.app import create_app
 from aurix_agent.runtime.credentials import AgentIdentity
@@ -123,6 +125,10 @@ async def test_chat_endpoint_end_to_end(tmp_path: Path) -> None:
                 bank_available=Decimal("50800"),
                 created_from="test",
             )
+            assert isinstance(h.bank, FakeLantaiV1)
+            next_monthly = due + timedelta(days=1)
+            old_date = add_months(next_monthly, -1)
+            h.bank.mandates[0]["next_debit_date"] = old_date.isoformat()
             calendar = await rt.get("/cash-calendar")
             assert calendar.status_code == 200, calendar.text
             assert calendar.headers["cache-control"] == "no-store"
@@ -131,6 +137,10 @@ async def test_chat_endpoint_end_to_end(tmp_path: Path) -> None:
             assert any(
                 a["id"] == "acc_001" and a["available"] == "50800" for a in snapshot["accounts"]
             )
+            monthly = next(bill for bill in snapshot["bills"] if bill["id"] == "apy_001")
+            assert monthly["date"] == add_months(old_date, 1).isoformat()
+            assert monthly["projected"] is True
+            assert monthly["reminderSet"] is False
             assert snapshot["reservations"] == [
                 {
                     "id": reservation.id,

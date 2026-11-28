@@ -1,4 +1,4 @@
-export type Bill = { id: string; account: string; date: string; amount: string; name: string; source: string };
+export type Bill = { id: string; account: string; date: string; amount: string; name: string; source: string; reminderKey?: string; reminderSet?: boolean; projected?: boolean };
 export type Reservation = { id: string; account: string; name: string; amount: string; until: string | null };
 export type CashCalendarData = {
   today: string;
@@ -28,13 +28,21 @@ export function forecast(data: CashCalendarData, account: string) {
   return Array.from({ length: 30 }, (_, offset) => {
     const date = addDays(data.today, offset);
     const bills = accountBills.filter((bill) => bill.date === date);
+    const unmappedBills = account === data.accounts[0]?.id
+      ? data.bills.filter((bill) => bill.date === date && !data.accounts.some((item) => item.id === bill.account))
+      : [];
+    const scheduledOut = [...bills, ...unmappedBills].reduce((total, bill) => total + cents(bill.amount), 0);
     const outgoing = bills.reduce((total, bill) => total + cents(bill.amount), 0);
     const reservations = accountReservations.filter((entry) => !entry.until || entry.until >= date);
     const released = accountReservations.filter((entry) => entry.until === addDays(date, -1));
+    const releasedAmount = released.reduce((total, entry) => total + cents(entry.amount), 0);
     const reserved = reservations.reduce((total, entry) => total + cents(entry.amount), 0);
     const beforeBills = balance;
     balance -= outgoing;
-    return { date, bills, outgoing, reservations, released, reserved, beforeBills, balance, spendable: balance - reserved };
+    return {
+      date, bills: [...bills, ...unmappedBills], outgoing, scheduledOut, reservations, released, releasedAmount,
+      reserved, beforeBills, balance, spendable: balance - reserved,
+    };
   });
 }
 

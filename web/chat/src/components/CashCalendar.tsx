@@ -97,8 +97,9 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
   }
 
   function requestReminder(bill: Bill) {
+    if (!bill.reminderKey || bill.reminderSet || useChat.getState().pending) return;
+    void send(`请在 ${bill.date} 提醒我核对「${bill.name}」账单（仅提醒，日历编号 ${bill.reminderKey}）`);
     onBack();
-    void send(`请在 ${bill.date} 提醒我核对「${bill.name}」账单（仅提醒）`);
   }
 
   return (
@@ -146,48 +147,53 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
                 const row = byDate.get(day);
                 const active = current?.date === day;
                 return <button key={day} type="button" disabled={!row} aria-pressed={active}
-                  aria-label={row ? `${dayLabel(day)}，预计可支配 ${money(row.spendable)}` : dayLabel(day)}
+                  aria-label={row ? `${dayLabel(day)}${row.scheduledOut ? `，预计支出 ${money(row.scheduledOut)}` : ""}${row.releasedAmount ? `，预留释放 ${money(row.releasedAmount)}` : ""}` : dayLabel(day)}
                   onClick={() => selectDay(day)}
                   className={`flex min-h-[70px] min-w-0 flex-col items-center justify-center gap-1 rounded-lg border px-1 py-2 transition-colors disabled:opacity-40 ${active
                     ? "border-brand bg-brand-soft" : "border-line/60 bg-surface enabled:hover:bg-sunken"}`}>
                   <span className="text-sm font-semibold">{Number(day.slice(8))}{day === data.today && <small className="ml-1 text-brand-ink">今</small>}</span>
-                  {row && <span className={`text-xs font-medium tabular-nums ${row.spendable < 0 ? "text-red" : "text-ink-2"}`}>
-                    {money(row.spendable)}
+                  {row && row.scheduledOut > 0 && <span className="text-xs font-medium tabular-nums text-red">
+                    −{money(row.scheduledOut)}
                   </span>}
+                  {row && row.releasedAmount > 0 && <span className="text-xs font-medium tabular-nums text-green">
+                    +{money(row.releasedAmount)}
+                  </span>}
+                  {row && !row.scheduledOut && !row.releasedAmount && <span aria-hidden="true" className="text-xs text-ink-3">—</span>}
                 </button>;
               })}
             </div>
-            <p className="mt-3 text-xs text-ink-3">预测截至 {dayLabel(lastDay)}，格内金额为预计日末可支配余额，已扣除待付账单和有效预留。</p>
-            {hasUnmappedBills && <p className="mt-1 text-xs text-ink-3">部分支出因扣款账户未知或余额缺失，未纳入预测。</p>}
+            <p className="mt-3 text-xs text-ink-3">预测截至 {dayLabel(lastDay)}，红色为预计支出，绿色为本地预留到期释放。</p>
+            {hasUnmappedBills && <p className="mt-1 text-xs text-ink-3">扣款账户未知的账单列在首个账户下供查看，不计入该账户的余额预测。</p>}
           </section>
 
           {current && <section className={panel + " p-4"} aria-label="资金去留">
             <h2 className="text-lg font-semibold">{dayLabel(current.date)} · 资金去留</h2>
             <dl className="mt-3 grid grid-cols-2 gap-2 text-sm">
               <dt className="text-ink-2">预计日初银行余额</dt><dd className="text-right tabular-nums">{money(current.beforeBills)}</dd>
-              <dt className="text-ink-2">当天待付</dt><dd className="text-right tabular-nums">{money(current.outgoing)}</dd>
+              <dt className="text-ink-2">当天待付（本账户）</dt><dd className="text-right tabular-nums">{money(current.outgoing)}</dd>
               <dt className="text-ink-2">预计日末银行余额</dt><dd className="text-right tabular-nums">{money(current.balance)}</dd>
               <dt className="text-ink-2">仍有本地预留</dt><dd className="text-right tabular-nums">{money(current.reserved)}</dd>
               <dt className="border-t border-line pt-2 font-medium">预计日末可支配</dt>
               <dd className={`border-t border-line pt-2 text-right font-semibold tabular-nums ${current.spendable < 0 ? "text-red" : ""}`}>{money(current.spendable)}</dd>
             </dl>
 
-            <h3 className="mt-5 border-t border-line pt-3 text-sm font-semibold">当天待付账单</h3>
-            {current.bills.length === 0 && <p className="mt-2 text-sm text-ink-3">当天暂无已知待付账单。</p>}
+            <h3 className="mt-5 border-t border-line pt-3 text-sm font-semibold">账单与本地预留</h3>
+            {current.bills.length === 0 && current.reservations.length === 0 && current.released.length === 0 &&
+              <p className="mt-2 text-sm text-ink-3">当天暂无待付账单或预留事项。</p>}
             {current.bills.map((bill) => <div key={bill.id} className="mt-3 text-sm">
               <div className="flex justify-between gap-2 font-medium"><span>{bill.name}</span><span className="tabular-nums">{money(cents(bill.amount))}</span></div>
               <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-xs text-ink-3">
-                <span>{bill.source}</span>
-                {!isDemo && bill.date > data.today && <button className={action + " bg-brand-soft text-brand-ink disabled:opacity-40"}
-                  disabled={chatBusy} onClick={() => requestReminder(bill)}>设置提醒</button>}
+                <span>{bill.source}{bill.projected && " · 按月推算"}{bill.account !== account.id && " · 扣款账户未知"}</span>
+                {!isDemo && bill.date > data.today && bill.reminderKey &&
+                  <button className={action + " bg-brand-soft text-brand-ink disabled:opacity-40"}
+                    disabled={chatBusy || bill.reminderSet} onClick={() => requestReminder(bill)}>
+                    {bill.reminderSet ? "已设置提醒" : "设置提醒"}
+                  </button>}
               </div>
             </div>)}
-
-            <h3 className="mt-5 border-t border-line pt-3 text-sm font-semibold">Aurix 本地预留</h3>
-            {current.reservations.length === 0 && current.released.length === 0 && <p className="mt-2 text-sm text-ink-3">当天暂无有效预留。</p>}
             {current.reservations.map((entry) => <div key={entry.id} className="mt-3 text-sm">
               <div className="flex justify-between gap-2 font-medium"><span>{entry.name}</span><span className="tabular-nums">{money(cents(entry.amount))}</span></div>
-              <p className="mt-1 text-xs text-ink-3">{entry.until ? `预留至 ${dayLabel(entry.until)}` : "持续预留"}</p>
+              <p className="mt-1 text-xs text-ink-3">Aurix 本地预留 · {entry.until ? `预留至 ${dayLabel(entry.until)}` : "持续预留"}</p>
             </div>)}
             {current.released.map((entry) => <p key={entry.id} className="mt-2 text-sm text-ink-2">
               {entry.name} · 到期释放 {money(cents(entry.amount))}

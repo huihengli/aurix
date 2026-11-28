@@ -26,6 +26,12 @@ describe("资金日历", () => {
     });
   });
 
+  it("展示扣款账户未知的代扣金额，但不从所选账户扣除", () => {
+    const bills = [{ id: "unmapped", account: "", date: "2026-12-01", amount: "25", name: "代扣", source: "澜台代扣" }];
+    const day = forecast({ ...data, bills }, "demo").find((row) => row.date === "2026-12-01");
+    expect(day).toMatchObject({ scheduledOut: 2500, outgoing: 0, balance: 464_000, bills });
+  });
+
   it("不跨账户合并账单、预留或余额", () => {
     const other = { id: "other", name: "其他账户", available: "20000" };
     const rows = forecast({ ...data, accounts: [...data.accounts, other] }, "other");

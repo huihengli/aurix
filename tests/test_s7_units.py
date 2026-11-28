@@ -27,7 +27,7 @@ from aurix_agent.provenance import ProvenanceContext
 from aurix_agent.refs import RefVault
 from aurix_agent.triggers import Notice, TriggerStore, trigger_change
 from aurix_agent.triggers.engine import next_birthday, safe_name
-from aurix_agent.triggers.store import first_monthly
+from aurix_agent.triggers.store import calendar_reminder_source, first_monthly
 from aurix_common.clock import FixedClock
 from executor_harness import PLUS1
 from fake_lantai_v1 import _mandates
@@ -237,6 +237,29 @@ def test_first_monthly_and_advance(tmp_path: Path) -> None:
     again = TriggerStore(clock, str(tmp_path / "t.sqlite3"))
     assert not again.notify_once("u1", Notice("k1", "x", "t"))
     assert again.notify_once("u2", Notice("k1", "x", "t"))
+
+
+def test_calendar_reminder_is_unique_per_bill_and_user(tmp_path: Path) -> None:
+    path = str(tmp_path / "reminders.sqlite3")
+    text = "请在 2026-10-21 提醒我核对「信用卡」账单（仅提醒，日历编号 abc123def456abee）"
+    source = calendar_reminder_source(text, "2026-10-21")
+    assert source == "calendar:abc123def456abee"
+    assert calendar_reminder_source(text, "2026-10-22") is None
+    first_id = None
+    for note in ("信用卡账单", "核对信用卡还款"):
+        store = TriggerStore(FixedClock(NOW), path)
+        change = trigger_change(
+            "schedule_create", {"kind": "reminder", "date": "2026-10-21", "note": note}
+        )
+        approval = _approval("schedule_create", change)
+        item = store.apply("u1", "schedule_create", change, approval=approval, source=source)
+        if first_id is None:
+            first_id = item["trigger_id"]
+        assert item["trigger_id"] == first_id
+        assert len(store.schedules("u1")) == 1
+        assert store.calendar_reminder_sources("u1") == {source}
+        assert not store.calendar_reminder_sources("u2")
+        store.close()
 
 
 def test_trigger_store_requires_approval_and_matches_exact_amount() -> None:

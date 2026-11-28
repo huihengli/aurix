@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import sqlite3
 import threading
@@ -37,6 +38,15 @@ SCHEDULE_PREFIX = "sch_"
 AA_PREFIX = "aa_"
 CENT = Decimal("0.01")
 
+
+def calendar_reminder_source(text: str, day: object) -> str | None:
+    match = re.fullmatch(
+        r"请在 (\d{4}-\d{2}-\d{2}) 提醒我核对「[^\n]+」账单（仅提醒，日历编号 ([a-f0-9]{16})）",
+        text,
+    )
+    return f"calendar:{match[2]}" if match and match[1] == day else None
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS schedules (
     id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, payee_id TEXT,
@@ -44,6 +54,9 @@ CREATE TABLE IF NOT EXISTS schedules (
     status TEXT NOT NULL, next_date TEXT NOT NULL, fired INTEGER NOT NULL DEFAULT 0,
     created_from TEXT NOT NULL, created_at TEXT NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS active_calendar_reminders
+ON schedules (user_id, created_from)
+WHERE kind = 'reminder' AND status = 'active' AND created_from LIKE 'calendar:%';
 CREATE TABLE IF NOT EXISTS aa (
     id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT NOT NULL, participants TEXT NOT NULL,
     until TEXT, status TEXT NOT NULL, created_from TEXT NOT NULL, created_at TEXT NOT NULL
@@ -232,6 +245,15 @@ class TriggerStore:
             ).fetchall()
         return [self._schedule(r) for r in rows]
 
+    def calendar_reminder_sources(self, user_id: str) -> set[str]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT created_from FROM schedules WHERE user_id = ? AND kind = 'reminder'"
+                " AND status = 'active' AND created_from LIKE 'calendar:%'",
+                (user_id,),
+            ).fetchall()
+        return {str(row[0]) for row in rows}
+
     def aa_trackers(self, user_id: str, *, active_only: bool = True) -> list[AaTracker]:
         with self._lock:
             rows = self._db.execute(
@@ -282,6 +304,14 @@ class TriggerStore:
         raise LocalChangeError("TOOL_UNKNOWN", f"不是提醒工具：{tool}")
 
     def _create_schedule(self, user_id: str, c: dict[str, Any], source: str) -> dict[str, Any]:
+        if source.startswith("calendar:"):
+            existing = self._db.execute(
+                "SELECT * FROM schedules WHERE user_id = ? AND kind = 'reminder'"
+                " AND status = 'active' AND created_from = ?",
+                (user_id, source),
+            ).fetchone()
+            if existing is not None:
+                return self._schedule(existing).view()
         if len(self.schedules(user_id)) >= MAX_SCHEDULES:
             raise LocalChangeError("TRIGGER_QUOTA", f"最多 {MAX_SCHEDULES} 个进行中的定时提醒")
         today = self._today()
@@ -295,10 +325,12 @@ class TriggerStore:
             if not today < nxt <= add_months(today, 12):
                 raise LocalChangeError("SCHEDULE_INVALID", "提醒日期须在明天到一年之内")
         sid = SCHEDULE_PREFIX + secrets.token_hex(4)
-        self._db.execute(
+        inserted = self._db.execute(
             "INSERT INTO schedules (id, user_id, kind, payee_id, amount, account_id, day_of_month,"
             " on_date, note, status, next_date, created_from, created_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            " ON CONFLICT (user_id, created_from) WHERE kind = 'reminder'"
+            " AND status = 'active' AND created_from LIKE 'calendar:%' DO NOTHING",
             (
                 sid,
                 user_id,
@@ -315,6 +347,15 @@ class TriggerStore:
                 self._clock.now().isoformat(),
             ),
         )
+        if inserted.rowcount == 0:
+            row = self._db.execute(
+                "SELECT * FROM schedules WHERE user_id = ? AND kind = 'reminder'"
+                " AND status = 'active' AND created_from = ?",
+                (user_id, source),
+            ).fetchone()
+            if row is None:
+                raise LocalChangeError("SCHEDULE_CHANGED", "提醒状态已变化，请刷新资金日历")
+            return self._schedule(row).view()
         return next(s.view() for s in self.schedules(user_id) if s.id == sid)
 
     def _create_aa(self, user_id: str, c: dict[str, Any], source: str) -> dict[str, Any]:

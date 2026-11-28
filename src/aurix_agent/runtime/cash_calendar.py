@@ -3,9 +3,11 @@
 from collections.abc import Mapping
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
+from hashlib import sha256
 from typing import Any
 
 from aurix_agent.analysis.subscriptions import mandate_amount, mandate_date
+from aurix_agent.provenance import add_months
 from aurix_agent.triggers.engine import TriggerEngine, safe_name
 
 
@@ -15,20 +17,29 @@ async def cash_calendar(engine: TriggerEngine) -> dict[str, Any]:
     end = today + timedelta(days=30)
     accounts = await engine.read_bank("list_accounts", {})
     mandates = await engine.read_bank("list_mandates", {"status": "active"})
-    bills: list[dict[str, str]] = []
+    bills: list[dict[str, Any]] = []
     for item in mandates.get("items", []):
         if not isinstance(item, Mapping) or not isinstance(item.get("id"), str):
             continue
         day, amount = mandate_date(item), mandate_amount(item)
-        if item.get("status", "active") == "active" and day and amount and today <= day < end:
+        if item.get("status", "active") != "active" or day is None or amount is None:
+            continue
+        monthly = item.get("cycle") == "monthly"
+        projected = day < today and monthly
+        if projected:
+            offset = (today.year - day.year) * 12 + today.month - day.month
+            occurrence = add_months(day, offset)
+            day = occurrence if occurrence >= today else add_months(day, offset + 1)
+        if today <= day < end:
             bills.append(
                 {
-                    "id": str(item["id"]),
+                    "id": item["id"],
                     "account": str(item.get("account_id") or ""),
                     "date": day.isoformat(),
                     "amount": format(amount.normalize(), "f"),
                     "name": safe_name(item.get("merchant")),
                     "source": "澜台代扣",
+                    "projected": projected,
                 }
             )
     for schedule in engine.triggers.schedules(engine.user_id):
@@ -73,6 +84,12 @@ async def cash_calendar(engine: TriggerEngine) -> dict[str, Any]:
         for entry in engine.ledger.find(user_id=engine.user_id)
         if entry.remaining > 0 and (entry.until is None or entry.until >= today)
     ]
+    reminder_sources = engine.triggers.calendar_reminder_sources(engine.user_id)
+    for bill in bills:
+        key = f"{bill['source']}:{bill['id']}:{bill['date']}"
+        reminder_key = sha256(key.encode()).hexdigest()[:16]
+        bill["reminderKey"] = reminder_key
+        bill["reminderSet"] = f"calendar:{reminder_key}" in reminder_sources
     return {
         "today": today.isoformat(),
         "accounts": balances,
