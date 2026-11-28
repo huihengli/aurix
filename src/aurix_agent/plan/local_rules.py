@@ -248,7 +248,7 @@ class _Rules:
     def income_create(self, a: Mapping[str, Any]) -> None:
         """每月固定收入（工资、收租）：只认用户自己说的名称、金额与日子。
 
-        它只进资金日历的"预计入账"，不参与可用余额、预留与扣款判断，所以没有收款方、
+        它只进预算日历的"预计入账"，不参与可用余额、预留与扣款判断，所以没有收款方、
         没有付款账户，也不接受某一天一次性的写法（`date`）——每月的日子统一用 `day_of_month`。
         """
         self.user_text(a.get("name"), "name", "收入名称", MAX_NOTE_LEN)

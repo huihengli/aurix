@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { demoCalendar, forecast } from "../chat/src/cashCalendar";
 
-describe("资金日历", () => {
+describe("预算日历", () => {
   const data = demoCalendar();
 
   it("首周显示三笔待支付，并算出首个缺口和对应账单", () => {

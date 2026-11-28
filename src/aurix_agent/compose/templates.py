@@ -56,7 +56,7 @@ _DONE_DIRECT: Mapping[str, str] = {
     "remember_preference": "已记住",
     "forget_memory": "已忘掉",
     "schedule_create": "已设置（到点只提醒，不会自动转账）",
-    "income_create": "已记入资金日历（只作预计收入，不改变可用余额与预留）",
+    "income_create": "已记入预算日历（只作预计收入，不改变可用余额与预留）",
     "aa_track": "已开始跟踪（收到款会提醒你）",
     "trigger_cancel": "已取消",
 }

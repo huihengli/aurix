@@ -1119,7 +1119,7 @@ class PlanExecutor:
             out["schedule"] = schedule_text(args.get("day_of_month"), args.get("date"))
             out["note"] = str(args.get("note") or "")
         elif tool == "income_create":
-            # 固定收入只进资金日历：结果句里不写"到账"，只说记进了日历（防幻觉，§4.6）
+            # 固定收入只进预算日历：结果句里不写"到账"，只说记进了日历（防幻觉，§4.6）
             out["schedule"] = f"每月 {int(args['day_of_month'])} 日"
             out["note"] = str(args.get("name") or "")
         elif tool == "aa_track":

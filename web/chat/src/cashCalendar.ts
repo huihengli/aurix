@@ -4,7 +4,7 @@ export type Bill = {
   /** 定时转账提醒：到点只提醒、不会自动转出（不是预留，也没有扣过款） */
   remindOnly?: boolean;
 };
-/** 每月固定收入：只作资金日历里的"预计入账"，不参与可支配、预留与任何扣款判断 */
+/** 每月固定收入：只作预算日历里的"预计入账"，不参与可支配、预留与任何扣款判断 */
 export type Income = {
   id: string; account: string; date: string; amount: string; name: string; source: string;
   projected?: boolean;

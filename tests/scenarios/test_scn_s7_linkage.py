@@ -231,7 +231,7 @@ async def test_cash_calendar_marks_scheduled_transfer_as_reminder_only() -> None
 
 
 async def test_cash_calendar_lists_monthly_income_without_touching_availability() -> None:
-    """每月固定收入只出现在资金日历的"预计入账"里。
+    """每月固定收入只出现在预算日历的"预计入账"里。
 
     它不进 bills（那是预计支出）、不占预留、不动账户可用；到点也不推消息、不办理任何操作，
     只把下次入账日推进——否则没到账的工资就会被当成能花的钱。

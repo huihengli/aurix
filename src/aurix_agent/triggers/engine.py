@@ -344,7 +344,7 @@ class TriggerEngine:
 
     async def _schedule_due(self, out: list[Notice], s: Schedule, today: date) -> None:
         if s.kind == "income":
-            # 每月固定收入只进资金日历：到点不推消息、不办理任何操作，只把下次入账日推进。
+            # 每月固定收入只进预算日历：到点不推消息、不办理任何操作，只把下次入账日推进。
             # 也不因为"日期到了"就说钱到账了——是否到账只能看流水（§4.6）。
             self.triggers.advance(s, today)
             self.audit.append(

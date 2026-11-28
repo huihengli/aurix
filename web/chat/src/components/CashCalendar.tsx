@@ -60,7 +60,7 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
   const heading = (
     <header className="mb-5 flex flex-wrap items-center justify-between gap-3">
       <div className="flex items-center gap-3">
-        <h1 className="text-2xl font-semibold tracking-tight">资金日历</h1>
+        <h1 className="text-2xl font-semibold tracking-tight">预算日历</h1>
         {isDemo && <span className="rounded-full bg-brand-soft px-2.5 py-1 text-xs text-brand-ink">示例数据</span>}
       </div>
       <div className="flex items-center gap-2">
@@ -83,7 +83,7 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
   if (!data || !account) return (
     <main className="min-h-0 flex-1 overflow-auto px-6 py-5">
       {heading}
-      <section className={panel + " p-6"} aria-label="资金日历数据">
+      <section className={panel + " p-6"} aria-label="预算日历数据">
         <p className="mb-3 text-sm text-ink-2">
           {!grant ? "连接澜台后查看未来支出和预计余额。" :
             live === undefined ? "正在读取资金安排…" :
@@ -145,7 +145,7 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
   function addIncome(draft: IncomeDraft) {
     const picked = data?.accounts.find((item) => item.id === draft.accountId);
     const where = picked ? `，打到${picked.name.replace(/\s*\*+\d+\s*/g, "").trim() || "这个账户"}` : "";
-    void send(`每月 ${draft.day} 日有 ${draft.amount} 元的${draft.name}收入${where}，记进资金日历（固定收入）`);
+    void send(`每月 ${draft.day} 日有 ${draft.amount} 元的${draft.name}收入${where}，记进预算日历（固定收入）`);
     onBack();
   }
 
@@ -185,7 +185,7 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
         </section>
 
         <div className="grid items-start gap-4 min-[1100px]:grid-cols-[minmax(0,1.65fr)_minmax(280px,1fr)]">
-          <section className={panel + " p-4"} aria-label="30 天资金日历">
+          <section className={panel + " p-4"} aria-label="30 天预算日历">
             <header className="mb-4 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <button className={action + " disabled:opacity-30"} aria-label="上个月" disabled={monthIndex <= 0}

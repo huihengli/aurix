@@ -114,7 +114,7 @@ async def test_scheduled_transfer_reminds_then_the_user_confirms_in_a_new_sessio
 
 
 async def test_monthly_income_is_a_calendar_entry_not_a_payment_source() -> None:
-    """每月固定收入：Agent 侧确认后记进资金日历，金额不会被当成"可以转出去的钱"。
+    """每月固定收入：Agent 侧确认后记进预算日历，金额不会被当成"可以转出去的钱"。
 
     收入不是待付款项："这个月工资 8000"不等于用户同意转出 8000，何况工资还没到账。
     """
@@ -127,13 +127,13 @@ async def test_monthly_income_is_a_calendar_entry_not_a_payment_source() -> None
                 )
             ]
         )
-        task = a.say_later("每月10号发工资8000，记进资金日历")
+        task = a.say_later("每月10号发工资8000，记进预算日历")
         d = await a.click("confirm")
         r = await task
         assert d["kind"] == "agent_action" and d["title"] == "请确认以下操作：设置每月固定收入"
         assert rows(d)["每月入账日"] == "每月 10 日" and rows(d)["金额"] == "8,000.00 元"
         assert any("不会进入可用余额" in note for note in d["notes"])
-        assert "资金日历" in r.text and a.exec_calls() == 0
+        assert "预算日历" in r.text and a.exec_calls() == 0
         assert a.triggers is not None
         (income,) = a.triggers.incomes(USER)
         assert income.note == "工资" and income.next_date.isoformat() == "2026-11-10"

@@ -24,7 +24,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("在独立资金日历上核对缺口、切换月份并核对本地预留", () => {
+it("在独立预算日历上核对缺口、切换月份并核对本地预留", () => {
   const onBack = vi.fn();
   render(<CashCalendar onBack={onBack} />);
   fireEvent.click(screen.getByRole("button", { name: "查看示例" }));
@@ -79,7 +79,7 @@ it("日期格只显示当天净额并按方向整格变色，且日历上不再�
   vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => live })));
   useChat.setState({ status: statusOf() });
   render(<CashCalendar onBack={() => {}} />);
-  await screen.findByLabelText("30 天资金日历");
+  await screen.findByLabelText("30 天预算日历");
 
   // 银行代扣那一块按钮已移除：日历上只剩账单本身（右侧详情里的来源照常显示）
   expect(screen.queryByLabelText("银行代扣索引")).toBeNull();
@@ -146,7 +146,7 @@ it("固定收入的日期格与转出同口径（净额带颜色），管理入�
   useChat.setState({ status: statusOf(), send });
   const onBack = vi.fn();
   render(<CashCalendar onBack={onBack} />);
-  await screen.findByLabelText("30 天资金日历");
+  await screen.findByLabelText("30 天预算日历");
 
   // 格子里只有一个数字：8,000 工资 − 3,800 房租 = 净流入 4,200，绿底绿字，
   // 与转出同一套渲染（不再另写一行"入 +¥8,000"）
@@ -182,7 +182,7 @@ it("固定收入的日期格与转出同口径（净额带颜色），管理入�
   fireEvent.change(panel.getByLabelText("金额（元）"), { target: { value: "8000" } });
   fireEvent.change(panel.getByLabelText("每月几号"), { target: { value: "10" } });
   fireEvent.click(panel.getByRole("button", { name: "添加" }));
-  expect(send).toHaveBeenCalledWith("每月 10 日有 8000 元的工资收入，记进资金日历（固定收入）");
+  expect(send).toHaveBeenCalledWith("每月 10 日有 8000 元的工资收入，记进预算日历（固定收入）");
   expect(onBack).toHaveBeenCalled();
 
   fireEvent.click(panel.getByRole("button", { name: "停用「工资」" }));
@@ -209,7 +209,7 @@ it("扣款账户下拉可以切换账户并重算当天净额", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => live })));
   useChat.setState({ status: statusOf() });
   render(<CashCalendar onBack={() => {}} />);
-  await screen.findByLabelText("30 天资金日历");
+  await screen.findByLabelText("30 天预算日历");
 
   const trigger = screen.getByRole("button", { name: /扣款账户/ });
   expect(trigger.getAttribute("aria-expanded")).toBe("false");
