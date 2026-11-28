@@ -1,4 +1,4 @@
-// 中栏：消息流、阶段条、任务岛、输入框。首屏时输入框在空态中间（hero），有对话后落到底部。新内容出现时跟随滚动；用户手动上滚后停止跟随。
+// 中栏：消息流、阶段条、任务岛、输入框。首屏时输入框在空态中间（hero），有对话后落到底部。新内容出现时跟随滚动；用户手动上滚后停止跟随，再发送新消息时回到最新位置并恢复跟随。
 import { useEffect, useRef, useState } from "react";
 import { useChat } from "../store";
 import { Composer, ComposerHint } from "./Composer";
@@ -13,6 +13,17 @@ export function Conversation() {
   const scroller = useRef<HTMLDivElement>(null);
   const [follow, setFollow] = useState(true);
   const empty = messages.length === 0 && !pending;
+  // 「发送了新消息」的信号：只有用户消息条数增加才算，回复、提醒、系统消息都不算；
+  // 切对话/补历史会把条数清零再增长，恢复跟随本来就是那里的行为，不会误伤
+  const userCount = messages.reduce((n, m) => (m.role === "user" ? n + 1 : n), 0);
+  const seenUserCount = useRef(userCount);
+
+  // 上滚看历史后（follow=false）再发送新消息：回到最新位置并恢复跟随——发送是用户主动的动作，
+  // 说明他不再看历史了。只收到新内容（回复/提醒）则不打断阅读位置，维持停止跟随
+  useEffect(() => {
+    if (userCount > seenUserCount.current) setFollow(true);
+    seenUserCount.current = userCount;
+  }, [userCount]);
 
   // 淡入期间内容高度在变：用 ResizeObserver 持续跟随到底部
   useEffect(() => {
