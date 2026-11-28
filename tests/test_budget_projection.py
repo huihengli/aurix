@@ -143,6 +143,65 @@ def test_hold_is_reserved_until_its_release_day() -> None:
     assert days[4].released_holds == (hold,)
 
 
+def test_savings_installment_occupies_from_its_own_day_until_the_deadline() -> None:
+    """自动存钱的一期就是一段 `[since, until)`：只减可支配、不减余额、不进当天净额。
+
+    期次之间不重叠，所以"每天存 20"的合计等于"目标总额"，不会重复计（`docs/自动存钱设计.md` §3.2）。
+    """
+    deadline = date(2026, 12, 4)
+    installments = tuple(
+        Held(
+            id=f"svp_1#{seq}",
+            account_id="acc",
+            name="买手机",
+            amount=D("20.00"),
+            until=deadline,
+            since=date(2026, 11, 29) + timedelta(days=seq - 1),
+        )
+        for seq in (1, 2, 3)
+    )
+    days = project(snapshot(holds=installments), "acc", deadline)
+    # 今天：只有第一期开始占用
+    assert (days[0].savings, days[0].reserved, days[0].spendable) == (
+        D("20.00"),
+        D("20.00"),
+        D("980.00"),
+    )
+    # 余额不被存钱改变，当天净额也不受影响（这不是花掉）
+    assert (days[0].balance, days[0].net) == (D("1000.00"), D("0.00"))
+    # 三期末尾：三期合计 60 元被占住，仍然不重复计
+    assert (days[2].savings, days[2].reserved, days[2].spendable) == (
+        D("20.00"),
+        D("60.00"),
+        D("940.00"),
+    )
+    # 截止日当天整体释放（与预留 until 同一口径）
+    assert (days[-1].savings, days[-1].reserved, days[-1].spendable) == (
+        D("0.00"),
+        D("0.00"),
+        D("1000.00"),
+    )
+
+
+def test_savings_occupation_never_overlaps_a_reservation() -> None:
+    """预留与存钱计划同属"占住的额度"，但各自算各自的：合起来才是可用余额的扣减。"""
+    reserve = Held(
+        id="rsv_1", account_id="acc", name="备用金", amount=D("100.00"), until=date(2026, 12, 5)
+    )
+    saving = Held(
+        id="svp_1#1",
+        account_id="acc",
+        name="买手机",
+        amount=D("200.00"),
+        until=date(2026, 12, 3),
+        since=TODAY,
+    )
+    day = project(snapshot(holds=(reserve, saving)), "acc", TODAY)[0]
+    assert day.reserved == D("300.00")
+    assert day.savings == D("200.00")
+    assert day.spendable == D("700.00")
+
+
 def test_unmapped_bill_shows_but_does_not_touch_the_account_balance() -> None:
     """扣款账户未知的账单列在日历上，但不计入该账户的余额（与前端 forecast 同一口径）。"""
     bill = flow(date_=date(2026, 12, 1), amount="25", account="")

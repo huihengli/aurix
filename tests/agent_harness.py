@@ -25,6 +25,7 @@ from aurix_agent.memory import MemoryStore
 from aurix_agent.policy.inflight import InflightDebits
 from aurix_agent.policy.user_guard import UserGuardStore
 from aurix_agent.reserve import ReservationLedger
+from aurix_agent.savings import SavingsStore
 from aurix_agent.screen import Screener
 from aurix_agent.triggers import Notice, TriggerStore
 from aurix_agent.triggers.engine import TriggerEngine
@@ -65,6 +66,7 @@ class AgentHarness:
     clicks: list[tuple[str, str]] = field(default_factory=list)  # (确认框类型, 用户的操作)
     memory: MemoryStore | None = None
     triggers: TriggerStore | None = None
+    savings: SavingsStore | None = None
     make_engine: Callable[[], TriggerEngine] | None = None
     notices: list[Notice] = field(default_factory=list)  # 引擎发出的主动消息（用户级出口）
     inflight: InflightDebits | None = None  # 按用户共享的在途扣款（跨会话日累计）
@@ -162,6 +164,7 @@ async def agent_harness(
         guard_store = UserGuardStore(":memory:", h.clock) if guard else None
         memory = MemoryStore(h.clock)
         triggers = TriggerStore(h.clock)
+        savings = SavingsStore(h.clock)
         clients: list[BankClient] = []
         delivered: list[Notice] = []
 
@@ -182,6 +185,7 @@ async def agent_harness(
                 ledger=ledger,
                 audit=audit,
                 deliver=delivered.append,
+                savings=savings,
             )
 
         def make(session_id: str) -> Session:
@@ -202,6 +206,7 @@ async def agent_harness(
                 screener=screener,
                 memory=memory,
                 triggers=triggers,
+                savings=savings,
                 on_auth_invalid=on_auth_invalid,
                 inflight=inflight,
             )
@@ -221,6 +226,7 @@ async def agent_harness(
                 triggers=triggers,
                 make_engine=make_engine,
                 notices=delivered,
+                savings=savings,
                 inflight=inflight,
             )
         finally:
@@ -231,5 +237,6 @@ async def agent_harness(
             inflight.close()
             memory.close()
             triggers.close()
+            savings.close()
             if guard_store is not None:
                 guard_store.close()

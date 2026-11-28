@@ -281,8 +281,8 @@ async def test_tier_matrix(row: Row) -> None:
 
 def test_matrix_covers_every_write_tool_in_the_tier_table() -> None:
     """矩阵覆盖了大模型能提交的全部写工具（预留释放在 S7 联动场景里演示；S7 的长期记忆、
-    定时提醒、AA 跟踪、每月固定收入是 Aurix 本地数据，不在赛题分级表里，
-    由 `test_scn_s7_*` 覆盖）。"""
+    定时提醒、AA 跟踪、每月固定收入是 Aurix 本地数据，不在赛题分级表里，自动存钱只在 Aurix
+    账本里占用额度、同样不在分级表里，均由 `test_scn_s7_*` / `test_scn_s13_*` 覆盖）。"""
     from aurix_agent.graph.tools import READ_TOOLS
     from aurix_agent.policy import NOT_PLANNABLE, TOOL_CATALOG
 
@@ -305,6 +305,8 @@ def test_matrix_covers_every_write_tool_in_the_tier_table() -> None:
         "income_create",
         "aa_track",
         "trigger_cancel",
+        "savings_create",
+        "savings_cancel",
     }
     assert leftover == {"reserve_release", "update_payee_alias", "remove_payee", *local}, leftover
     assert {r.steps[0].tool_calls[0].name for r in ROWS if r.tier is None} <= set(READ_TOOLS)
