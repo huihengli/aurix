@@ -102,6 +102,12 @@ _TOOL_ARG_DESC |= {
         ("atm", "ATM 取现开关"),
     )
 }
+_TOOL_ARG_DESC |= {
+    ("income_create", "name"): "收入名称（如 工资、收租）：必须逐字来自用户原话",
+    ("income_create", "amount"): "每月收入金额：必须来自用户原话或 calc",
+    ("income_create", "day_of_month"): "每月几号入账（1–28）：必须是用户原话里说过的日子",
+    ("income_create", "account_id"): "入账账户 ID（可选，必须来自本会话的查询结果）",
+}
 
 
 _LOCAL_SCHEMAS: dict[tuple[str, str], dict[str, Any]] = {
@@ -303,7 +309,8 @@ def read_tool_spec(tool: str, vault: RefVault) -> ToolSpec | None:
 _LOCAL_READ_DESC = {
     "reserve_list": "查询 Aurix 资金预留（本地账本）",
     "trigger_list": (
-        "查询进行中的定时提醒（含定时转账提醒的收款人、金额、下次提醒日）与 AA 收款进度（谁已转来）"
+        "查询进行中的定时提醒（含定时转账提醒的收款人、金额、下次提醒日）、每月固定收入"
+        "（工资、收租：只有金额与每月入账日，只作资金日历的预计入账）与 AA 收款进度（谁已转来）"
     ),
 }
 

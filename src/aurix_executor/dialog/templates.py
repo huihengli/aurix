@@ -251,8 +251,9 @@ AGENT_ACTION_TOOLS: Mapping[str, str] = {
     "reserve_release": "释放 Aurix 资金预留",
     # Aurix 本地的提醒与跟踪：到点只提醒，不会自动办理
     "schedule_create": "设置定时提醒",
+    "income_create": "设置每月固定收入",
     "aa_track": "跟踪 AA 收款",
-    "trigger_cancel": "取消提醒或 AA 跟踪",
+    "trigger_cancel": "取消提醒、AA 跟踪或固定收入",
 }
 
 PLAN_STEP_TOOLS: Mapping[str, str] = {
@@ -297,6 +298,10 @@ PARAM_LABELS: Mapping[str, str] = {
     "schedule": "提醒时间",
     "note": "事项",
     "participants": "收款对象",
+    # 每月固定收入（只进资金日历）
+    "income_name": "收入名称",
+    "income_schedule": "每月入账日",
+    "income_account": "入账账户",
 }
 
 PARAM_MONEY = frozenset({"amount", "single_limit", "daily_limit", "available_after"})
@@ -320,6 +325,11 @@ NOTE_BANK_OTP = "之后还需要在银行确认框中输入短信验证码"
 NOTE_IRREVERSIBLE = "执行后不可撤销"
 # 定时提醒的固定说明：银行不允许 Agent 到点自动执行写操作（`Agent详细设计.md` §10.3）
 SCHEDULE_NOTICE = "到点我只会提醒你，不会自动转账；需要办理时仍由你在确认框里确认。"
+# 每月固定收入的固定说明（§10.4）：它只是日历上的预计入账，不改变任何"能花多少"的判断
+INCOME_NOTICE = (
+    "固定收入只作为资金日历里的预计入账，不会进入可用余额、资金预留或扣款判断；"
+    "到点我也不会自动办理任何操作，是否到账请以流水为准。"
+)
 
 _LONG_DIGITS = re.compile(r"\d{9,}")
 MAX_VALUE_LEN = 100
@@ -339,6 +349,8 @@ STRUCTURED_FORMATS: Mapping[str, re.Pattern[str]] = {
     "shares": re.compile(r"^\d{1,12}(\.\d{1,2})?$"),
     "until": re.compile(r"^\d{4}-\d{2}-\d{2}$"),
     "schedule": re.compile(r"^(每月 \d{1,2} 日|\d{4}-\d{2}-\d{2})$"),
+    "income_schedule": re.compile(r"^每月 \d{1,2} 日$"),
+    "income_account": re.compile(_MASKED),
     "birthday": re.compile(r"^(\d{4}-)?\d{2}-\d{2}$"),
     "holding": re.compile(r"^[a-z]{1,5}_[A-Za-z0-9]{1,40}$"),
     "mandate": re.compile(r"^[a-z]{1,5}_[A-Za-z0-9]{1,40}$"),

@@ -343,6 +343,15 @@ class TriggerEngine:
             self._emit(out, Notice(f"aa_expired:{a.id}", "aa_expired", text))
 
     async def _schedule_due(self, out: list[Notice], s: Schedule, today: date) -> None:
+        if s.kind == "income":
+            # 每月固定收入只进资金日历：到点不推消息、不办理任何操作，只把下次入账日推进。
+            # 也不因为"日期到了"就说钱到账了——是否到账只能看流水（§4.6）。
+            self.triggers.advance(s, today)
+            self.audit.append(
+                AuditEvent.TRIGGER,
+                {"schedule": s.id, "kind": "income", "fired": s.next_date.isoformat()},
+            )
+            return
         key = f"schedule:{s.id}:{s.next_date.isoformat()}"
         if s.kind == "transfer":
             payee = (await self._payee_map()).get(str(s.payee_id))
