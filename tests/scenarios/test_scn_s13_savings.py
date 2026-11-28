@@ -220,6 +220,12 @@ async def test_savings_list_and_cancel_release_the_occupation() -> None:
         assert a.bank.balances["acc_001"] == balance_before
         assert a.exec_calls() == 0
         assert v1_writes(a) == 0
+        # 服务卡片：数字直接取自账本，不经大模型（正文说错也不影响卡片）
+        (card,) = [c for c in listed.cards if c["type"] == "savings"]
+        assert card["purpose"] == "买手机" and card["saved"] == "20.00"
+        assert card["target"] == "200.00" and card["per_amount"] == "20.00"
+        assert card["next_date"] == "2026-11-02" and card["deadline"] == "2026-11-11"
+        assert card["account_tail"] == "1001"
 
         a.script(
             [

@@ -6,9 +6,9 @@
 `bills`（预计支出）与 `incomes`（预计入账）是两类东西：后者只作展示口径，不进 `spendable`
 （`docs/前端设计.md` 预算日历）。
 
-自动存钱（`docs/自动存钱设计.md` §7）单列：`savingsPlans` 是计划摘要、`savings` 是窗口内的期次。
-它**不进 `bills`**（那不是花钱，是自己的钱挪进信封），只从可支配里扣——口径在 `Snapshot.holds`
-里，所以日期格的当天净额不受影响。
+自动存钱（`docs/自动存钱设计.md` §7、`docs/前端设计.md` 自动存钱）单列：`savingsPlans` 是计划摘要、
+`savings` 是期次（含已经到期、仍在占用期的那几期，页面据此算"可支配"）。它**不进 `bills`**
+（那不是花钱，是自己的钱挪进信封），也不混进 `reservations`：日期格的当天净额因此不受影响。
 """
 
 from __future__ import annotations
@@ -86,11 +86,13 @@ async def cash_calendar(engine: TriggerEngine) -> dict[str, Any]:
             if hold.since is None
         ],
         "savingsPlans": [_saving_plan(plan) for plan in plans],
+        # 期次连**已经到期、仍在占用期**的一起给（只卡上界 `due_date <= end`）：页面的"可支配"
+        # 要减掉仍在占用期的那些，昨天占住的那一期今天还在占（`docs/前端设计.md` 自动存钱）
         "savings": [
             _saving_item(plan, item.due_date, item.amount, item.status.value)
             for plan in plans
             for item in plan.installments
-            if item.status is not InstallmentStatus.MISSED and today <= item.due_date < end
+            if item.status is not InstallmentStatus.MISSED and item.due_date <= end
         ],
         "mandateSummary": {
             "received": snapshot.mandate_received,

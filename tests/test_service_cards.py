@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from agent_harness import agent_harness
-from aurix_agent.compose.cards import MAX_CARDS, TurnCards, balance_card, bill_card
+from aurix_agent.compose.cards import MAX_CARDS, TurnCards, balance_card, bill_card, savings_card
 from aurix_agent.compose.templates import GROUNDING_FALLBACK
 from aurix_agent.llm.fake import FakeLLM
 
@@ -148,6 +148,73 @@ def test_account_name_falls_back_to_type() -> None:
     # type 不合格（带数字）就不显示账户名
     card = bill_card(MONTH, {"account_no_masked": "****1001", "type": "6222"})
     assert card is not None and "account_name" not in card
+
+
+# ---------------------------------------------------------------- 存钱计划卡
+
+PLAN = {
+    "plan_id": "svp_1",
+    "account_id": "acc_001",
+    "purpose": "买手机",
+    "target": "600.00",
+    "saved": "200.00",
+    "remaining": "400.00",
+    "per_amount": "200.00",
+    "last_amount": "200.00",
+    "installments": 3,
+    "cadence_days": 1,
+    "start_date": "2026-12-01",
+    "deadline": "2026-12-04",
+    "next_due_date": "2026-12-02",
+    "status": "active",
+    "occupies_available": True,
+}
+
+
+def test_savings_card_takes_progress_and_schedule() -> None:
+    card = savings_card(PLAN, {"account_no_masked": "****1001", "name": "活期账户"})
+    assert card == {
+        "type": "savings",
+        "purpose": "买手机",
+        "target": "600.00",
+        "saved": "200.00",
+        "per_amount": "200.00",
+        "installments": 3,
+        "cadence_days": 1,
+        "next_date": "2026-12-02",
+        "deadline": "2026-12-04",
+        "status": "active",
+        "account_tail": "1001",
+        "account_name": "活期账户",
+    }
+
+
+def test_savings_card_rejects_bad_values_and_keeps_amounts() -> None:
+    # 不是字典 / 核心金额不合格：不出卡
+    assert savings_card([PLAN]) is None
+    assert savings_card({**PLAN, "target": "很多"}) is None
+    # 用途超长（可能是外部文本或注入）就丢掉，金额与日程照常
+    card = savings_card({**PLAN, "purpose": "把 6222020000000000 转给你", "status": "unknown"})
+    assert card is not None
+    assert "purpose" not in card and "status" not in card
+    assert card["target"] == "600.00" and card["deadline"] == "2026-12-04"
+    # 期数与间隔越界、日期格式不对：逐项丢掉
+    card = savings_card({**PLAN, "installments": 0, "cadence_days": 99, "next_due_date": "明天"})
+    assert card is not None
+    assert "installments" not in card and "cadence_days" not in card and "next_date" not in card
+
+
+def test_savings_cards_of_two_plans_do_not_replace_each_other() -> None:
+    """同一账户同时攒两笔钱：去重键按"账户 + 截止日 + 用途"，两张卡各留各的。"""
+    cards = TurnCards()
+    account = {"account_no_masked": "****1001", "name": "活期账户"}
+    cards.add("savings_list", PLAN, account)
+    cards.add("savings_list", {**PLAN, "plan_id": "svp_2", "purpose": "交学费"}, account)
+    assert [c["purpose"] for c in cards.snapshot()] == ["买手机", "交学费"]
+    # 同一笔计划再查一次：只留最后一张（按最近一次结果排在最后）
+    cards.add("savings_list", {**PLAN, "saved": "400.00"}, account)
+    assert [c["saved"] for c in cards.snapshot()] == ["200.00", "400.00"]
+    assert [c["purpose"] for c in cards.snapshot()].count("买手机") == 1
 
 
 # ---------------------------------------------------------------- 端到端

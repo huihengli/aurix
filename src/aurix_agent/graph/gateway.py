@@ -266,6 +266,11 @@ class ToolGateway:
         data = [p.view() for p in found]
         st.savings_ids_seen.update(p.id for p in found)
         st.provenance.observe_tool_result("savings_list", data)
+        # 服务卡片：每个计划一张（数字取自本地账本，不经大模型），每轮最多 MAX_CARDS 张
+        for plan in found:
+            self.cards.add(
+                "savings_list", plan.view(), self._account_of({"account_id": plan.account_id})
+            )
         self.audit.append(AuditEvent.TOOL_CALL, {"tool": "savings_list", "count": len(data)})
         return ToolOutcome("savings_list", True, wrap("savings_list", data, []), data)
 

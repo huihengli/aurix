@@ -146,7 +146,47 @@ def bill_card(data: Any, account: Mapping[str, Any] | None = None) -> dict[str, 
     return card
 
 
-_BUILDERS = {"get_balance": balance_card, "bill_report": bill_card}
+def savings_card(data: Any, account: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+    """`savings_list` 的一条计划 → 存钱计划卡：目标、已攒、每期、下一期与截止日。
+
+    数字全部来自本地账本（`savings/model.py` 的 `view()`），不经大模型；用途是用户原话，
+    和品类名一样按短标签校验（可能被丢掉，但金额照常显示）。
+    """
+    if not isinstance(data, Mapping):
+        return None
+    target, saved = _money(data.get("target")), _money(data.get("saved"))
+    if target is None or saved is None:
+        return None
+    card: dict[str, Any] = {"type": "savings", "target": target, "saved": saved}
+    if (purpose := _label(data.get("purpose"))) is not None:
+        card["purpose"] = purpose
+    if (per := _money(data.get("per_amount"))) is not None:
+        card["per_amount"] = per
+    # `savings_list` 的视图里叫 next_due_date；卡片对外统一叫 next_date
+    for key, raw in (
+        ("next_date", data.get("next_due_date") or data.get("next_date")),
+        ("deadline", data.get("deadline")),
+    ):
+        if isinstance(raw, str) and _DATE.match(raw):
+            card[key] = raw
+    for key, low, high in (("installments", 1, 366), ("cadence_days", 1, 30)):
+        v = data.get(key)
+        if isinstance(v, int) and not isinstance(v, bool) and low <= v <= high:
+            card[key] = v
+    status = data.get("status")
+    if status in _SAVINGS_STATUS:
+        card["status"] = status
+    _account(card, account)
+    return card
+
+
+_SAVINGS_STATUS = frozenset({"active", "at_risk", "completed", "expired", "cancelled"})
+
+_BUILDERS = {
+    "get_balance": balance_card,
+    "bill_report": bill_card,
+    "savings_list": savings_card,
+}
 
 
 def card_from_tool(
@@ -157,10 +197,15 @@ def card_from_tool(
 
 
 def card_key(card: Mapping[str, Any]) -> str:
-    """同一轮里同一账户的余额、同一账户同一期间的账单只留最后一张（不同账户各留各的）。"""
+    """同一轮里同一账户的余额、同一账户同一期间的账单只留最后一张（不同账户各留各的）。
+
+    存钱计划按"账户 + 截止日 + 用途"区分：同一账户可以同时有几个计划（比如攒手机与攒学费）。
+    """
     tail = card.get("account_tail", "")
     if card.get("type") == "balance":
         return f"balance:{tail}"
+    if card.get("type") == "savings":
+        return f"savings:{tail}:{card.get('deadline', '')}:{card.get('purpose', '')}"
     return f"bill:{tail}:{card.get('period', '')}:{card.get('from', '')}"
 
 
