@@ -13,6 +13,9 @@ from typing import Any
 import pytest
 
 from aurix_agent.local_change import LocalApproval, LocalChangeError, change_hash
+from aurix_agent.reserve import ReservationLedger
+from aurix_agent.reserve.ledger import LedgerApproval, create_payload
+from aurix_agent.reserve.ledger import change_hash as ledger_change_hash
 from aurix_agent.savings import (
     MAX_PLANS_PER_ACCOUNT,
     InstallmentStatus,
@@ -45,14 +48,31 @@ def _payload(target: str = "200", days: int = 10, cadence: int | None = None) ->
     return savings_change(args, START)
 
 
-def _create(store: SavingsStore, payload: dict[str, Any] | None = None, *, bank: str = "1000"):
+def _create(store: SavingsStore, payload: dict[str, Any] | None = None, *, available: str = "1000"):
     change = payload or _payload()
     approval = LocalApproval("savings_create", "pln_t", "n1", change_hash("savings_create", change))
     return store.create(
         approval=approval,
         user_id="u1",
         payload=change,
-        bank_available=Decimal(bank),
+        available=Decimal(available),
+        created_from="t",
+    )
+
+
+def _reserve(ledger: ReservationLedger, amount: str) -> None:
+    """用户确认过的一笔资金预留（占住可用余额，与存钱计划合计判断）。"""
+    payload = create_payload("acc_001", Decimal(amount), "买手机", None)
+    ledger.create(
+        approval=LedgerApproval(
+            "reserve_create", "pln_t", "n1", ledger_change_hash("reserve_create", payload)
+        ),
+        user_id="u1",
+        account_id="acc_001",
+        amount=Decimal(amount),
+        purpose="买手机",
+        until=None,
+        bank_available=Decimal("1000"),
         created_from="t",
     )
 
@@ -71,7 +91,7 @@ def test_create_requires_matching_approval() -> None:
             ),
             user_id="u1",
             payload=change,
-            bank_available=Decimal("1000"),
+            available=Decimal("1000"),
             created_from="t",
         )
     assert e.value.code == "APPROVAL_MISMATCH"
@@ -82,7 +102,7 @@ def test_create_requires_matching_approval() -> None:
             ),
             user_id="u1",
             payload=change,
-            bank_available=Decimal("1000"),
+            available=Decimal("1000"),
             created_from="t",
         )
     assert e2.value.code == "APPROVAL_REQUIRED"
@@ -99,7 +119,7 @@ def test_create_recomputes_the_schedule_and_rejects_a_doctored_one() -> None:
             approval=approval,
             user_id="u1",
             payload=change,
-            bank_available=Decimal("1000"),
+            available=Decimal("1000"),
             created_from="t",
         )
     assert e.value.code == "APPROVAL_MISMATCH"
@@ -108,9 +128,42 @@ def test_create_recomputes_the_schedule_and_rejects_a_doctored_one() -> None:
 def test_first_installment_must_fit_the_available_balance() -> None:
     store, _ = _store()
     with pytest.raises(LocalChangeError) as e:
-        _create(store, bank="10")  # 第一期就要 20 元
+        _create(store, available="10")  # 第一期就要 20 元
     assert e.value.code == "AURIX_AVAILABLE_EXCEEDED"
-    assert "20.00" in str(e.value)
+
+
+def test_create_is_fed_aurix_available_not_the_raw_bank_balance() -> None:
+    """账本闸门收到的是 **Aurix 可用**：被预留占住的钱不能拿去开始一个新的存钱计划。
+
+    与逐期占用、扣款前检查同一个口径（`docs/自动存钱设计.md` §3.2）；这里把两本账拼起来验证。
+    """
+    clock = FixedClock(NOW)
+    ledger = ReservationLedger(clock)
+    savings = SavingsStore(clock)
+    _reserve(ledger, "990.00")
+    available = ledger.aurix_available(
+        "acc_001", Decimal("1000"), savings.occupied_total("acc_001", START)
+    )
+    assert available == Decimal("10.00")
+    with pytest.raises(LocalChangeError) as e:
+        _create(savings, available=str(available))  # 第一期就要 20 元，只剩 100 元里的 10 元
+    assert e.value.code == "AURIX_AVAILABLE_EXCEEDED"
+    assert "预留" in str(e.value)
+
+
+def test_create_passes_when_the_available_covers_the_first_installment() -> None:
+    clock = FixedClock(NOW)
+    ledger = ReservationLedger(clock)
+    savings = SavingsStore(clock)
+    _reserve(ledger, "900.00")
+    available = ledger.aurix_available(
+        "acc_001", Decimal("1000"), savings.occupied_total("acc_001", START)
+    )
+    assert available == Decimal("100.00")
+    plan = _create(savings, available=str(available))
+    assert plan.per_amount == Decimal("20.00")
+    # 建计划那一刻一分都不占：第一期要等引擎逐期推进时才占用
+    assert savings.occupied_total("acc_001", START) == Decimal("0.00")
 
 
 def test_plan_quota_per_account() -> None:

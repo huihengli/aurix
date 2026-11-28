@@ -205,10 +205,15 @@ class SavingsStore:
         approval: LocalApproval,
         user_id: str,
         payload: Mapping[str, Any],
-        bank_available: Decimal,
+        available: Decimal,
         created_from: str,
     ) -> SavingsPlan:
-        """按确认过的日程建计划。分摊逐项重算一遍，与哈希里的那份逐字段比。"""
+        """按确认过的日程建计划。分摊逐项重算一遍，与哈希里的那份逐字段比。
+
+        `available` 是**已经扣完所有占用的 Aurix 可用**（由调用方用
+        `ledger.aurix_available(account, bank, savings_reserved)` 算好）：预留、其它存钱计划、
+        未终态扣款都要减掉。账本这道闸门不能比校验层松——第一期的钱存不上，就不该建计划。
+        """
         purpose = str(payload.get("purpose", "")).strip()
         if not purpose or len(purpose) > MAX_PURPOSE_LEN:
             raise LocalChangeError("PURPOSE_INVALID", f"存钱用途须为 1–{MAX_PURPOSE_LEN} 字")
@@ -241,13 +246,12 @@ class SavingsStore:
                 raise LocalChangeError(
                     "SAVINGS_QUOTA", f"每个账户最多 {MAX_PLANS_PER_ACCOUNT} 个进行中的存钱计划"
                 )
-            occupied = self.occupied_total(account_id, sched.start)
-            usable = bank_available - occupied
-            if sched.per_amount > usable:
+            if sched.per_amount > available:
                 raise LocalChangeError(
                     "AURIX_AVAILABLE_EXCEEDED",
                     f"第一期就要存 {money(sched.per_amount)} 元，超过可用余额"
-                    f"（已扣除预留与其它存钱计划），差 {money(sched.per_amount - usable)} 元；"
+                    f"（已扣除预留、其它存钱计划与未确认的扣款），"
+                    f"差 {money(sched.per_amount - available)} 元；"
                     "把期限拉长、目标调小，或先补足余额",
                 )
             plan_id = PLAN_PREFIX + secrets.token_hex(4)

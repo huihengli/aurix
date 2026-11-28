@@ -1141,11 +1141,17 @@ class PlanExecutor:
                 if bank is None:
                     self._fail(nr, "BALANCE_UNKNOWN", "需要先查询付款账户的余额（get_balance）")
                     return
+                # 与逐期占用、扣款前检查同一口径：预留、其它存钱计划、未终态扣款都要减掉
+                occupied = (
+                    st.savings.occupied_total(account, st.clock.now().date())
+                    if st.savings is not None
+                    else Decimal("0.00")
+                )
                 plan = st.savings.create(
                     approval=approval,
                     user_id=st.user_id,
                     payload=change,
-                    bank_available=bank,
+                    available=st.ledger.aurix_available(account, bank, occupied),
                     created_from=f"{run.plan_id}/turn={run.turn}",
                 )
             else:
