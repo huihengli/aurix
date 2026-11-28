@@ -327,7 +327,7 @@ class AgentLoop:
                 outcome = await self.gateway.call(call.name, coerce_ints(args))
                 if outcome.ok:
                     read_ok = True
-                    evidence.add_data(outcome.data)
+                    evidence.add_data(outcome.data, scope=outcome.scope)
                 messages.append(_tool(call, outcome.content))
         return done("final", text=LOOP_EXHAUSTED_TEXT)
 

@@ -26,6 +26,7 @@ from aurix_agent.analysis.tools import ALL_ACCOUNTS, ANALYSIS_TOOLS, BillAnalyst
 from aurix_agent.audit import AuditEvent, AuditLog
 from aurix_agent.bank import BankClient, BankError, ErrorCode
 from aurix_agent.compose.cards import TurnCards
+from aurix_agent.compose.scope import Scope, from_tool_args
 from aurix_agent.graph.state import SessionState
 from aurix_agent.graph.tools import READ_TOOLS, strip_nulls
 from aurix_agent.ingress.guard import scan_data
@@ -87,6 +88,8 @@ class ToolOutcome:
     content: str  # 交给大模型的文本（已包数据边界）
     data: Any = None  # 已清洗（号码换成引用）的数据，回复溯源用
     flagged: list[str] = field(default_factory=list)
+    # 这次结果里的数字属于哪个账户 / 收支方向 / 期间（回复的期间归属核对用，见 compose/scope.py）
+    scope: Scope | None = None
 
 
 def _money(value: Any) -> Decimal | None:
@@ -207,7 +210,8 @@ class ToolGateway:
             AuditEvent.TOOL_CALL,
             {"tool": name, "args": args, "request_id": result.request_id, "flagged": flagged},
         )
-        return ToolOutcome(name, True, wrap(name, clean, flagged), clean, flagged)
+        scope = from_tool_args(report.args, known_accounts=tuple(self.state.accounts))
+        return ToolOutcome(name, True, wrap(name, clean, flagged), clean, flagged, scope)
 
     def _refuse(
         self, name: str, code: str, message: str, details: Mapping[str, Any] | None = None
@@ -288,8 +292,14 @@ class ToolGateway:
             AuditEvent.TOOL_CALL,
             {"tool": name, "args": dict(args), **run.audit, "flagged": flagged},
         )
+        scope = from_tool_args(args, known_accounts=tuple(self.state.accounts))
         return ToolOutcome(
-            name, True, wrap(name, clean, flagged), _evidence(name, clean, args), flagged
+            name,
+            True,
+            wrap(name, clean, flagged),
+            _evidence(name, clean, args),
+            flagged,
+            scope,
         )
 
     async def _wealth(self, name: str, args: Mapping[str, Any]) -> ToolOutcome:

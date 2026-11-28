@@ -113,7 +113,7 @@ HandoffSink = Callable[[dict[str, Any]], None]
 # 的占比）时给：整段账单回答因为一个占比被丢弃不划算（审计 trc_3176a7ca545c61ac 里 15 个数字
 # 只错了一个 0.9%），但声称类、内部文字类问题重写第二次也救不回来
 MAX_GROUNDING_REWRITES = 2
-NUMBER_KINDS = frozenset({"unsourced_number", "misattributed_number"})
+NUMBER_KINDS = frozenset({"unsourced_number", "misattributed_number", "mismatched_scope"})
 
 
 @dataclass
@@ -736,6 +736,10 @@ class Session:
         for tool, display in _executed_displays(self.state):
             ev.add_executed(tool, display)
         ev.add_data([self.state.accounts, self.state.payees, self.state.cards])
+        # 银行的今天与本人账户的尾号 / 展示名：回复里"本月""活期账户"这类说法靠它们解析
+        ev.today = self.state.clock.now().date()
+        for account in self.state.accounts.values():
+            ev.add_account(account)
         for name in self.state.merchants.values():
             ev.add_entity(name)
         ev.add_text(self.state.clock.now().date().isoformat())
