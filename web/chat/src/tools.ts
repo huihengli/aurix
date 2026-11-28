@@ -42,6 +42,18 @@ const LABELS: Record<string, string> = {
   get_events: "银行事件",
   get_operation: "查询操作",
   cancel_operation: "撤销操作",
+  // Aurix 本地数据（记忆、提醒、固定收入）：卡片与节点上不能出现裸工具名
+  reserve_list: "资金预留",
+  reserve_create: "创建资金预留",
+  reserve_release: "释放资金预留",
+  remember_relation: "记住关系",
+  remember_preference: "记住偏好",
+  forget_memory: "忘掉记忆",
+  schedule_create: "设置定时提醒",
+  income_create: "创建收入",
+  aa_track: "跟踪 AA 收款",
+  trigger_list: "提醒与跟踪",
+  trigger_cancel: "取消提醒",
 };
 
 export function toolLabel(tool: string): string {
@@ -49,6 +61,7 @@ export function toolLabel(tool: string): string {
   if (tool.startsWith("reserve_")) return "资金预留";
   if (tool.startsWith("memory_")) return "长期记忆";
   if (tool.startsWith("trigger_")) return "定时提醒";
+  if (tool.startsWith("income_")) return "固定收入";
   return tool;
 }
 
