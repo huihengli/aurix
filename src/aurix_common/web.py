@@ -105,7 +105,7 @@ def install_security_headers(
         if no_store:
             resp.headers["Cache-Control"] = "no-store"
         elif cache_control:
-            resp.headers["Cache-Control"] = cache_control
+            resp.headers.setdefault("Cache-Control", cache_control)
         return resp
 
 

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import httpx
@@ -10,6 +12,8 @@ from pydantic import SecretStr
 
 from aurix_agent.llm.client import LLMRequest, LLMResponse
 from aurix_agent.llm.fake import FakeLLM
+from aurix_agent.provenance import add_months
+from aurix_agent.reserve.ledger import LedgerApproval, change_hash, create_payload
 from aurix_agent.runtime.app import create_app
 from aurix_agent.runtime.credentials import AgentIdentity
 from aurix_common.config import RuntimeSettings
@@ -82,6 +86,8 @@ async def test_chat_endpoint_end_to_end(tmp_path: Path) -> None:
             r = await rt.post("/chat", json={"session_id": "s1", "text": "我还有多少钱"})
             assert r.status_code == 409 and r.json()["code"] == "NOT_AUTHORIZED"
 
+            assert (await rt.get("/cash-calendar")).status_code == 401
+
             # 授权接入：执行器转交的 Agent 令牌与通道密钥（与 harness 中执行器签发的是同一枚）
             cred = h.credentials.current()
             assert cred is not None
@@ -102,6 +108,49 @@ async def test_chat_endpoint_end_to_end(tmp_path: Path) -> None:
             r = await rt.post("/chat", json={"session_id": "s1", "text": "我还有多少钱"})
             assert r.status_code == 200, r.text
             assert "50800.00" in r.json()["reply"]
+
+            amount = Decimal("200.00")
+            due = h.clock.now().date() + timedelta(days=3)  # 到期释放日：当天到期、当天释放
+            purpose = "交通备用金"
+            payload = create_payload("acc_001", amount, purpose, due)
+            reservation = app.state.runtime.ledger.create(
+                approval=LedgerApproval(
+                    "reserve_create", "pln_test", "n1", change_hash("reserve_create", payload)
+                ),
+                user_id=USER_ID,
+                account_id="acc_001",
+                amount=amount,
+                purpose=purpose,
+                until=due,
+                bank_available=Decimal("50800"),
+                created_from="test",
+            )
+            assert isinstance(h.bank, FakeLantaiV1)
+            next_monthly = due + timedelta(days=1)
+            old_date = add_months(next_monthly, -1)
+            h.bank.mandates[0]["next_debit_date"] = old_date.isoformat()
+            calendar = await rt.get("/cash-calendar")
+            assert calendar.status_code == 200, calendar.text
+            assert calendar.headers["cache-control"] == "no-store"
+            snapshot = calendar.json()
+            assert snapshot["today"] == h.clock.now().date().isoformat()
+            assert any(
+                a["id"] == "acc_001" and a["available"] == "50800" for a in snapshot["accounts"]
+            )
+            monthly = next(bill for bill in snapshot["bills"] if bill["id"] == "apy_001")
+            assert monthly["date"] == add_months(old_date, 1).isoformat()
+            assert monthly["projected"] is True
+            assert monthly["reminderSet"] is False
+            assert snapshot["reservations"] == [
+                {
+                    "id": reservation.id,
+                    "account": "acc_001",
+                    "name": purpose,
+                    "amount": "200.00",
+                    "until": due.isoformat(),
+                }
+            ]
+            assert AGENT_TOKEN not in calendar.text
 
             task = asyncio.create_task(
                 rt.post("/chat", json={"session_id": "s1", "text": "给李四转200"})

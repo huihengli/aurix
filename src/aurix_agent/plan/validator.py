@@ -396,11 +396,11 @@ class _Checker:
         try:
             d = date.fromisoformat(str(until))
         except ValueError:
-            self.add("DATE_INVALID", "到期日必须是 ISO 日期（YYYY-MM-DD）", nid, "until")
+            self.add("DATE_INVALID", "到期释放日必须是 ISO 日期（YYYY-MM-DD）", nid, "until")
             return
         today = self.ctx.clock.now().date()
         if not today <= d <= today + timedelta(days=MAX_DAYS):
-            self.add("DATE_INVALID", f"到期日须在今天到 {MAX_DAYS} 天之内", nid, "until")
+            self.add("DATE_INVALID", f"到期释放日须在今天到 {MAX_DAYS} 天之内", nid, "until")
 
     # ---- `$` 引用、条件、循环 ----
 

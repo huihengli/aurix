@@ -1,0 +1,182 @@
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import type { Status } from "../chat/src/api";
+import { CashCalendar } from "../chat/src/components/CashCalendar";
+import { useChat } from "../chat/src/store";
+
+const statusOf = (over: Partial<Status> = {}): Status => ({
+  bank_time: "2026-12-01T09:00:00+08:00",
+  authorized: true,
+  grant_id: "grt_x",
+  expires_at: null,
+  auth_state: "ok",
+  auth_error: null,
+  auth_checked_at: null,
+  executor_online: true,
+  executor_linked: true,
+  vault_key_ephemeral: false,
+  ...over,
+});
+
+afterEach(() => {
+  cleanup();
+  useChat.setState({ status: null });
+  vi.unstubAllGlobals();
+});
+
+it("在独立资金日历上核对缺口、切换月份并核对本地预留", () => {
+  const onBack = vi.fn();
+  render(<CashCalendar onBack={onBack} />);
+  fireEvent.click(screen.getByRole("button", { name: "查看示例" }));
+  expect(screen.getByText("未来 7 天 · 3 笔待支付")).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "上个月" }));
+  expect(screen.getByRole("heading", { name: "2026 年 11 月" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: /12 月 3 日预计差.*420/ }));
+  expect(screen.getByRole("heading", { name: "2026 年 12 月" })).toBeTruthy();
+  expect(within(screen.getByLabelText("资金去留")).getByText("信用卡还款")).toBeTruthy();
+
+  const details = within(screen.getByLabelText("资金去留"));
+  // 详情里的金额按方向着色：支出红、到期释放（收入）绿
+  expect(details.getByText("信用卡还款")).toBeTruthy();
+  expect(details.getByText("−¥1,260").className).toContain("text-red");
+  expect(details.getByText("+¥200").className).toContain("text-green");
+  expect(details.getByText("Aurix 本地预留 · 已到期释放")).toBeTruthy();
+  // 格子里只显示当天净额：12-03 信用卡还款 1,260 与预留释放 200 相抵
+  const payment = screen.getByRole("button", { name: /12 月 3 日，当天净流出/ });
+  expect(within(payment).getByText("−¥1,060")).toBeTruthy();
+  expect(within(payment).queryByText("−¥1,260")).toBeNull();
+  expect(within(payment).queryByText("+¥200")).toBeNull();
+  expect(within(payment).getAllByText(/¥/)).toHaveLength(1);
+  const rent = screen.getByRole("button", { name: /12 月 1 日，当天净流出/ });
+  expect(within(rent).getByText("−¥3,800")).toBeTruthy();
+  expect(within(rent).queryByText("¥3,800")).toBeNull();
+  fireEvent.click(rent);
+  expect(details.getByText("房租")).toBeTruthy();
+  expect(details.getByText("交通备用金")).toBeTruthy();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "返回对话" }));
+  expect(onBack).toHaveBeenCalledOnce();
+});
+
+it("日期格只显示当天净额并按方向整格变色，且日历上不再列银行代扣按钮", async () => {
+  const live = {
+    today: "2026-12-01",
+    accounts: [{ id: "acc_1", name: "主账户", available: "5000" }],
+    bills: [
+      { id: "rent", account: "acc_1", date: "2026-12-02", amount: "3800", name: "房租", source: "澜台代扣" },
+      { id: "card", account: "acc_1", date: "2026-12-03", amount: "100", name: "信用卡还款", source: "澜台定时转账" },
+      { id: "cloud", account: "acc_1", date: "2026-12-04", amount: "9.9", name: "澜云盘", source: "澜台代扣" },
+      // 定时转账提醒：只提醒、不自动转出，也不是预留
+      { id: "plan1", account: "acc_1", date: "2026-12-06", amount: "50", name: "转给李四", source: "Aurix 定时转账提醒", remindOnly: true },
+    ],
+    mandateSummary: { received: 3, unusable: 1 },
+    reservations: [
+      { id: "trip", account: "acc_1", name: "交通备用金", amount: "200", until: "2026-12-03" },
+      { id: "buffer", account: "acc_1", name: "备用金", amount: "300", until: "2026-12-05" },
+    ],
+  };
+  vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => live })));
+  useChat.setState({ status: statusOf() });
+  render(<CashCalendar onBack={() => {}} />);
+  await screen.findByLabelText("30 天资金日历");
+
+  // 银行代扣那一块按钮已移除：日历上只剩账单本身（右侧详情里的来源照常显示）
+  expect(screen.queryByLabelText("银行代扣索引")).toBeNull();
+  expect(screen.queryByText(/^银行代扣/)).toBeNull();
+  expect(screen.queryByRole("button", { name: /房租 ¥3,800/ })).toBeNull();
+
+  // 格子只放当天净额（支出与预留释放相抵），整格按净额方向变色：净流出红、净流入绿
+  const rentCell = screen.getByRole("button", { name: /12 月 2 日，当天净流出 ¥3,800/ });
+  expect(rentCell.className).toContain("bg-red-soft");
+  expect(within(rentCell).getByText("−¥3,800")).toBeTruthy();
+  // 12-03：信用卡还款 100 与预留释放 200 相抵，净流入 100
+  const cardCell = screen.getByRole("button", { name: /12 月 3 日，当天净流入 ¥100/ });
+  expect(cardCell.className).toContain("bg-green-soft");
+  expect(within(cardCell).getAllByText(/¥/)).toHaveLength(1);
+  expect(within(cardCell).getByText("+¥100")).toBeTruthy();
+  const cloudCell = screen.getByRole("button", { name: /12 月 4 日，当天净流出 ¥9.90/ });
+  expect(cloudCell.className).toContain("bg-red-soft");
+  const bufferCell = screen.getByRole("button", { name: /12 月 5 日，当天净流入 ¥300/ });
+  expect(bufferCell.className).toContain("bg-green-soft");
+  // 不再用渐变底色：每格只有一种底色
+  for (const cell of within(screen.getByLabelText("2026-12 日历")).getAllByRole("button")) {
+    expect(cell.className).not.toContain("from-red-soft");
+    expect(cell.className).not.toContain("bg-linear-to");
+  }
+
+  // 到期释放日就是 until 那天：占用期的最后一天显示"预留"，当天显示"释放"，不会两天各出现一次
+  fireEvent.click(cloudCell);
+  const held = within(screen.getByLabelText("资金去留"));
+  expect(held.getByText("备用金")).toBeTruthy();
+  expect(held.getByText("Aurix 本地预留 · 12 月 5 日 到期释放")).toBeTruthy();
+  expect(held.getByText("−¥9.90").className).toContain("text-red");
+  expect(held.queryByText(/^\+/)).toBeNull();
+  expect(held.queryByText("Aurix 本地预留 · 已到期释放")).toBeNull();
+
+  fireEvent.click(bufferCell);
+  const freed = within(screen.getByLabelText("资金去留"));
+  expect(freed.getByText("+¥300").className).toContain("text-green");
+  expect(freed.getByText("Aurix 本地预留 · 已到期释放")).toBeTruthy();
+  // 同一笔预留当天只出现一次：12-05 只剩"释放"这一条，没有再列成"预留至 12 月 5 日"
+  expect(freed.getAllByText("备用金")).toHaveLength(1);
+  expect(freed.queryByText(/12 月 5 日 到期释放/)).toBeNull();
+
+  // 定时转账提醒在详情里写明"只提醒、不会自动转出"，不会让人误以为钱已经预留/扣掉
+  fireEvent.click(screen.getByRole("button", { name: /12 月 6 日，当天净流出 ¥50/ }));
+  const reminder = within(screen.getByLabelText("资金去留"));
+  expect(reminder.getByText("转给李四")).toBeTruthy();
+  expect(reminder.getByText("Aurix 定时转账提醒 · 到点只提醒，确认后才转出")).toBeTruthy();
+});
+
+it("扣款账户下拉可以切换账户并重算当天净额", async () => {
+  const live = {
+    today: "2026-12-01",
+    accounts: [
+      { id: "acc_1", name: "活期账户 ****1001", available: "5000" },
+      { id: "acc_2", name: "储蓄账户 ****1002", available: "800" },
+    ],
+    bills: [
+      { id: "rent", account: "acc_1", date: "2026-12-02", amount: "3800", name: "房租", source: "澜台代扣" },
+    ],
+    reservations: [],
+  };
+  vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => live })));
+  useChat.setState({ status: statusOf() });
+  render(<CashCalendar onBack={() => {}} />);
+  await screen.findByLabelText("30 天资金日历");
+
+  const trigger = screen.getByRole("button", { name: /扣款账户/ });
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  expect(screen.queryByRole("listbox")).toBeNull();
+  expect(screen.getByRole("button", { name: /12 月 2 日，当天净流出 ¥3,800/ })).toBeTruthy();
+
+  // 展开后是自绘的 listbox：每项带账户名与可用余额
+  fireEvent.click(trigger);
+  expect(trigger.getAttribute("aria-expanded")).toBe("true");
+  const list = screen.getByRole("listbox", { name: "扣款账户" });
+  expect(within(list).getAllByRole("option")).toHaveLength(2);
+  const first = within(list).getByRole("option", { name: /活期账户 \*\*\*\*1001/ });
+  expect(within(first).getByText(/可用 5,000\.00 元/)).toBeTruthy();
+  expect(first.getAttribute("aria-selected")).toBe("true");
+
+  fireEvent.click(within(list).getByRole("option", { name: /储蓄账户/ }));
+  expect(screen.queryByRole("listbox")).toBeNull();
+  // 换账户后重新预测：储蓄账户当天没有这笔房租
+  expect(screen.queryByRole("button", { name: /12 月 2 日，当天净流出/ })).toBeNull();
+  expect(screen.getByRole("button", { name: "12 月 2 日" })).toBeTruthy();
+
+  // 键盘：↓ 打开（焦点落在当前账户）、↑ 移到上一个、Enter 选中
+  fireEvent.keyDown(screen.getByRole("button", { name: /扣款账户/ }), { key: "ArrowDown" });
+  const again = screen.getByRole("listbox", { name: "扣款账户" });
+  fireEvent.keyDown(again, { key: "ArrowUp" });
+  fireEvent.keyDown(again, { key: "Enter" });
+  expect(screen.queryByRole("listbox")).toBeNull();
+  expect(screen.getByRole("button", { name: /12 月 2 日，当天净流出 ¥3,800/ })).toBeTruthy();
+
+  // Esc 只关闭，不改选择
+  fireEvent.keyDown(screen.getByRole("button", { name: /扣款账户/ }), { key: "Enter" });
+  fireEvent.keyDown(screen.getByRole("listbox", { name: "扣款账户" }), { key: "Escape" });
+  expect(screen.queryByRole("listbox")).toBeNull();
+  expect(screen.getByRole("button", { name: /12 月 2 日，当天净流出 ¥3,800/ })).toBeTruthy();
+});

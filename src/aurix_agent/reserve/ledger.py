@@ -15,6 +15,10 @@
 - `track_debit` / `settle`：扣款节点 prepare 成功后登记、操作终态后结算
   （扣款本身要过银行确认框）；
 - `expire_due`：到期自动关闭（创建时用户已同意到期日）。
+
+`until` 是**到期释放日**：这一天到期、当天释放，之前一直占用 Aurix 可用余额。用户说"留到 12 月 5 日
+释放"就是 `until=12-05`，日历与到期通知都落在 12-05 这一天（不能次日才释放，否则同一天里
+既显示"预留至 5 日"又显示"6 日释放"，看起来像两笔预留）。
 存储为 SQLite，跨会话持久化。所有金额以"分"整数存储，对外为 Decimal。
 """
 
@@ -268,7 +272,7 @@ class ReservationLedger:
             raise LedgerError("PURPOSE_INVALID", f"用途须为 1–{MAX_PURPOSE_LEN} 字")
         today = self._clock.now().date()
         if until is not None and not today <= until <= today + timedelta(days=MAX_DAYS):
-            raise LedgerError("UNTIL_INVALID", f"到期日须在今天到 {MAX_DAYS} 天之内")
+            raise LedgerError("UNTIL_INVALID", f"到期释放日须在今天到 {MAX_DAYS} 天之内")
         self._check_approval(
             approval, "reserve_create", create_payload(account_id, value, purpose, until)
         )
@@ -393,14 +397,14 @@ class ReservationLedger:
                     self._close(rsv_id, ReservationStatus.USED_UP)
 
     def expire_due(self) -> list[Reservation]:
-        """到期（银行日期已过 until）的预留转为 expired，返回本次关闭的，供调度器发通知。"""
+        """到期（银行日期已到 until 当天）的预留转为 expired，返回本次关闭的，供调度器发通知。"""
         with self._lock:
             return self._expire_due_locked()
 
     def _expire_due_locked(self) -> list[Reservation]:
         today = self._clock.now().date().isoformat()
         rows = self._db.execute(
-            "SELECT id FROM reservations WHERE status = ? AND until IS NOT NULL AND until < ?",
+            "SELECT id FROM reservations WHERE status = ? AND until IS NOT NULL AND until <= ?",
             (ReservationStatus.ACTIVE.value, today),
         ).fetchall()
         out: list[Reservation] = []

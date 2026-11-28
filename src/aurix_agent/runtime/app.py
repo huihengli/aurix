@@ -35,6 +35,7 @@ from aurix_agent.confirm_client.health import ExecutorHealth
 from aurix_agent.graph.history import MAX_TURNS
 from aurix_agent.llm import LLMClient
 from aurix_agent.runtime.auth_probe import AuthProbe
+from aurix_agent.runtime.cash_calendar import cash_calendar
 from aurix_agent.runtime.credentials import (
     AgentIdentity,
     CredentialError,
@@ -61,6 +62,7 @@ _API_PREFIXES = (
     "/sessions",
     "/audit/",
     "/status",
+    "/cash-calendar",
     "/internal/",
     "/healthz",
 )
@@ -327,6 +329,28 @@ def create_app(
                 "retryable": reply.retryable,
             }
         )
+
+    @app.get("/cash-calendar")
+    async def calendar(request: Request) -> JSONResponse:
+        if not _is_loopback(request):
+            return JSONResponse({"code": "FORBIDDEN"}, 403)
+        cred = credentials.current()
+        if cred is None:
+            return JSONResponse({"code": "AUTH_REQUIRED"}, 401)
+        try:
+            runtime = get_runtime()
+            if runtime.guard.get(cred.user_id).locked:
+                return JSONResponse({"code": "LOCKED"}, 423)
+            data = await cash_calendar(runtime.engine(cred))
+        except RuntimeNotReady as e:
+            return JSONResponse({"code": e.code, "message": e.message}, 409)
+        except BankError:
+            return JSONResponse({"code": "BANK_UNAVAILABLE"}, 502)
+        if credentials.current() != cred:
+            return JSONResponse({"code": "AUTH_CHANGED"}, 401)
+        if runtime.guard.get(cred.user_id).locked:
+            return JSONResponse({"code": "LOCKED"}, 423)
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
     @app.get("/status")
     async def status(request: Request) -> JSONResponse:

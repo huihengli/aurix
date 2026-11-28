@@ -32,7 +32,7 @@ function fallbackStep(
   if (confirmed) return { key: "exec", label: "你已确认，正在交给银行办理", tone: "brand" };
   if (elapsedMs < EARLY_MS[0]) return { key: "think", label: "正在读懂你的意思", tone: "brand" };
   if (elapsedMs < EARLY_MS[1]) return { key: "check", label: "正在核对金额和规则", tone: "brand" };
-  return { key: "compose", label: "正在整理话术，马上发给你", tone: "brand" };
+  return { key: "compose", label: "正在组织语言，马上发给你", tone: "brand" };
 }
 
 export function StageBar() {

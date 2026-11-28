@@ -13,8 +13,11 @@ from typing import Any
 
 from agent_harness import AgentHarness
 from aurix_agent.graph import PlanStatus
+from aurix_agent.local_change import LocalApproval
+from aurix_agent.local_change import change_hash as local_change_hash
 from aurix_agent.reserve import LedgerApproval, change_hash, create_payload
 from aurix_agent.reserve.ledger import ReservationStatus
+from aurix_agent.runtime.cash_calendar import cash_calendar
 from scenario_kit import C, T, assert_invariants, bank, node, plan, rejection_codes, transfer
 from scn_s7_kit import USER, at, remember, s7, v1_writes
 
@@ -168,7 +171,9 @@ async def test_reservation_expiry_releases_and_notifies() -> None:
     async with s7() as a:
         rid = _reserve(a, "1000", until=date(2026, 10, 20))
         await a.tick()
-        at(a, 10, 21)
+        at(a, 10, 19)  # 到期释放日前一天：仍在占用，不释放
+        assert [n for n in await a.tick() if n.kind == "reserve_expired"] == []
+        at(a, 10, 20)  # 到期释放日当天
         expired = [n for n in await a.tick() if n.kind == "reserve_expired"]
         assert (
             len(expired) == 1 and "已于 2026-10-20 到期，剩余 1000.00 元已释放" in expired[0].text
@@ -176,6 +181,52 @@ async def test_reservation_expiry_releases_and_notifies() -> None:
         rsv = a.ledger.get(rid)
         assert rsv is not None and rsv.status is ReservationStatus.EXPIRED
         assert [n for n in await a.tick() if n.kind == "reserve_expired"] == []
+
+
+async def test_cash_calendar_keeps_the_release_on_its_own_day() -> None:
+    """到期释放日当天：即使调度器已经把预留关闭，日历也要照常显示这一次释放。
+
+    否则用户拨钟到释放日、引擎扫过一轮之后，日历上这笔预留就整个消失了。
+    """
+    async with s7() as a:
+        rid = _reserve(a, "1000", until=date(2026, 10, 20))
+        assert a.make_engine is not None
+        engine = a.make_engine()
+        at(a, 10, 20)
+        before = await cash_calendar(engine)
+        assert [(r["id"], r["until"]) for r in before["reservations"]] == [(rid, "2026-10-20")]
+        assert [n for n in await a.tick() if n.kind == "reserve_expired"]
+        assert a.ledger.get(rid).status is ReservationStatus.EXPIRED
+        after = await cash_calendar(engine)
+        assert [(r["id"], r["until"]) for r in after["reservations"]] == [(rid, "2026-10-20")]
+
+
+async def test_cash_calendar_marks_scheduled_transfer_as_reminder_only() -> None:
+    """定时转账在日历上是"提醒"而不是预留：来源写明只提醒，钱不会自己转出去。
+
+    用户释放预留之后这条提醒照样在（两件不同的事），所以界面上要让人分得清。
+    """
+    async with s7() as a:
+        assert a.triggers is not None and a.make_engine is not None
+        change = {
+            "kind": "transfer",
+            "payee_id": "pye_001",
+            "amount": "50.00",
+            "from_account_id": "acc_001",
+            "date": "2026-10-20",
+            "note": "转给李四",
+        }
+        approval = LocalApproval(
+            "schedule_create", "pln_seed", "n1", local_change_hash("schedule_create", change)
+        )
+        created = a.triggers.apply(
+            USER, "schedule_create", change, approval=approval, source="seed"
+        )
+        snapshot = await cash_calendar(a.make_engine())
+        bill = next(b for b in snapshot["bills"] if b["id"] == created["trigger_id"])
+        assert bill["date"] == "2026-10-20" and bill["amount"] == "50.00"
+        assert bill["source"] == "Aurix 定时转账提醒" and bill["remindOnly"] is True
+        assert snapshot["reservations"] == []  # 提醒不是预留，不占可用余额
 
 
 def _release(a: AgentHarness, rsv_id: str) -> None:

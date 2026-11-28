@@ -45,7 +45,7 @@ function RailButton({
   boxed,
 }: {
   label: string;
-  icon: "panelLeft" | "plus" | "clock";
+  icon: "panelLeft" | "plus" | "clock" | "calendar";
   onClick: () => void;
   disabled?: boolean;
   boxed?: boolean;
@@ -66,7 +66,11 @@ function RailButton({
   );
 }
 
-export function Sidebar() {
+export function Sidebar({ calendarOpen, onCalendar, onChat }: {
+  calendarOpen?: boolean;
+  onCalendar?: () => void;
+  onChat?: () => void;
+} = {}) {
   const open = useChat((s) => s.sidebarOpen);
   const toggleSidebar = useChat((s) => s.toggleSidebar);
   const conversations = useChat((s) => s.conversations);
@@ -97,8 +101,9 @@ export function Sidebar() {
           icon="plus"
           boxed
           disabled={!!pending}
-          onClick={() => void newConversation()}
+          onClick={() => { onChat?.(); void newConversation(); }}
         />
+        {onCalendar && <RailButton label="资金日历" icon="calendar" onClick={onCalendar} />}
         <RailButton label="历史对话" icon="clock" onClick={toggleSidebar} />
       </aside>
     );
@@ -120,7 +125,7 @@ export function Sidebar() {
       <div className="px-3">
         <button
           type="button"
-          onClick={() => void newConversation()}
+          onClick={() => { onChat?.(); void newConversation(); }}
           disabled={!!pending}
           title={pending ? "有在途轮次时不可切换" : undefined}
           className="flex h-10 w-full items-center gap-2.5 rounded-[10px] border border-line bg-surface px-3 text-left text-[14px] font-medium text-ink transition-colors hover:border-line-strong disabled:opacity-40"
@@ -128,6 +133,10 @@ export function Sidebar() {
           <Icon name="plus" size={18} />
           新对话
         </button>
+        {onCalendar && <button type="button" onClick={onCalendar} aria-current={calendarOpen ? "page" : undefined}
+          className={`mt-2 flex h-10 w-full items-center gap-2.5 rounded-[10px] px-3 text-left text-sm font-medium ${calendarOpen ? "bg-brand-soft text-brand-ink" : "text-ink-2 hover:bg-hover"}`}>
+          <Icon name="calendar" size={18} />资金日历
+        </button>}
       </div>
 
       <nav aria-label="历史对话" className="scrollbar-none mt-2 min-h-0 flex-1 overflow-y-auto px-3 pb-3">
@@ -155,13 +164,13 @@ export function Sidebar() {
           <div key={g.label}>
             <div className="px-3 pt-4 pb-1.5 text-[12px] text-ink-3">{g.label}</div>
             {g.items.map((c) => {
-              const current = c.session_id === sessionId;
+              const current = !calendarOpen && c.session_id === sessionId;
               return (
                 <button
                   key={c.session_id}
                   type="button"
                   disabled={!!pending}
-                  onClick={() => void openConversation(c.session_id)}
+                  onClick={() => { onChat?.(); void openConversation(c.session_id); }}
                   aria-current={current ? "true" : undefined}
                   title={`${c.turns} 轮 · ${bankClock(c.updated_at)}${c.can_continue ? "" : " · 仅回看"}`}
                   className={`flex h-9 w-full items-center gap-2 rounded-[10px] px-3 text-left text-[13.5px] transition-colors disabled:opacity-50 ${

@@ -14,7 +14,7 @@ export const EVENT_LABEL: Record<string, string> = {
   policy_decision: "正在判断这一步要怎么做",
   confirmation: "等你在确认框里核对",
   operation: "正在把结果交给银行处理",
-  reply: "正在整理话术，马上发给你",
+  reply: "正在组织语言，马上发给你",
   reservation: "正在处理资金预留",
   memory: "正在记录你这条偏好",
   trigger: "正在设好提醒",

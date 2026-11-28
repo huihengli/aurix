@@ -80,7 +80,7 @@ from aurix_agent.policy import (
 )
 from aurix_agent.reserve import LedgerApproval, LedgerError, change_hash, create_payload
 from aurix_agent.triggers import trigger_change
-from aurix_agent.triggers.store import money, schedule_text
+from aurix_agent.triggers.store import calendar_reminder_source, money, schedule_text
 
 log = logging.getLogger(__name__)
 
@@ -1080,13 +1080,16 @@ class PlanExecutor:
         approval = LocalApproval(
             node.tool, run.plan_id, nr.exec_node_id, local_hash(node.tool, change)
         )
+        source = f"{run.plan_id}/turn={run.turn}"
+        if node.tool == "schedule_create" and change.get("kind") == "reminder":
+            source = calendar_reminder_source(run.user_text, change.get("date")) or source
         try:
             view = st.triggers.apply(
                 st.user_id,
                 node.tool,
                 change,
                 approval=approval,
-                source=f"{run.plan_id}/turn={run.turn}",
+                source=source,
             )
         except LocalChangeError as e:
             self._fail(nr, e.code, str(e))
