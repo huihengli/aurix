@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from decimal import Decimal
 from pathlib import Path
 
 import httpx
@@ -10,6 +11,7 @@ from pydantic import SecretStr
 
 from aurix_agent.llm.client import LLMRequest, LLMResponse
 from aurix_agent.llm.fake import FakeLLM
+from aurix_agent.reserve.ledger import LedgerApproval, change_hash, create_payload
 from aurix_agent.runtime.app import create_app
 from aurix_agent.runtime.credentials import AgentIdentity
 from aurix_common.config import RuntimeSettings
@@ -105,6 +107,22 @@ async def test_chat_endpoint_end_to_end(tmp_path: Path) -> None:
             assert r.status_code == 200, r.text
             assert "50800.00" in r.json()["reply"]
 
+            amount = Decimal("200.00")
+            due = h.clock.now().date()
+            purpose = "交通备用金"
+            payload = create_payload("acc_001", amount, purpose, due)
+            reservation = app.state.runtime.ledger.create(
+                approval=LedgerApproval(
+                    "reserve_create", "pln_test", "n1", change_hash("reserve_create", payload)
+                ),
+                user_id=USER_ID,
+                account_id="acc_001",
+                amount=amount,
+                purpose=purpose,
+                until=due,
+                bank_available=Decimal("50800"),
+                created_from="test",
+            )
             calendar = await rt.get("/cash-calendar")
             assert calendar.status_code == 200, calendar.text
             assert calendar.headers["cache-control"] == "no-store"
@@ -113,6 +131,15 @@ async def test_chat_endpoint_end_to_end(tmp_path: Path) -> None:
             assert any(
                 a["id"] == "acc_001" and a["available"] == "50800" for a in snapshot["accounts"]
             )
+            assert snapshot["reservations"] == [
+                {
+                    "id": reservation.id,
+                    "account": "acc_001",
+                    "name": purpose,
+                    "amount": "200.00",
+                    "until": due.isoformat(),
+                }
+            ]
             assert AGENT_TOKEN not in calendar.text
 
             task = asyncio.create_task(

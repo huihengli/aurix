@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { addDays, cents, demoCalendar, forecast, purchaseAmount, type Bill, type CashCalendarData } from "../cashCalendar";
+import { addDays, cents, demoCalendar, forecast, type Bill, type CashCalendarData } from "../cashCalendar";
 import { useChat } from "../store";
 
 const money = (amount: number) =>
@@ -32,8 +32,6 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
   const [accountId, setAccountId] = useState("");
   const [selected, setSelected] = useState<string>();
   const [monthChoice, setMonthChoice] = useState<string>();
-  const [text, setText] = useState("");
-  const [date, setDate] = useState("");
 
   useEffect(() => {
     if (!grant) return;
@@ -80,16 +78,10 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
 
   const rows = forecast(data, account.id);
   const byDate = new Map(rows.map((row) => [row.date, row]));
-  const upcoming = rows.slice(0, 7).flatMap((row) => row.bills);
-  const gap = rows.find((row) => row.balance < 0);
+  const week = rows.slice(0, 7);
+  const upcoming = week.flatMap((row) => row.bills);
+  const gap = rows.find((row) => row.spendable < 0);
   const lastDay = addDays(data.today, 29);
-  const purchaseDate = date >= data.today && date <= lastDay ? date : data.today;
-  const amount = purchaseAmount(text);
-  const preview = amount > 0 ? forecast(data, account.id, { date: purchaseDate, amount }) : undefined;
-  const previewByDate = new Map(preview?.map((row) => [row.date, row]));
-  const previewGap = preview?.find((row) => row.balance < 0);
-  const impacted = preview?.find((row) =>
-    row.bills.length > 0 && row.balance < 0 && row.balance < (byDate.get(row.date)?.balance ?? NaN));
   const months = [...new Set(rows.map((row) => row.date.slice(0, 7)))];
   const defaultDay = gap?.date ?? upcoming[0]?.date ?? data.today;
   const month = monthChoice && months.includes(monthChoice) ? monthChoice : defaultDay.slice(0, 7);
@@ -97,7 +89,6 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
   const current = rows.find((row) => row.date === selected && row.date.startsWith(month))
     ?? rows.find((row) => row.date === defaultDay && row.date.startsWith(month))
     ?? rows.find((row) => row.date.startsWith(month));
-  const comparison = (current && previewByDate.get(current.date)) ?? previewGap;
   const hasUnmappedBills = data.bills.some((bill) => !data.accounts.some((item) => item.id === bill.account));
 
   function selectDay(day: string) {
@@ -119,13 +110,13 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
             <p className="font-semibold">未来 7 天 · {upcoming.length} 笔待支付</p>
             {gap && <button className="mt-1 text-left text-sm font-medium text-red underline-offset-4 hover:underline"
               onClick={() => selectDay(gap.date)}>
-              {dayLabel(gap.date)}预计差 {money(-gap.balance)} <span aria-hidden="true">›</span>
+              {dayLabel(gap.date)}预计差 {money(-gap.spendable)} <span aria-hidden="true">›</span>
             </button>}
           </div>
           <div className="px-5"><p className="text-xs text-ink-2">当前可用</p>
             <p className="text-2xl font-semibold tabular-nums text-brand-ink">{money(cents(account.available))}</p></div>
           <div className="px-5"><p className="text-xs text-ink-2">未来 7 天可支配预算</p>
-            <p className="text-2xl font-semibold tabular-nums text-brand-ink">{money(Math.max(0, rows[6]?.balance ?? NaN))}</p></div>
+            <p className="text-2xl font-semibold tabular-nums text-brand-ink">{money(Math.max(0, Math.min(...week.map((row) => row.spendable))))}</p></div>
         </section>
 
         <div className="grid items-start gap-4 min-[1100px]:grid-cols-[minmax(0,1.65fr)_minmax(280px,1fr)]">
@@ -154,74 +145,54 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
                 if (!day) return <div key={`empty-${index}`} />;
                 const row = byDate.get(day);
                 const active = current?.date === day;
-                const firstGap = gap?.date === day;
-                const trialGap = previewGap?.date === day && previewGap.date !== gap?.date;
-                const total = row?.bills.reduce((sum, bill) => sum + cents(bill.amount), 0) ?? 0;
                 return <button key={day} type="button" disabled={!row} aria-pressed={active}
-                  aria-label={`${dayLabel(day)}${firstGap ? `，预计差 ${money(-(gap?.balance ?? 0))}` : ""}`}
+                  aria-label={row ? `${dayLabel(day)}，预计可支配 ${money(row.spendable)}` : dayLabel(day)}
                   onClick={() => selectDay(day)}
-                  className={`min-h-[68px] min-w-0 rounded-lg border px-1.5 py-2 text-left align-top transition-colors disabled:opacity-40 ${active
+                  className={`flex min-h-[70px] min-w-0 flex-col items-center justify-center gap-1 rounded-lg border px-1 py-2 transition-colors disabled:opacity-40 ${active
                     ? "border-brand bg-brand-soft" : "border-line/60 bg-surface enabled:hover:bg-sunken"}`}>
-                  <span className="block text-sm font-semibold">{Number(day.slice(8))}{day === data.today && <small className="ml-1 text-brand-ink">今</small>}</span>
-                  {firstGap ? <span className="block text-[11px] font-semibold text-red">缺 {money(-(gap?.balance ?? 0))}</span>
-                    : trialGap ? <span className="block text-[11px] font-semibold text-red">试算缺口</span>
-                      : row?.bills.length ? <span className="block text-[11px] text-brand-ink">• {money(total)}</span> : null}
+                  <span className="text-sm font-semibold">{Number(day.slice(8))}{day === data.today && <small className="ml-1 text-brand-ink">今</small>}</span>
+                  {row && <span className={`text-xs font-medium tabular-nums ${row.spendable < 0 ? "text-red" : "text-ink-2"}`}>
+                    {money(row.spendable)}
+                  </span>}
                 </button>;
               })}
             </div>
-            <p className="mt-3 text-xs text-ink-3">预测截至 {dayLabel(lastDay)}，基于当前可用余额及已知支付安排。</p>
+            <p className="mt-3 text-xs text-ink-3">预测截至 {dayLabel(lastDay)}，格内金额为预计日末可支配余额，已扣除待付账单和有效预留。</p>
             {hasUnmappedBills && <p className="mt-1 text-xs text-ink-3">部分支出因扣款账户未知或余额缺失，未纳入预测。</p>}
           </section>
 
-          <div className="grid gap-4">
-            {current && <section className={panel + " p-4"} aria-label="支出明细">
-              <h2 className="text-lg font-semibold">{dayLabel(current.date)} · 支出明细</h2>
-              {current.bills.map((bill) => <div key={bill.id} className="mt-3 border-b border-line pb-3 text-sm">
-                <div className="flex items-center justify-between gap-2 font-medium"><span>{bill.name}</span><span>{money(cents(bill.amount))}</span></div>
-                <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-xs text-ink-3">
-                  <span>{bill.source}</span>
-                  {isDemo ? <span>连接澜台后可设置提醒</span>
-                    : bill.date === data.today ? <span>提醒最早可设在明天</span>
-                      : <button className={action + " bg-brand-soft text-brand-ink disabled:opacity-40"} disabled={chatBusy}
-                        onClick={() => requestReminder(bill)}>设置提醒</button>}
-                </div>
-              </div>)}
-              {current.bills.length === 0 && <p className="mt-3 text-sm text-ink-3">当天暂无已知支出。</p>}
-              <dl className="mt-3 grid grid-cols-2 gap-2 text-sm">
-                <dt className="text-ink-2">扣款前可用</dt><dd className="text-right tabular-nums">{money(current.beforeBills)}</dd>
-                <dt className="text-ink-2">预计日末余额</dt><dd className={`text-right font-semibold tabular-nums ${current.balance < 0 ? "text-red" : ""}`}>{money(current.balance)}</dd>
-              </dl>
-            </section>}
-            <section className={panel + " p-4"} aria-label="消费试算">
-              <h2 className="text-lg font-semibold">试算一笔消费</h2>
-              <label className="mt-3 block">
-                <span className="sr-only">试算一笔消费</span>
-                <input className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm" value={text}
-                  placeholder="今天买个 800 元的耳机" onChange={(event) => setText(event.target.value)} />
-              </label>
-              <label className="mt-2 flex flex-wrap items-center justify-between gap-2 text-sm">购买日期
-                <input type="date" className="rounded-lg border border-line bg-surface px-3 py-2" min={data.today} max={lastDay}
-                  value={purchaseDate} onChange={(event) => setDate(event.target.value)} />
-              </label>
-              {text && !preview && <p className="mt-3 text-sm text-ink-2">请输入一笔大于 0 的金额，例如 800 元。</p>}
-              {comparison && <div className="mt-4">
-                <p className="mb-2 text-sm font-medium">{dayLabel(comparison.date)}预计余额</p>
-                <div className="grid grid-cols-2 gap-2">
-                  <div className="rounded-xl bg-sunken p-3"><p className="text-xs text-ink-2">原计划</p><p className="text-lg font-semibold tabular-nums">{money(byDate.get(comparison.date)?.balance ?? NaN)}</p></div>
-                  <div className={`rounded-xl p-3 ${comparison.balance < 0 ? "bg-red/10 text-red" : "bg-brand-soft text-brand-ink"}`}>
-                    <p className="text-xs">试算后</p><p className="text-lg font-semibold tabular-nums">{money(comparison.balance)}</p>
-                  </div>
-                </div>
-              </div>}
-              {preview && <div className="mt-3 text-sm text-ink-2" aria-live="polite">
-                {previewGap ? <button className="text-left text-red hover:underline" onClick={() => selectDay(previewGap.date)}>
-                  试算后首次缺口：{dayLabel(previewGap.date)}差 {money(-previewGap.balance)}
-                </button> : <p>试算后 30 天内预计无缺口。</p>}
-                {impacted && <p className="mt-1">首个受影响的账单日：{dayLabel(impacted.date)}（{impacted.bills.map((bill) => bill.name).join("、")}）</p>}
-                <button className="mt-2 text-xs text-brand-ink hover:underline" onClick={() => { setText(""); setDate(""); }}>清除试算</button>
-              </div>}
-            </section>
-          </div>
+          {current && <section className={panel + " p-4"} aria-label="资金去留">
+            <h2 className="text-lg font-semibold">{dayLabel(current.date)} · 资金去留</h2>
+            <dl className="mt-3 grid grid-cols-2 gap-2 text-sm">
+              <dt className="text-ink-2">预计日初银行余额</dt><dd className="text-right tabular-nums">{money(current.beforeBills)}</dd>
+              <dt className="text-ink-2">当天待付</dt><dd className="text-right tabular-nums">{money(current.outgoing)}</dd>
+              <dt className="text-ink-2">预计日末银行余额</dt><dd className="text-right tabular-nums">{money(current.balance)}</dd>
+              <dt className="text-ink-2">仍有本地预留</dt><dd className="text-right tabular-nums">{money(current.reserved)}</dd>
+              <dt className="border-t border-line pt-2 font-medium">预计日末可支配</dt>
+              <dd className={`border-t border-line pt-2 text-right font-semibold tabular-nums ${current.spendable < 0 ? "text-red" : ""}`}>{money(current.spendable)}</dd>
+            </dl>
+
+            <h3 className="mt-5 border-t border-line pt-3 text-sm font-semibold">当天待付账单</h3>
+            {current.bills.length === 0 && <p className="mt-2 text-sm text-ink-3">当天暂无已知待付账单。</p>}
+            {current.bills.map((bill) => <div key={bill.id} className="mt-3 text-sm">
+              <div className="flex justify-between gap-2 font-medium"><span>{bill.name}</span><span className="tabular-nums">{money(cents(bill.amount))}</span></div>
+              <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-xs text-ink-3">
+                <span>{bill.source}</span>
+                {!isDemo && bill.date > data.today && <button className={action + " bg-brand-soft text-brand-ink disabled:opacity-40"}
+                  disabled={chatBusy} onClick={() => requestReminder(bill)}>设置提醒</button>}
+              </div>
+            </div>)}
+
+            <h3 className="mt-5 border-t border-line pt-3 text-sm font-semibold">Aurix 本地预留</h3>
+            {current.reservations.length === 0 && current.released.length === 0 && <p className="mt-2 text-sm text-ink-3">当天暂无有效预留。</p>}
+            {current.reservations.map((entry) => <div key={entry.id} className="mt-3 text-sm">
+              <div className="flex justify-between gap-2 font-medium"><span>{entry.name}</span><span className="tabular-nums">{money(cents(entry.amount))}</span></div>
+              <p className="mt-1 text-xs text-ink-3">{entry.until ? `预留至 ${dayLabel(entry.until)}` : "持续预留"}</p>
+            </div>)}
+            {current.released.map((entry) => <p key={entry.id} className="mt-2 text-sm text-ink-2">
+              {entry.name} · 到期释放 {money(cents(entry.amount))}
+            </p>)}
+          </section>}
         </div>
       </div>
     </main>

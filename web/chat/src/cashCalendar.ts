@@ -1,8 +1,10 @@
 export type Bill = { id: string; account: string; date: string; amount: string; name: string; source: string };
+export type Reservation = { id: string; account: string; name: string; amount: string; until: string | null };
 export type CashCalendarData = {
   today: string;
   accounts: { id: string; name: string; available: string }[];
   bills: Bill[];
+  reservations?: Reservation[];
 };
 
 export function addDays(day: string, offset: number): string {
@@ -18,26 +20,21 @@ export function cents(value: string): number {
   return Number.isSafeInteger(total) ? total * (match[1] ? -1 : 1) : NaN;
 }
 
-export function purchaseAmount(text: string): number {
-  const input = text.trim();
-  if (/^\d+(?:\.\d{1,2})?$/.test(input)) return cents(input);
-  const matches = [...input.matchAll(/(\d+(?:\.\d{1,2})?)\s*元/g)];
-  const [match] = matches;
-  if (matches.length !== 1 || !match?.[1] || /[\d.,，+\-−]/.test(input[(match.index ?? 0) - 1] ?? "")) return NaN;
-  return cents(match[1]);
-}
-
-export function forecast(data: CashCalendarData, account: string, purchase?: { date: string; amount: number }) {
-  const opening = data.accounts.find((a) => a.id === account);
+export function forecast(data: CashCalendarData, account: string) {
+  const opening = data.accounts.find((item) => item.id === account);
   let balance = opening ? cents(opening.available) : NaN;
+  const accountBills = data.bills.filter((bill) => bill.account === account);
+  const accountReservations = (data.reservations ?? []).filter((entry) => entry.account === account);
   return Array.from({ length: 30 }, (_, offset) => {
     const date = addDays(data.today, offset);
-    if (purchase?.date === date) balance -= purchase.amount;
-    const bills = data.bills.filter((b) => b.account === account && b.date === date);
-    const amount = bills.reduce((total, bill) => total + cents(bill.amount), 0);
+    const bills = accountBills.filter((bill) => bill.date === date);
+    const outgoing = bills.reduce((total, bill) => total + cents(bill.amount), 0);
+    const reservations = accountReservations.filter((entry) => !entry.until || entry.until >= date);
+    const released = accountReservations.filter((entry) => entry.until === addDays(date, -1));
+    const reserved = reservations.reduce((total, entry) => total + cents(entry.amount), 0);
     const beforeBills = balance;
-    balance -= amount;
-    return { date, bills, beforeBills, balance };
+    balance -= outgoing;
+    return { date, bills, outgoing, reservations, released, reserved, beforeBills, balance, spendable: balance - reserved };
   });
 }
 
@@ -46,6 +43,7 @@ export function demoCalendar(): CashCalendarData {
   return {
     today,
     accounts: [{ id: "demo", name: "示例账户", available: "4640" }],
+    reservations: [{ id: "travel", account: "demo", name: "交通备用金", amount: "200", until: "2026-12-02" }],
     bills: [
       { id: "rent", date: "2026-12-01", name: "房租", amount: "3800" },
       { id: "card", date: "2026-12-03", name: "信用卡还款", amount: "1260" },
