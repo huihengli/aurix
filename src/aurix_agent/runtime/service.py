@@ -366,7 +366,7 @@ class AgentRuntime:
             event = str(r.get("event") or "")
             data = r.get("data") or {}
             # 回复之后辅助模型的复核也记成 ingress：那不是用户等待中的步骤，跳过，
-            # 否则步骤条会在「正在整理话术」之后又倒回「已确认这是正常的银行请求」
+            # 否则步骤条会在「正在组织语言」之后又倒回「已确认这是正常的银行请求」
             if event == "ingress" and isinstance(data, Mapping) and "screen" in data:
                 continue
             # 同类事件的第几次（第 2 轮推理、第 3 次查数据），细节文案与颗粒度都靠它
@@ -713,7 +713,7 @@ def _progress_detail(
             return "银行那边没办成，我来跟你说清楚"
         return "正在把结果交给银行处理"
     if event == "reply":
-        return "正在整理话术，马上发给你"
+        return "正在组织语言，马上发给你"
     if event == "breaker":
         return "发现异常，先做安全保护"
     for k in ("status", "kind", "node", "tool", "code", "op"):
