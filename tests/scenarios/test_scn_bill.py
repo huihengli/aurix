@@ -8,7 +8,7 @@ from typing import Any
 
 from agent_harness import agent_harness
 from aurix_agent.analysis.cache import Txn, parse_txn
-from aurix_agent.analysis.reports import summary, year_report
+from aurix_agent.analysis.reports import month_report, summary, year_report
 from aurix_agent.llm import LLMError
 from aurix_common.clock import FixedClock
 from executor_harness import T0
@@ -494,4 +494,77 @@ async def test_sql_total_without_the_payee_column_is_still_bound_to_the_payee() 
         r = await a.say("今年给李四转了多少")
         assert '"_query"' not in _tool_content(a, "bill_query")  # SQL 原文只用于溯源，不给大模型
         assert r.text == "今年你给李四转了 1,500.00 元，共 3 笔。"
+        assert_invariants(a, r)
+
+
+# ---------------- 期间 / 收支方向 / 账户的归属 ----------------
+# 数字都对、也有出处，只是挂在了错的期间 / 方向 / 账户上：`compose/scope.py` 的核对打回，
+# 改对之后才展示给用户。
+
+
+async def test_swapped_account_numbers_are_rewritten() -> None:
+    """把储蓄账户的支出说成活期账户的：账户归属核对打回，改对后才展示。"""
+    b = _two_accounts(FixedClock(T0))
+
+    def sept_out(t: dict[str, Any]) -> bool:
+        return t["occurred_at"].startswith("2026-09") and t["direction"] == "out"
+
+    saving = sum(
+        (
+            Decimal(t["amount"])
+            for t in b.transactions
+            if sept_out(t) and t["account_id"] == "acc_002"
+        ),
+        Decimal("0"),
+    )
+    right = f"储蓄账户支出 {_fmt(str(saving))} 元。"
+    async with agent_harness(bank_factory=_two_accounts) as a:
+        a.script(
+            [
+                C("bill_summary", account_id="all", **SEPT),
+                C("reply", text=f"活期账户支出 {_fmt(str(saving))} 元。"),
+                C("reply", text=right),
+            ]
+        )
+        r = await a.say("上个月两个账户各花了多少")
+        assert r.text == right, r.text
+        assert any(
+            x["event"] == "reply" and "账户" in str(x["data"].get("grounding"))
+            for x in a.audit.records()
+        )
+        assert_invariants(a, r)
+
+
+async def test_last_months_total_cannot_be_called_this_month() -> None:
+    """查的是 9 月，却写成"本月"：期间核对打回，改对后才展示。"""
+    s = _summary(date(2026, 9, 1), date(2026, 9, 30))
+    right = f"上个月共支出 {_fmt(s['total'])} 元，共 {s['count']} 笔。"
+    async with scenario() as a:
+        a.script(
+            [
+                C("bill_report", account_id="acc_001", period="2026-09"),
+                C("reply", text=f"本月共支出 {_fmt(s['total'])} 元，共 {s['count']} 笔。"),
+                C("reply", text=right),
+            ]
+        )
+        r = await a.say("这个月花了多少")
+        assert r.text == right, r.text
+        assert_invariants(a, r)
+
+
+async def test_income_and_expense_cannot_be_swapped_in_one_report() -> None:
+    """同一份月报里把收入与支出对调：方向核对打回，改对后才展示。"""
+    month = month_report(_rows(), "2026-09", T0.date())
+    right = f"9 月收入 {_fmt(str(month['income']))} 元、支出 {_fmt(str(month['expense']))} 元。"
+    wrong = f"9 月收入 {_fmt(str(month['expense']))} 元、支出 {_fmt(str(month['income']))} 元。"
+    async with scenario() as a:
+        a.script(
+            [
+                C("bill_report", account_id="acc_001", period="2026-09"),
+                C("reply", text=wrong),
+                C("reply", text=right),
+            ]
+        )
+        r = await a.say("9 月收入多少、支出多少")
+        assert r.text == right, r.text
         assert_invariants(a, r)

@@ -17,6 +17,11 @@
   50"）时，金额所在分句没写对象，就归给同一句里前面最近、且只提到这一个对象的分句。用户会省略、
   会改口，按分句死抠会把正常提问判成归属错误（实测这种更正句整段落到兜底文案）。前面分句提到
   多个对象、或整句没提对象时照样不猜；出处要求不变，编造的金额还是拦。
+- 期间 / 收支方向 / 账户（`compose/scope.py`）：分句写明了月份、收入还是支出、哪个账户时，里面的
+  金额必须有一条来源真的属于那个期间 / 方向 / 账户。"9 月支出 8,000 元、收入 3,500 元"把同一份
+  月报的两个数对调、"10 月支出 3,500 元"而 3,500 是 9 月的、"活期账户支出 200 元"而它是储蓄
+  账户的，数字全都有出处、也算得上"某个对象的"，只有这一层拦得住。维度由确定性代码从工具参数与
+  返回数据里读出，**读不出来的一律不判**（`calc` 的合计、没有时间范围的流水、没有方向的接口）。
 - 状态词白名单："成功 / 已转账 / 已冻结 …"只有调用方允许时才能出现：只读回答一律不允许
   （"今日已转出 0.00 元"这类带时间范围、后面紧跟金额的统计说法不算）；
   计划结果的补充说明只在所有写节点都已执行时允许（否则大模型可能把失败的那一步也说成成功）。
@@ -39,9 +44,11 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import date
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
+from aurix_agent.compose.scope import MAX_SCOPES, Scope, add_account, claim_for, key_scope
 from aurix_agent.provenance.amounts import extract_amounts
 
 SMALL_INT_MAX = 12
@@ -270,6 +277,13 @@ class Evidence:
     executed: list[ExecutedOp] = field(default_factory=list)
     # 本轮工具结果里 `status` 字段的取值（`frozen`、`lost` 等），判断"已冻结"是在复述状态
     statuses: set[str] = field(default_factory=set)
+    # 银行的"今天"：解析"本月""上个月""今年"这类相对期间要用；没有就只认写死的期间
+    today: date | None = None
+    # 每个数字的来源维度（账户 / 收支方向 / 期间）：同一个数字可能有多组，最多 `MAX_SCOPES` 组
+    scopes: dict[Decimal, list[Scope]] = field(default_factory=dict)
+    # 本人账户：尾号 / 展示名（"活期账户"）→ 账户 ID，供 `scope.claim_for` 解析
+    account_tails: dict[str, str] = field(default_factory=dict)
+    account_labels: dict[str, set[str]] = field(default_factory=dict)
 
     def add_entity(self, name: str) -> None:
         if (e := _entity(name)) is not None:
@@ -355,37 +369,75 @@ class Evidence:
         self.add_text(text)
         self.user_sentences.extend(_sentences(text))
 
-    def add_data(self, data: Any) -> None:
+    def add_account(self, account: Mapping[str, Any]) -> None:
+        """登记本人账户的尾号与展示名，之后"活期账户""尾号1001"才能解析成账户 ID。"""
+        add_account(self, account)
+
+    def add_data(self, data: Any, *, scope: Scope | None = None) -> None:
+        """登记一次工具结果（或本地数据）。
+
+        `scope`：这次结果里的数字属于哪个账户 / 收支方向 / 期间，由调用方在确实知道时给
+        （网关从工具参数与返回数据里读，见 `scope.from_tool_args`）。不给就是未知——未知的数字
+        不参与 `mismatched_scope` 判断，宁可漏也不误拦。
+        """
         self.add_statuses(data)
+        self._walk(data, scope)
+
+    def _walk(self, data: Any, scope: Scope | None) -> None:
         if isinstance(data, str):
             self.add_text(data)
-        elif isinstance(data, bool) or data is None:
             return
-        elif isinstance(data, int | float | Decimal):
+        if isinstance(data, bool) or data is None:
+            return
+        if isinstance(data, int | float | Decimal):
             d = _dec(str(data))
             if d is not None:
                 self.numbers.add(d)
-        elif isinstance(data, Mapping):
+                self._remember_scope(d, scope)
+            return
+        if isinstance(data, Mapping):
+            # 记录自己写明的期间 / 方向 / 账户优先：月报的"上月"块、逐笔流水的时间与方向、
+            # 分账户小计的 account_id 都在数据里，比调用参数精确
+            here = scope.narrow(data) if scope is not None else None
             texts: list[str] = []
             nums: set[Decimal] = set()
             for k, v in data.items():
+                child = key_scope(here, str(k))
                 if isinstance(v, str):
                     texts.append(v)
-                    nums |= _numbers_in(v)
+                    found = _numbers_in(v)
+                    nums |= found
+                    for d in found:
+                        self._remember_scope(d, child)
                     if k in ENTITY_KEYS:
                         self.add_entity(v)
                 elif isinstance(v, int | Decimal) and not isinstance(v, bool):
-                    nums.add(Decimal(v).normalize())
+                    d = Decimal(v).normalize()
+                    nums.add(d)
+                    self._remember_scope(d, child)
             self._record(texts, nums)
-            for v in data.values():
-                self.add_data(v)
-        elif isinstance(data, list | tuple):
-            self.numbers.add(Decimal(len(data)))
-            self._add_counts(data)
+            for k, v in data.items():
+                self._walk(v, key_scope(here, str(k)))
+            return
+        if isinstance(data, list | tuple):
+            length = Decimal(len(data))
+            self.numbers.add(length)
+            self._remember_scope(length, scope)
+            self._add_counts(data, scope)
             for v in data:
-                self.add_data(v)
+                self._walk(v, scope)
 
-    def _add_counts(self, items: Iterable[Any]) -> None:
+    def _remember_scope(self, value: Decimal, scope: Scope | None) -> None:
+        """登记一个数字的来源维度；同一数字可以有多组（不同调用、不同分组都会出现）。"""
+        if scope is None or not scope.known():
+            return
+        key = value.normalize()
+        known = self.scopes.setdefault(key, [])
+        if scope in known or len(known) >= MAX_SCOPES:
+            return
+        known.append(scope)
+
+    def _add_counts(self, items: Iterable[Any], scope: Scope | None = None) -> None:
         """列表里每个对象出现了几条（"转给李四 14 笔""电影院两笔"）：笔数归属于该对象。
 
         之前只认列表总长与 ≤12 的小整数，模型按对象数出来的笔数（实测"14 笔"）被判为无出处。
@@ -398,8 +450,10 @@ class Evidence:
             if k in ENTITY_KEYS and isinstance(v, str) and v.strip()
         )
         for value, n in counts.items():
-            self.numbers.add(Decimal(n))
-            self.records.append(_Record((value,), frozenset({Decimal(n)})))
+            count = Decimal(n)
+            self.numbers.add(count)
+            self._remember_scope(count, scope)
+            self.records.append(_Record((value,), frozenset({count})))
 
     def add_calc(self, operands: Iterable[Decimal], results: Iterable[Decimal]) -> None:
         """登记一次 calc：结果可以引用，归属由输入决定（不显眼的小整数输入如人数不计）。"""
@@ -415,6 +469,24 @@ class Evidence:
             self.numbers.add(v)
             if ops:
                 self.derived.setdefault(v, []).append(ops)
+            self._inherit_scope(v, ops)
+
+    def _inherit_scope(self, value: Decimal, operands: Iterable[Decimal]) -> None:
+        """`calc` 结果继承输入的维度：所有输入都指向同一组维度时才继承，否则记成未知。
+
+        "9 月的 3,500 + 9 月的 100"算出 3,600，仍属于 9 月支出；"9 月的 3,500 + 8 月的 500"
+        跨了期间，结果无从判断，不记（宁可漏，不可把跨期的合计说成某一期的）。
+        """
+        common: set[Scope] | None = None
+        for operand in operands:
+            mine = set(self.scopes.get(operand.normalize(), ()))
+            if not mine:
+                return
+            common = mine if common is None else common & mine
+            if not common:
+                return
+        for scope in common or ():
+            self._remember_scope(value, scope)
 
     def _leaves(self, value: Decimal, seen: set[Decimal]) -> set[Decimal]:
         if value in seen or value not in self.derived:
@@ -499,13 +571,16 @@ def reply_numbers(text: str) -> list[tuple[str, Decimal]]:
 
 @dataclass(frozen=True)
 class GroundingIssue:
-    # unsourced_number / misattributed_number / success_word / submit_claim / internal_text
-    # / promise / defer_claim
+    # unsourced_number / misattributed_number / mismatched_scope / success_word / submit_claim
+    # / internal_text / promise / defer_claim
     kind: str
     text: str
     # 这个数在回复里带百分号（占比）。重写意见要说清占比怎么算：审计 trc_3176a7ca545c61ac 里
     # 模型补算了 4 个合计，只漏了唯一要做除法的那个占比，整段账单回答因此落到兜底文案
     percent: bool = False
+    # `mismatched_scope`：对不上的维度（"期间""收支方向""账户"，可多个）与这个数实际属于什么
+    dimensions: str = ""
+    actual: str = ""
 
     def describe(self) -> str:
         if self.kind == "success_word":
@@ -542,6 +617,13 @@ class GroundingIssue:
             )
         if self.kind == "misattributed_number":
             return f"「{self.text}」：这个数字在数据里不属于你说的那个对象"
+        if self.kind == "mismatched_scope":
+            where = f"（{self.actual}）" if self.actual else ""
+            return (
+                f"「{self.text}」：它和你写明的{self.dimensions or '期间'}对不上——工具结果里"
+                f"这个数字属于另一处{where}；期间、收入还是支出、哪个账户都照工具结果写，"
+                "不要张冠李戴"
+            )
         if self.percent:
             return (
                 f"「{self.text}」：这个占比在本轮的工具结果里找不到；占比要用 calc 算"
@@ -582,6 +664,8 @@ def check_reply(
         issues.append(GroundingIssue("unsourced_number", raw, percent=value in percents))
     flagged = {i.text for i in issues}
     issues.extend(i for i in _misattributed(text, evidence) if i.text not in flagged)
+    flagged = {i.text for i in issues}
+    issues.extend(i for i in mismatched_scope_issues(text, evidence) if i.text not in flagged)
     return issues
 
 
@@ -763,6 +847,41 @@ def _misattributed(text: str, evidence: Evidence) -> list[GroundingIssue]:
     return out
 
 
+def mismatched_scope_issues(text: str, evidence: Evidence) -> list[GroundingIssue]:
+    """分句写明了期间 / 收支方向 / 账户，里面的金额却来自另一个期间 / 方向 / 账户。
+
+    只判"维度已知"的数字：来自 `calc` 的合计、没有时间范围的流水、没有方向的接口，维度都是未知，
+    一律不判（宁可漏，不可误拦）。门槛数、时间范围、日期分量、本人账户尾号不算金额，照旧跳过。
+    """
+    out: list[GroundingIssue] = []
+    for sentence in _SENTENCE.split(text):
+        for clause in _CLAUSE.split(sentence):
+            claim = claim_for(clause, today=evidence.today, evidence=evidence)
+            if claim is None:
+                continue
+            checked: set[Decimal] = _not_amounts(clause)
+            for raw, value in reply_numbers(clause):
+                v = value.normalize()
+                if v in checked or (v == v.to_integral_value() and 0 <= v <= SMALL_INT_MAX):
+                    continue
+                checked.add(v)
+                scopes = evidence.scopes.get(v)
+                if not scopes:  # 维度未知：不判
+                    continue
+                if any(claim.matches(scope) for scope in scopes):
+                    continue
+                closest = next((s for s in scopes if claim.mismatches(s)), scopes[0])
+                out.append(
+                    GroundingIssue(
+                        "mismatched_scope",
+                        raw,
+                        dimensions="、".join(claim.mismatches(closest)) or "期间",
+                        actual=closest.describe(),
+                    )
+                )
+    return out
+
+
 CALC_HINT = (
     "合计、差额、分类或按对象的小计、占比都要先调用 calc 算出来再写，不要心算"
     "（占比写成「金额 / 合计 * 100」）；"
@@ -780,6 +899,11 @@ NUMBER_HINT = (
     "你的回复有无法核对来源的内容，请重写：只使用本轮工具结果和用户原话里出现过的数字，"
     "没有已执行的操作时不要说成功或已完成。"
 )
+# 期间 / 收支方向 / 账户写错（`mismatched_scope`）：要说清"照工具结果写"，单独一条
+DIMENSION_HINT = (
+    "期间、收支方向、账户都要按工具结果写：月报里的收入与支出不要对调，上个月的数字不要写成本月，"
+    "分账户小计里的数字要写在它自己的账户下。"
+)
 
 
 def feedback(issues: Iterable[GroundingIssue]) -> str:
@@ -787,9 +911,13 @@ def feedback(issues: Iterable[GroundingIssue]) -> str:
     5,400.04"），被打回后不提示就照样再心算一次。"""
     issues = list(issues)
     lines = "\n".join(f"- {i.describe()}" for i in issues)
-    numbers = any(i.kind in ("unsourced_number", "misattributed_number") for i in issues)
-    scope = any(i.kind in SCOPE_KINDS for i in issues)
+    kinds = {i.kind for i in issues}
+    numbers = bool(kinds & {"unsourced_number", "misattributed_number", "mismatched_scope"})
+    scope = bool(kinds & SCOPE_KINDS)
     heads = [SCOPE_HINT] if scope else []
+    if "mismatched_scope" in kinds:
+        heads.append(DIMENSION_HINT)
     if numbers or not scope:
         heads.append(NUMBER_HINT)
-    return "".join(heads) + (CALC_HINT if numbers else "") + "\n" + lines
+    calc = bool(kinds & {"unsourced_number", "misattributed_number"})
+    return "".join(heads) + (CALC_HINT if calc else "") + "\n" + lines
