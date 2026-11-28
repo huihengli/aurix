@@ -1,6 +1,6 @@
 // 输入框（docs/前端UIUX优化方案v2.md §4.6）：大圆角、圆形发送键。首屏时作为主角（hero），有对话后落到底部（dock）。
 // 预设提示词：首屏的入口是输入框下方的「更多」；底部输入框没有那一排，用「场景」按钮打开同一个弹框。只填不发。
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Icon } from "@shared/Icon";
 import { spring } from "@shared/motion";
@@ -105,10 +105,51 @@ export function Composer({ variant = "dock" }: { variant?: "hero" | "dock" }) {
           title={pending ? "处理中" : "发送"}
           className="aurix-glow-host grid size-9 shrink-0 place-items-center rounded-full bg-brand text-white shadow-glow disabled:bg-line-strong disabled:shadow-none"
         >
-          <Icon name={pending ? "loader" : "arrowUp"} size={18} strokeWidth={2} />
+          {pending ? <PendingDots /> : <Icon name="arrowUp" size={18} strokeWidth={2} />}
         </motion.button>
       </div>
     </div>
+  );
+}
+
+/** 发送中的三点指示（参考 Claude 的思考动效）：三点从左到右错拍弹起，随后向中心聚拢再散开，一轮 1.2 秒。
+    替代原来的静态"太阳花"图标；只动 transform，prefers-reduced-motion 时降级为纯透明度脉冲 */
+function PendingDots() {
+  const reduce = useReducedMotion() ?? false;
+  const dots: { y: number[]; x: number[] }[] = [
+    // 一轮 1.2 秒的时间轴：三个点依次在 0.17 / 0.34 / 0.55 秒到达波峰，0.74 秒全部落定；
+    // 0.74–0.96 秒外侧两点向中心聚拢（同时微微放大），最后 0.24 秒散开还原
+    { y: [0, -3, 0, 0, 0, 0, 0], x: [0, 0, 0, 0, 0, 2.5, 0] },
+    { y: [0, 0, -3, 0, 0, 0, 0], x: [0, 0, 0, 0, 0, 0, 0] },
+    { y: [0, 0, 0, -3, 0, 0, 0], x: [0, 0, 0, 0, 0, -2.5, 0] },
+  ];
+  const scale = [1, 1, 1, 1, 1, 1.2, 1];
+  const times = [0, 0.14, 0.28, 0.46, 0.62, 0.8, 1];
+  if (reduce) {
+    return (
+      <span aria-hidden className="flex items-center gap-[3.5px]">
+        {dots.map((_, i) => (
+          <motion.span
+            key={i}
+            className="block size-[4px] rounded-full bg-current"
+            animate={{ opacity: [1, 0.3, 1] }}
+            transition={{ duration: 0.9, times: [0, 0.5, 1], repeat: Infinity, delay: i * 0.2, ease: "easeInOut" }}
+          />
+        ))}
+      </span>
+    );
+  }
+  return (
+    <span aria-hidden className="flex items-center gap-[3.5px]">
+      {dots.map((d, i) => (
+        <motion.span
+          key={i}
+          className="block size-[4px] rounded-full bg-current"
+          animate={{ y: d.y, x: d.x, scale }}
+          transition={{ duration: 1.2, times, repeat: Infinity, ease: "easeInOut" }}
+        />
+      ))}
+    </span>
   );
 }
 
