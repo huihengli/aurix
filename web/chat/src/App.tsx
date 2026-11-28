@@ -2,8 +2,9 @@
 // 历史对话从运行时取（刷新页面后这段对话还在），列在左侧会话栏里。
 // 授权接入与确认框是页面内的弹窗，但内容由执行器在 iframe 里画（见 components/ConfirmModal）。
 import { AnimatePresence } from "motion/react";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { AuditReplay } from "./components/AuditReplay";
+import { CashCalendar } from "./components/CashCalendar";
 import { ConfirmModal } from "./components/ConfirmModal";
 import { Conversation } from "./components/Conversation";
 import { DetailPanel } from "./components/DetailPanel";
@@ -18,6 +19,7 @@ const STATUS_EVERY_MS = 5_000;
 const OUTBOX_EVERY_MS = 4_000;
 
 export function App() {
+  const [calendarOpen, setCalendarOpen] = useState(false);
   const refreshStatus = useChat((s) => s.refreshStatus);
   const pollOutbox = useChat((s) => s.pollOutbox);
   const restore = useChat((s) => s.restore);
@@ -71,12 +73,14 @@ export function App() {
 
   return (
     <div className="flex h-full min-w-[1100px]">
-      <Sidebar />
+      <Sidebar calendarOpen={calendarOpen} onCalendar={() => setCalendarOpen(true)}
+        onChat={() => setCalendarOpen(false)} />
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <TopBar />
-        <Conversation />
+        <div className={calendarOpen ? "hidden" : "contents"}><Conversation /></div>
+        {calendarOpen && <CashCalendar onBack={() => setCalendarOpen(false)} />}
       </div>
-      <DetailPanel />
+      {!calendarOpen && <DetailPanel />}
       <AuditReplay />
       <AnimatePresence>
         {confirmModal && (
