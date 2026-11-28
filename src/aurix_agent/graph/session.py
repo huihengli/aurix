@@ -474,7 +474,11 @@ class Session:
     def _observe_long_term(self) -> None:
         """长期记忆与进行中的提醒（用户说过、在确认框里确认过的本地数据）：记忆里的称呼可作户名
         来源；定时转账提醒的金额可作扣款金额来源（用户回应提醒、在新会话里说"转吧"时用）；
-        上下文里给出的提醒编号算本会话见过。"""
+        上下文里给出的提醒编号算本会话见过。
+
+        每月固定收入的金额**不**登记为扣款金额来源：收入不是待付款项，"这个月工资 8000"不等于
+        用户同意转出 8000，要转还是得他自己说金额或由 calc 算出来（§4.5、§10.7）。
+        """
         st = self.state
         if st.memory is not None:
             for r in st.memory.relations(st.user_id):
@@ -483,7 +487,7 @@ class Session:
         if st.triggers is not None:
             for v in st.triggers.views(st.user_id):
                 st.trigger_ids_seen.add(str(v["trigger_id"]))
-                if v["type"] == "schedule" and v.get("amount"):
+                if v["type"] == "schedule" and v.get("kind") == "transfer" and v.get("amount"):
                     st.provenance.amounts.add_confirmed(
                         Decimal(str(v["amount"])), f"schedule:{v['trigger_id']}"
                     )

@@ -1118,6 +1118,10 @@ class PlanExecutor:
         elif tool == "schedule_create":
             out["schedule"] = schedule_text(args.get("day_of_month"), args.get("date"))
             out["note"] = str(args.get("note") or "")
+        elif tool == "income_create":
+            # 固定收入只进预算日历：结果句里不写"到账"，只说记进了日历（防幻觉，§4.6）
+            out["schedule"] = f"每月 {int(args['day_of_month'])} 日"
+            out["note"] = str(args.get("name") or "")
         elif tool == "aa_track":
             out["note"] = str(args.get("title") or "")
             out["amount"] = money(_aa_total(args))
@@ -1132,6 +1136,18 @@ class PlanExecutor:
         if tool == "schedule_create":
             params["schedule"] = schedule_text(args.get("day_of_month"), args.get("date"))
             params["note"] = _clip(str(args.get("note") or ""))
+        elif tool == "income_create":
+            params["income_name"] = _clip(str(args.get("name") or ""))
+            params["income_schedule"] = f"每月 {int(args['day_of_month'])} 日"
+            account = args.get("account_id")
+            masked = (
+                self.state.accounts.get(account, {}).get("account_no_masked")
+                if isinstance(account, str)
+                else None
+            )
+            tail = _tail(masked)
+            if tail:
+                params["income_account"] = f"****{tail}"
         elif tool == "aa_track":
             people = [str(p.get("name")) for p in args.get("participants") or []]
             params["participants"] = _clip("、".join(people))
@@ -1298,7 +1314,8 @@ class PlanExecutor:
             return None
         params: dict[str, str] = {}
         acc = args.get("from_account_id") or args.get("account_id")
-        if isinstance(acc, str):
+        if isinstance(acc, str) and node.tool != "income_create":
+            # 固定收入的账户是"入账账户"，由 `_local_params` 用单独的标签显示
             masked = self.state.accounts.get(acc, {}).get("account_no_masked")
             if isinstance(masked, str) and _tail(masked):
                 params["account"] = f"****{_tail(masked)}"

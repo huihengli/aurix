@@ -194,9 +194,30 @@ def test_aa_rules() -> None:
     assert _check("trigger_cancel", {"trigger_id": "sch_x"}, "取消", facts=seen) == set()
 
 
+def test_income_rules() -> None:
+    """每月固定收入：名称、金额、日子都只认用户原话，且没有收款方。"""
+    text = "每月10号有8000元工资收入"
+    args: dict[str, Any] = {"name": "工资", "amount": "8000", "day_of_month": 10}
+    assert _check("income_create", args, text) == set()
+    assert "DATE_UNSOURCED" in _check("income_create", args, "每月有 8000 元工资收入")
+    assert "TEXT_UNSOURCED" in _check("income_create", {**args, "name": "房租收入"}, text)
+    assert "AMOUNT_UNSOURCED" in _check("income_create", {**args, "amount": "9000"}, text)
+    assert "ARG_INVALID" in _check("income_create", {**args, "day_of_month": 31}, text)
+    # 固定收入不是转账也不是一次性提醒：收款方、日期、备注都不收
+    assert "ARG_UNKNOWN" in _check("income_create", {**args, "payee_id": "pye_001"}, text)
+    assert "ARG_UNKNOWN" in _check("income_create", {**args, "date": "2026-11-10"}, text)
+    # 入账账户必须是本会话查询结果里的账户 ID
+    assert "ID_UNSEEN" in _check("income_create", {**args, "account_id": "acc_999"}, text)
+    assert _check("income_create", {**args, "account_id": "acc_001"}, text) == set()
+    assert "TRIGGER_QUOTA" in _check(
+        "income_create", args, text, facts=LocalFacts(active_schedules=20)
+    )
+
+
 def test_memory_tools_use_memory_write_confirmation() -> None:
     assert decide("remember_relation").confirm is ConfirmKind.MEMORY_WRITE
     assert decide("schedule_create").confirm is ConfirmKind.AGENT_ACTION
+    assert decide("income_create").confirm is ConfirmKind.AGENT_ACTION
     assert decide("trigger_list").confirm is ConfirmKind.NONE
 
 
@@ -207,6 +228,12 @@ def test_tool_schema_exposes_read_tools_and_plan_branches() -> None:
     branches = tools["submit_plan"].input_schema["properties"]["nodes"]["items"]["anyOf"]
     by_tool = {b["properties"]["tool"]["enum"][0]: b for b in branches}
     assert {"remember_relation", "schedule_create", "aa_track", "trigger_cancel"} <= by_tool.keys()
+    assert "income_create" in by_tool
+    income = by_tool["income_create"]["properties"]["args"]
+    # 严格模式：所有字段都必填，可选字段允许 null（入账账户选填）
+    assert set(income["required"]) == {"account_id", "amount", "day_of_month", "name"}
+    assert income["properties"]["account_id"]["type"] == ["string", "null"]
+    assert income["properties"]["day_of_month"]["type"] == "integer"
     assert "trigger_list" not in by_tool
     people = by_tool["aa_track"]["properties"]["args"]["properties"]["participants"]
     assert people["items"]["required"] == ["amount", "name"]
@@ -260,6 +287,35 @@ def test_calendar_reminder_is_unique_per_bill_and_user(tmp_path: Path) -> None:
         assert store.calendar_reminder_sources("u1") == {source}
         assert not store.calendar_reminder_sources("u2")
         store.close()
+
+
+def test_income_store_keeps_the_same_confirmation_binding(tmp_path: Path) -> None:
+    """固定收入复用提醒的存储与确认：审批换成别的工具就不认，重复提交被拒，停用复用取消。"""
+    store = TriggerStore(FixedClock(NOW), str(tmp_path / "income.sqlite3"))
+    change = trigger_change("income_create", {"name": "工资", "amount": "8000", "day_of_month": 10})
+    with pytest.raises(LocalChangeError) as e:
+        store.apply(
+            "u1", "income_create", change, approval=_approval("schedule_create", change), source="t"
+        )
+    assert e.value.code == "APPROVAL_REQUIRED"
+    view = store.apply(
+        "u1", "income_create", change, approval=_approval("income_create", change), source="t"
+    )
+    assert view["kind"] == "income" and view["schedule"] == "每月 10 日"
+    assert view["amount"] == "8000.00" and view["next_date"] == "2026-11-10"
+    assert view["payee_id"] is None and view["from_account_id"] is None
+    (income,) = store.incomes("u1")
+    assert income.note == "工资" and income.account_id is None
+    with pytest.raises(LocalChangeError) as dup:
+        store.apply(
+            "u1", "income_create", change, approval=_approval("income_create", change), source="t"
+        )
+    assert dup.value.code == "INCOME_DUPLICATE"
+    cancel = trigger_change("trigger_cancel", {"trigger_id": view["trigger_id"]})
+    store.apply(
+        "u1", "trigger_cancel", cancel, approval=_approval("trigger_cancel", cancel), source="t"
+    )
+    assert store.incomes("u1") == []
 
 
 def test_trigger_store_requires_approval_and_matches_exact_amount() -> None:

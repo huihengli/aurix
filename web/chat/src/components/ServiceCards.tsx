@@ -8,18 +8,16 @@
 //   点标签或用键盘也能切换。一次只显示一张，默认第一张（正文通常先讲它）；
 // - 账单卡的品类默认只列前 3 个，其余点开再看。
 // 不做"合计"：合计是前端算出来的数，不是工具结果；正文里的合计由 calc 算出并经过校验。
-import { AnimatePresence, motion, useMotionValue, useReducedMotion, useTransform } from "motion/react";
-import { forwardRef, type KeyboardEvent, useId, useLayoutEffect, useRef, useState } from "react";
+import { useId, useState } from "react";
+import { CardDeck, DECK_FRAME as FRAME, DeckTabs } from "@shared/CardDeck";
 import { cents, money } from "@shared/format";
 import { Icon } from "@shared/Icon";
-import { ease, spring } from "@shared/motion";
 import { KeyValueRow } from "@shared/KeyValueRow";
 import type { ServiceCard } from "../api";
 
 type Balance = Extract<ServiceCard, { type: "balance" }>;
 type Bill = Extract<ServiceCard, { type: "bill" }>;
 
-const FRAME = "rounded-card border border-line bg-surface p-5 shadow-card";
 const CARD = `mt-3 max-w-[520px] ${FRAME}`;
 /** 品类默认显示几个，其余折叠 */
 export const TOP_CATEGORIES = 3;
@@ -233,188 +231,19 @@ export function billTabLabels(bills: Bill[]): string[] {
   });
 }
 
-const ARROW_STEP: Record<string, number> = { ArrowRight: 1, ArrowLeft: -1 };
-/**
- * 拖过 SWIPE_DISTANCE 就翻；距离不够时，快速一甩（速度超过 SWIPE_SPEED）也翻，
- * 但至少要拖出 FLICK_MIN，免得点一下手抖就翻走。其余弹回原位。
- */
-const SWIPE_DISTANCE = 80;
-const SWIPE_SPEED = 500;
-const FLICK_MIN = 40;
-
-/** 松手时该往哪边翻：-1 向左（看下一张）、1 向右（看上一张）、0 弹回 */
-export function swipeDirection(offset: number, velocity: number): -1 | 0 | 1 {
-  const flick = Math.abs(offset) >= FLICK_MIN && Math.abs(velocity) > SWIPE_SPEED;
-  if (Math.abs(offset) <= SWIPE_DISTANCE && !flick) return 0;
-  return offset < 0 ? -1 : 1;
-}
-/** 后面最多露出几层牌边、每层错开多少 px */
-const PEEK_LAYERS = 2;
-const PEEK_STEP = 10;
-
-/** 顶牌飞出：方向由 AnimatePresence 的 custom 传入（-1 向左、1 向右），飞出时压在新顶牌上面 */
-const FLY = {
-  fly: (dir: number) => ({
-    x: dir * 460,
-    rotate: dir * 14,
-    opacity: 0,
-    zIndex: 3,
-    // 透明度先淡掉，飞出途中与新顶牌重叠时不至于两层字叠在一起
-    transition: { duration: 0.34, ease: ease.out, opacity: { duration: 0.2 } },
-  }),
-};
-
-/** 顶上那张：可左右拖，拖动时随位移微微倾斜；松手不够远就弹回原位 */
-/**
- * 盯住元素的实际高度（含内边距）。没有 ResizeObserver 的环境（jsdom）返回 null，调用方用 auto。
- */
-function useMeasuredHeight<T extends HTMLElement>() {
-  const ref = useRef<T>(null);
-  const [height, setHeight] = useState<number | null>(null);
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    setHeight(el.offsetHeight);
-    const ro = new ResizeObserver(() => setHeight(el.offsetHeight));
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-  return [ref, height] as const;
-}
-
-// forwardRef：AnimatePresence 的 popLayout 要拿到 DOM 节点，才能把飞出的牌移出布局
-const TopCard = forwardRef<
-  HTMLElement,
-  { c: Bill; dir: number; reduce: boolean; onSwipe: (dir: number) => void }
->(function TopCard({ c, dir, reduce, onSwipe }, ref) {
-  const x = useMotionValue(0);
-  const rotate = useTransform(x, [-240, 0, 240], reduce ? [0, 0, 0] : [-6, 0, 6]);
-  return (
-    <motion.section
-      ref={ref}
-      aria-label={billLabel(c)}
-      custom={dir}
-      variants={FLY}
-      // 新顶牌从后一层的位置升上来
-      initial={reduce ? false : { y: PEEK_STEP, scale: 0.965, opacity: 0.6 }}
-      animate={{ y: 0, scale: 1, opacity: 1, transition: spring.snappy }}
-      exit={reduce ? { opacity: 0, transition: { duration: 0 } } : "fly"}
-      drag="x"
-      dragSnapToOrigin
-      dragElastic={0.7}
-      onDragEnd={(_, info) => {
-        const d = swipeDirection(info.offset.x, info.velocity.x);
-        if (d !== 0) onSwipe(d);
-      }}
-      style={{ gridArea: "1 / 1", x, rotate, zIndex: 2 }}
-      className={`${FRAME} cursor-grab touch-pan-y select-none active:cursor-grabbing`}
-    >
-      <BillBody c={c} />
-    </motion.section>
-  );
-});
-
 /**
  * 多张账单卡：叠成一摞，像搓牌一样左右拖动顶牌翻到下一张（向左拖看下一张，向右拖看上一张，
  * 首尾循环）；上方保留账户标签做索引：点标签直接跳，键盘左右 / Home / End（WAI-ARIA tabs）。
- * 只有顶牌有内容，后面几层只是牌边（aria-hidden）。系统开启"减少动态效果"时不飞牌、不倾斜。
+ * 叠放与拖动的手势在 `shared/CardDeck`（结果卡共用）。
  */
 function BillDeck({ bills }: { bills: Bill[] }) {
-  const [{ active, dir }, setView] = useState({ active: 0, dir: -1 });
-  const reduce = useReducedMotion() ?? false;
-  const base = useId();
-  const tabs = useRef<(HTMLButtonElement | null)[]>([]);
-  const labels = billTabLabels(bills);
-  const n = bills.length;
-  const current = bills[active] ?? bills[0]!;
-  const peeks = Math.min(PEEK_LAYERS, n - 1);
-  const [panelRef, panelHeight] = useMeasuredHeight<HTMLDivElement>();
-
-  /** 翻到第 i 张；d 是顶牌飞出的方向 */
-  const show = (i: number, d: number, focus = false) => {
-    const next = (i + n) % n;
-    if (focus) tabs.current[next]?.focus();
-    if (next !== active) setView({ active: next, dir: d });
-  };
-  const onKey = (e: KeyboardEvent) => {
-    let to: [number, number] | undefined;
-    // 右键 = 下一张 = 顶牌往左飞，与向左拖一致
-    if (e.key in ARROW_STEP) to = [active + ARROW_STEP[e.key]!, -ARROW_STEP[e.key]!];
-    else if (e.key === "Home") to = [0, 1];
-    else if (e.key === "End") to = [n - 1, -1];
-    if (to === undefined) return;
-    e.preventDefault();
-    show(to[0], to[1], true);
-  };
-
   return (
-    <div className="mt-3">
-      <div role="tablist" aria-label="切换账户" onKeyDown={onKey} className="flex gap-1 rounded-[10px] bg-sunken p-1">
-        {labels.map((t, i) => (
-          <button
-            key={i}
-            ref={(el) => {
-              tabs.current[i] = el;
-            }}
-            type="button"
-            role="tab"
-            id={`${base}-t${i}`}
-            aria-selected={i === active}
-            aria-controls={`${base}-p`}
-            tabIndex={i === active ? 0 : -1}
-            onClick={() => show(i, i > active ? -1 : 1)}
-            className={`h-7 min-w-0 flex-1 truncate rounded-[8px] px-2.5 text-[12.5px] ${
-              i === active
-                ? "bg-surface font-medium text-ink shadow-[0_1px_2px_rgb(20_24_33/0.08)]"
-                : "text-ink-3 hover:text-ink-2"
-            }`}
-          >
-            {t}
-          </button>
-        ))}
-      </div>
-      {/* 高度过渡：这一摞的实际高度一变（换了高矮不同的牌、品类展开收起），外层高度平滑跟过去，
-          下面的内容跟着缓缓移动，而不是一帧里跳过去；时长与新顶牌升起一致 */}
-      <motion.div
-        className="mt-2.5"
-        initial={false}
-        animate={{ height: panelHeight ?? "auto" }}
-        transition={reduce ? { duration: 0 } : { duration: 0.32, ease: ease.out }}
-      >
-        <div
-          ref={panelRef}
-          role="tabpanel"
-          id={`${base}-p`}
-          aria-labelledby={`${base}-t${active}`}
-          className="relative grid"
-          style={{ paddingBottom: peeks * PEEK_STEP }}
-        >
-          {/* 牌边：与顶牌同格叠放，往下错开、略缩小，露出底边 */}
-          {Array.from({ length: peeks }, (_, k) => peeks - k).map((depth) => (
-            <div
-              key={depth}
-              aria-hidden
-              className={`${FRAME} pointer-events-none`}
-              style={{
-                gridArea: "1 / 1",
-                zIndex: 0,
-                transformOrigin: "bottom center",
-                transform: `translateY(${depth * PEEK_STEP}px) scale(${1 - depth * 0.035})`,
-                opacity: 1 - depth * 0.2,
-              }}
-            />
-          ))}
-          {/* popLayout：飞出的牌立刻脱离布局（转为绝对定位继续飞），这一摞的高度马上换成新顶牌的，
-              不会等飞出动画结束才把高牌多出来的部分收掉 */}
-          <AnimatePresence initial={false} custom={dir} mode="popLayout">
-            <TopCard key={active} c={current} dir={dir} reduce={reduce} onSwipe={(d) => show(active - d, d)} />
-          </AnimatePresence>
-        </div>
-      </motion.div>
-      <div className="mt-2 text-[12px] text-ink-3">
-        左右拖动卡片切换 · {active + 1} / {n}
-      </div>
-    </div>
+    <CardDeck
+      className="mt-3"
+      cardClassName={FRAME}
+      items={bills.map((c, i) => ({ key: String(i), label: billLabel(c), body: <BillBody c={c} /> }))}
+      header={(api) => <DeckTabs label="切换账户" tabs={billTabLabels(bills)} api={api} />}
+    />
   );
 }
 

@@ -113,6 +113,46 @@ async def test_scheduled_transfer_reminds_then_the_user_confirms_in_a_new_sessio
         assert_invariants(a, r, r2, r3)
 
 
+async def test_monthly_income_is_a_calendar_entry_not_a_payment_source() -> None:
+    """每月固定收入：Agent 侧确认后记进预算日历，金额不会被当成"可以转出去的钱"。
+
+    收入不是待付款项："这个月工资 8000"不等于用户同意转出 8000，何况工资还没到账。
+    """
+    async with s7() as a:
+        a.script(
+            [
+                plan(
+                    "记下每月工资",
+                    node("n1", "income_create", name="工资", amount="8000", day_of_month=10),
+                )
+            ]
+        )
+        task = a.say_later("每月10号发工资8000，记进预算日历")
+        d = await a.click("confirm")
+        r = await task
+        assert d["kind"] == "agent_action" and d["title"] == "请确认以下操作：设置每月固定收入"
+        assert rows(d)["每月入账日"] == "每月 10 日" and rows(d)["金额"] == "8,000.00 元"
+        assert any("不会进入可用余额" in note for note in d["notes"])
+        assert "预算日历" in r.text and a.exec_calls() == 0
+        assert a.triggers is not None
+        (income,) = a.triggers.incomes(USER)
+        assert income.note == "工资" and income.next_date.isoformat() == "2026-11-10"
+
+        # 收入金额不登记为扣款金额来源：新会话里说"把这个月的工资转过去"仍然要问金额
+        s2 = a.other_session("ses_s7_income")
+        a.script([transfer("8000"), T("要转多少？")])
+        r2 = await s2.handle("把这个月的工资转给李四")
+        assert "AMOUNT_UNSOURCED" in rejection_codes(a), r2.text
+        assert a.exec_calls() == 0
+
+        # 到点不推消息、不办理：只把下次入账日推到下个月
+        at(a, 11, 10)
+        assert [n for n in await a.tick() if "income" in n.kind] == []
+        assert a.triggers.incomes(USER)[0].next_date.isoformat() == "2026-12-10"
+        assert v1_writes(a) == 0
+        assert_invariants(a, r, r2)
+
+
 async def test_cancel_schedule_needs_a_seen_id_and_confirmation() -> None:
     async with s7() as a:
         a.script(

@@ -11,6 +11,8 @@
   经 `memory_write` 确认框写入；没有直接读写记忆的工具，记忆由运行时放进上下文。
 - 定时提醒与 AA 跟踪（§10）：`trigger_list` 绿色只读；`schedule_create` / `aa_track` /
   `trigger_cancel` 黄色计划节点，经 `agent_action` 确认。到点只提醒，不会自动办理任何写操作。
+- 每月固定收入（§10.7）：`income_create` 黄色计划节点，经 `agent_action` 确认；只作为预算日历
+  里的"预计入账"展示，不进资金预留账本、不参与可用余额与扣款金额判断，到点也不办理任何操作。
 """
 
 from __future__ import annotations
@@ -79,8 +81,10 @@ WEALTH_TOOL_ARGS: Mapping[str, frozenset[str]] = {
 MEMORY_TOOLS: frozenset[str] = frozenset(
     {"remember_relation", "remember_preference", "forget_memory"}
 )
-# 定时提醒、AA 跟踪的写工具：走 `agent_action` 确认（计划确认可覆盖）
-TRIGGER_WRITE_TOOLS: frozenset[str] = frozenset({"schedule_create", "aa_track", "trigger_cancel"})
+# 定时提醒、AA 跟踪、固定收入的写工具：走 `agent_action` 确认（计划确认可覆盖）
+TRIGGER_WRITE_TOOLS: frozenset[str] = frozenset(
+    {"schedule_create", "income_create", "aa_track", "trigger_cancel"}
+)
 
 # 不能出现在计划里的工具：取消操作只由计划执行器在中断/补偿时调用；分析工具、提醒列表只在对话里
 # 直接调用
@@ -157,6 +161,17 @@ _LOCAL: tuple[ToolMeta, ...] = (
         AgentTier.YELLOW,
         frozenset({"title", "participants", "until"}),
         required=("title", "participants"),
+    ),
+    # 每月固定收入（工资、收租）：只进预算日历的"预计入账"，不写账本、不产生扣款，
+    # 因此 `money_fields` 只用于金额来源校验，不参与任何可用性判断
+    ToolMeta(
+        "income_create",
+        ToolOrigin.LOCAL,
+        Category.DIRECT,
+        AgentTier.YELLOW,
+        frozenset({"name", "amount", "day_of_month", "account_id"}),
+        required=("name", "amount", "day_of_month"),
+        money_fields=("amount",),
     ),
     ToolMeta(
         "trigger_cancel",

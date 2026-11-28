@@ -103,7 +103,7 @@ export function Sidebar({ calendarOpen, onCalendar, onChat }: {
           disabled={!!pending}
           onClick={() => { onChat?.(); void newConversation(); }}
         />
-        {onCalendar && <RailButton label="资金日历" icon="calendar" onClick={onCalendar} />}
+        {onCalendar && <RailButton label="预算日历" icon="calendar" onClick={onCalendar} />}
         <RailButton label="历史对话" icon="clock" onClick={toggleSidebar} />
       </aside>
     );
@@ -135,7 +135,7 @@ export function Sidebar({ calendarOpen, onCalendar, onChat }: {
         </button>
         {onCalendar && <button type="button" onClick={onCalendar} aria-current={calendarOpen ? "page" : undefined}
           className={`mt-2 flex h-10 w-full items-center gap-2.5 rounded-[10px] px-3 text-left text-sm font-medium ${calendarOpen ? "bg-brand-soft text-brand-ink" : "text-ink-2 hover:bg-hover"}`}>
-          <Icon name="calendar" size={18} />资金日历
+          <Icon name="calendar" size={18} />预算日历
         </button>}
       </div>
 

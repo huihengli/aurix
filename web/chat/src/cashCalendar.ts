@@ -4,11 +4,18 @@ export type Bill = {
   /** 定时转账提醒：到点只提醒、不会自动转出（不是预留，也没有扣过款） */
   remindOnly?: boolean;
 };
+/** 每月固定收入：只作预算日历里的"预计入账"，不参与可支配、预留与任何扣款判断 */
+export type Income = {
+  id: string; account: string; date: string; amount: string; name: string; source: string;
+  projected?: boolean;
+};
 export type Reservation = { id: string; account: string; name: string; amount: string; until: string | null };
 export type CashCalendarData = {
   today: string;
   accounts: { id: string; name: string; available: string }[];
   bills: Bill[];
+  /** 预计入账。缺省当空数组：老快照与示例数据没有这一项 */
+  incomes?: Income[];
   mandateSummary?: { received: number | null; unusable: number };
   reservations?: Reservation[];
 };
@@ -30,12 +37,18 @@ export function forecast(data: CashCalendarData, account: string) {
   const opening = data.accounts.find((item) => item.id === account);
   let balance = opening ? cents(opening.available) : NaN;
   const accountBills = data.bills.filter((bill) => bill.account === account);
+  const accountIncomes = (data.incomes ?? []).filter((income) => income.account === account);
   const accountReservations = (data.reservations ?? []).filter((entry) => entry.account === account);
   return Array.from({ length: 30 }, (_, offset) => {
     const date = addDays(data.today, offset);
     const bills = accountBills.filter((bill) => bill.date === date);
     const unmappedBills = account === data.accounts[0]?.id
       ? data.bills.filter((bill) => bill.date === date && !data.accounts.some((item) => item.id === bill.account))
+      : [];
+    const incomes = accountIncomes.filter((income) => income.date === date);
+    const unmappedIncomes = account === data.accounts[0]?.id
+      ? (data.incomes ?? []).filter((income) =>
+        income.date === date && !data.accounts.some((item) => item.id === income.account))
       : [];
     const scheduledOut = [...bills, ...unmappedBills].reduce((total, bill) => total + cents(bill.amount), 0);
     const outgoing = bills.reduce((total, bill) => total + cents(bill.amount), 0);
@@ -45,13 +58,23 @@ export function forecast(data: CashCalendarData, account: string) {
     const released = accountReservations.filter((entry) => entry.until === date);
     const releasedAmount = released.reduce((total, entry) => total + cents(entry.amount), 0);
     const reserved = reservations.reduce((total, entry) => total + cents(entry.amount), 0);
+    // 预计收入只算本账户的：它只用于"预计入账"的展示口径，绝不参与下面 balance / spendable
+    const incomeTotal = incomes.reduce((total, income) => total + cents(income.amount), 0);
     const beforeBills = balance;
     balance -= outgoing;
     return {
       date, bills: [...bills, ...unmappedBills], outgoing, scheduledOut, reservations, released, releasedAmount,
-      reserved, beforeBills, balance, spendable: balance - reserved,
-      // 日历格子只显示当天净额：预计支出与预留到期释放相抵
-      net: releasedAmount - scheduledOut,
+      incomes: [...incomes, ...unmappedIncomes], incomeTotal,
+      reserved, beforeBills, balance,
+      // 安全口径：可支配不含预计收入（没到账的钱不能当成能花的）
+      spendable: balance - reserved,
+      // 展示口径：含预计收入，界面上必须与上面分开标注
+      balanceWithIncome: balance + incomeTotal,
+      spendableWithIncome: balance + incomeTotal - reserved,
+      // 日历格子只显示当天净额：预计入账与预计支出、预留到期释放一样计一个方向
+      // （收入为正、支出为负），格子按净额方向整格变色。注意它只是当天的"gross 变动"，
+      // 不是可用余额：没到账的收入不进 balance / spendable。
+      net: releasedAmount + incomeTotal - scheduledOut,
     };
   });
 }
@@ -62,6 +85,9 @@ export function demoCalendar(): CashCalendarData {
     today,
     accounts: [{ id: "demo", name: "示例账户", available: "4640" }],
     reservations: [{ id: "travel", account: "demo", name: "交通备用金", amount: "200", until: "2026-12-03" }],
+    incomes: [
+      { id: "salary", account: "demo", date: "2026-12-10", amount: "8000", name: "工资", source: "Aurix 固定收入" },
+    ],
     bills: [
       { id: "rent", date: "2026-12-01", name: "房租", amount: "3800" },
       { id: "card", date: "2026-12-03", name: "信用卡还款", amount: "1260" },

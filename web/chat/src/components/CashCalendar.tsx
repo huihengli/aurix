@@ -1,8 +1,10 @@
+import { AnimatePresence } from "motion/react";
 import { useEffect, useState } from "react";
 import { Icon } from "@shared/Icon";
-import { addDays, cents, demoCalendar, forecast, type Bill, type CashCalendarData } from "../cashCalendar";
+import { addDays, cents, demoCalendar, forecast, type Bill, type CashCalendarData, type Income } from "../cashCalendar";
 import { useChat } from "../store";
 import { AccountPicker } from "./AccountPicker";
+import { IncomeModal, type IncomeDraft } from "./IncomeModal";
 
 const money = (amount: number) =>
   Number.isFinite(amount) ? new Intl.NumberFormat("zh-CN", {
@@ -34,6 +36,7 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
   const [accountId, setAccountId] = useState("");
   const [selected, setSelected] = useState<string>();
   const [monthChoice, setMonthChoice] = useState<string>();
+  const [panelOpen, setPanelOpen] = useState(false);
 
   useEffect(() => {
     if (!grant) return;
@@ -53,20 +56,34 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
   const data = isDemo ? demoCalendar() : live;
   const account = data?.accounts.find((item) => item.id === accountId) ?? data?.accounts[0];
   const refresh = () => setRetry((value) => value + 1);
+  const incomes: Income[] = data?.incomes ?? [];
   const heading = (
     <header className="mb-5 flex flex-wrap items-center justify-between gap-3">
       <div className="flex items-center gap-3">
-        <h1 className="text-2xl font-semibold tracking-tight">资金日历</h1>
+        <h1 className="text-2xl font-semibold tracking-tight">预算日历</h1>
         {isDemo && <span className="rounded-full bg-brand-soft px-2.5 py-1 text-xs text-brand-ink">示例数据</span>}
       </div>
-      <button type="button" className={action} onClick={onBack}>返回对话</button>
+      <div className="flex items-center gap-2">
+        {!isDemo && (
+          <button
+            type="button"
+            className={action}
+            aria-haspopup="dialog"
+            aria-expanded={panelOpen}
+            onClick={() => setPanelOpen((open) => !open)}
+          >
+            固定收入{incomes.length > 0 ? ` · ${incomes.length} 条` : ""}
+          </button>
+        )}
+        <button type="button" className={action} onClick={onBack}>返回对话</button>
+      </div>
     </header>
   );
 
   if (!data || !account) return (
     <main className="min-h-0 flex-1 overflow-auto px-6 py-5">
       {heading}
-      <section className={panel + " p-6"} aria-label="资金日历数据">
+      <section className={panel + " p-6"} aria-label="预算日历数据">
         <p className="mb-3 text-sm text-ink-2">
           {!grant ? "连接澜台后查看未来支出和预计余额。" :
             live === undefined ? "正在读取资金安排…" :
@@ -92,8 +109,10 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
     ?? rows.find((row) => row.date === defaultDay && row.date.startsWith(month))
     ?? rows.find((row) => row.date.startsWith(month));
   const hasUnmappedBills = data.bills.some((bill) => !data.accounts.some((item) => item.id === bill.account));
+  const hasUnmappedIncomes = incomes.some((income) => !data.accounts.some((item) => item.id === income.account));
 
-  // 日期格只放当天净额（预计支出与预留到期释放相抵），格子按净额方向整格变色。
+  // 日期格只放当天净额：预计入账为正、预计支出为负、预留到期释放为正，格子按净额方向整格变色。
+  // 净额只是"当天变动"，不是可用余额——预计收入不进 balance / spendable（见 `cashCalendar.ts`）。
   function dayTone(row?: { net: number; scheduledOut: number; releasedAmount: number }) {
     if (!row) return "border-line/60 bg-surface";
     if (row.net < 0) return "border-red/40 bg-red-soft";
@@ -101,10 +120,13 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
     if (row.scheduledOut > 0 || row.releasedAmount > 0) return "border-line/60 bg-sunken";
     return "border-line/60 bg-surface";
   }
-  function daySummary(row: { net: number; scheduledOut: number; releasedAmount: number }) {
+  function daySummary(row: {
+    net: number; scheduledOut: number; releasedAmount: number; incomeTotal: number;
+  }) {
     if (row.net < 0) return `，当天净流出 ${money(-row.net)}`;
     if (row.net > 0) return `，当天净流入 ${money(row.net)}`;
-    if (row.scheduledOut > 0 || row.releasedAmount > 0) return "，当天净变动 ¥0";
+    // 收支正好相抵（含"工资到账正好抵掉房租"）：格子里显示 ±¥0，读屏时说清当天确实有变动
+    if (row.scheduledOut > 0 || row.releasedAmount > 0 || row.incomeTotal > 0) return "，当天净变动 ¥0";
     return "";
   }
 
@@ -119,10 +141,35 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
     onBack();
   }
 
+  /** 弹窗表单只是"话术生成器"：写库仍要经对话 → 计划校验 → 用户在确认框里确认，界面不直接改数据。 */
+  function addIncome(draft: IncomeDraft) {
+    const picked = data?.accounts.find((item) => item.id === draft.accountId);
+    const where = picked ? `，打到${picked.name.replace(/\s*\*+\d+\s*/g, "").trim() || "这个账户"}` : "";
+    void send(`每月 ${draft.day} 日有 ${draft.amount} 元的${draft.name}收入${where}，记进预算日历（固定收入）`);
+    onBack();
+  }
+
+  function stopIncome(income: Income) {
+    void send(`取消「${income.name}」这条固定收入（编号 ${income.id}）`);
+    onBack();
+  }
+
   return (
     <main className="min-h-0 flex-1 overflow-auto bg-sunken/40 px-6 py-5">
       <div className="mx-auto max-w-[1340px]">
         {heading}
+        <AnimatePresence>
+          {panelOpen && (
+            <IncomeModal
+              incomes={incomes}
+              accounts={data.accounts}
+              busy={chatBusy}
+              onAdd={addIncome}
+              onStop={stopIncome}
+              onClose={() => setPanelOpen(false)}
+            />
+          )}
+        </AnimatePresence>
         <section aria-label="未来 7 天资金概览" className={panel + " mb-4 grid grid-cols-3 items-center divide-x divide-line py-4"}>
           <div className="px-5">
             <p className="font-semibold">未来 7 天 · {upcoming.length} 笔待支付</p>
@@ -138,7 +185,7 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
         </section>
 
         <div className="grid items-start gap-4 min-[1100px]:grid-cols-[minmax(0,1.65fr)_minmax(280px,1fr)]">
-          <section className={panel + " p-4"} aria-label="30 天资金日历">
+          <section className={panel + " p-4"} aria-label="30 天预算日历">
             <header className="mb-4 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <button className={action + " disabled:opacity-30"} aria-label="上个月" disabled={monthIndex <= 0}
@@ -172,15 +219,16 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
                   {row && row.net !== 0 && <span className={`text-xs font-medium tabular-nums ${row.net > 0 ? "text-green" : "text-red"}`}>
                     {row.net > 0 ? "+" : "−"}{money(Math.abs(row.net))}
                   </span>}
-                  {row && row.net === 0 && (row.scheduledOut > 0 || row.releasedAmount > 0) &&
+                  {row && row.net === 0 && (row.scheduledOut > 0 || row.releasedAmount > 0 || row.incomeTotal > 0) &&
                     <span className="text-xs font-medium tabular-nums text-ink-2">±{money(0)}</span>}
-                  {row && row.net === 0 && !row.scheduledOut && !row.releasedAmount &&
+                  {row && row.net === 0 && !row.scheduledOut && !row.releasedAmount && !row.incomeTotal &&
                     <span aria-hidden="true" className="text-xs text-ink-3">—</span>}
                 </button>;
               })}
             </div>
-            <p className="mt-3 text-xs text-ink-3">预测截至 {dayLabel(lastDay)}：格子里是当天净额（预计支出与预留到期释放相抵），红格为净流出、绿格为净流入，详情见右侧。</p>
+            <p className="mt-3 text-xs text-ink-3">预测截至 {dayLabel(lastDay)}：格子里是当天净额（预计入账为正、预计支出为负，预留到期释放为正），红格为净流出、绿格为净流入，详情见右侧。预计入账只是当天的变动，不进右侧"可支配"与未来 7 天预算。</p>
             {hasUnmappedBills && <p className="mt-1 text-xs text-ink-3">扣款账户未知的账单列在首个账户下供查看，不计入该账户的余额预测。</p>}
+            {hasUnmappedIncomes && <p className="mt-1 text-xs text-ink-3">入账账户未知的固定收入列在首个账户下供查看，不计入该账户的预测。</p>}
           </section>
 
           {current && <section className={panel + " p-4"} aria-label="资金去留">
@@ -188,11 +236,31 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
             <dl className="mt-3 grid grid-cols-2 gap-2 text-sm">
               <dt className="text-ink-2">预计日初银行余额</dt><dd className="text-right tabular-nums">{money(current.beforeBills)}</dd>
               <dt className="text-ink-2">当天待付（本账户）</dt><dd className="text-right tabular-nums">{money(current.outgoing)}</dd>
+              {current.incomeTotal > 0 && <>
+                <dt className="text-ink-2">当天预计入账</dt>
+                <dd className="text-right font-medium tabular-nums text-green">+{money(current.incomeTotal)}</dd>
+              </>}
               <dt className="text-ink-2">预计日末银行余额</dt><dd className="text-right tabular-nums">{money(current.balance)}</dd>
               <dt className="text-ink-2">仍有本地预留</dt><dd className="text-right tabular-nums">{money(current.reserved)}</dd>
               <dt className="border-t border-line pt-2 font-medium">预计日末可支配</dt>
               <dd className={`border-t border-line pt-2 text-right font-semibold tabular-nums ${current.spendable < 0 ? "text-red" : ""}`}>{money(current.spendable)}</dd>
+              {current.incomeTotal > 0 && <>
+                <dt className="text-ink-2">含预计收入（未到账）</dt>
+                <dd className="text-right tabular-nums text-ink-2">{money(current.spendableWithIncome)}</dd>
+              </>}
             </dl>
+
+            {current.incomes.length > 0 && <>
+              <h3 className="mt-5 border-t border-line pt-3 text-sm font-semibold">预计入账</h3>
+              {current.incomes.map((income) => <div key={income.id} className="mt-3 text-sm">
+                <div className="flex justify-between gap-2 font-medium"><span>{income.name}</span>
+                  <span className="font-medium tabular-nums text-green">+{money(cents(income.amount))}</span></div>
+                <p className="mt-1 text-xs text-ink-3">
+                  {income.source} · 预计入账、未到账{income.projected && " · 按月推算"}
+                  {income.account !== account.id && " · 入账账户未知，未计入本账户预算"}
+                </p>
+              </div>)}
+            </>}
 
             <h3 className="mt-5 border-t border-line pt-3 text-sm font-semibold">账单与本地预留</h3>
             {current.bills.length === 0 && current.reservations.length === 0 && current.released.length === 0 &&

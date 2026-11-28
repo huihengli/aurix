@@ -1,8 +1,8 @@
-"""本地写工具的参数规则（长期记忆、定时提醒、AA 跟踪），由计划校验器调用。
+"""本地写工具的参数规则（长期记忆、定时提醒、AA 跟踪、每月固定收入），由计划校验器调用。
 
 这些数据之后会进入上下文、决定提醒发给谁、多少钱，所以和户名一样只认用户自己说的：
-- 关系、称呼、备注、AA 名称与参与人：必须**逐字**出现在用户本会话的话里（工具返回里的
-  备注、商户名、对方名称进不了记忆，§11 防记忆投毒）；不含号码、引用编号、占位符；
+- 关系、称呼、备注、AA 名称与参与人、固定收入名称：必须**逐字**出现在用户本会话的话里
+  （工具返回里的备注、商户名、对方名称进不了记忆，§11 防记忆投毒）；不含号码、引用编号、占位符；
 - 生日、每月几号、提醒日期：用户原话里必须说过这个月日 / 日子（"11月22日""每月1号"）；
 - 金额：定时转账的金额按扣款金额校验（用户原话或 calc），AA 每人应收同样只认用户原话或 calc；
 - `payee_id`、账户 ID 由来源校验的 ID 登记表负责；要取消的提醒必须是本会话见过的。
@@ -245,6 +245,33 @@ class _Rules:
         if self.facts.active_schedules >= MAX_SCHEDULES:
             self.add("TRIGGER_QUOTA", f"最多 {MAX_SCHEDULES} 个进行中的定时提醒", None)
 
+    def income_create(self, a: Mapping[str, Any]) -> None:
+        """每月固定收入（工资、收租）：只认用户自己说的名称、金额与日子。
+
+        它只进预算日历的"预计入账"，不参与可用余额、预留与扣款判断，所以没有收款方、
+        没有付款账户，也不接受某一天一次性的写法（`date`）——每月的日子统一用 `day_of_month`。
+        """
+        self.user_text(a.get("name"), "name", "收入名称", MAX_NOTE_LEN)
+        self.amount(a.get("amount"), "amount")
+        day = a.get("day_of_month")
+        if isinstance(day, bool) or not isinstance(day, int):
+            self.add("ARG_INVALID", "day_of_month 须为整数", "day_of_month")
+        elif not 1 <= day <= MAX_DAY_OF_MONTH:
+            self.add("ARG_INVALID", "每月入账日须在 1–28 日之间", "day_of_month")
+        elif not day_mentioned(day, self.texts):
+            self.add("DATE_UNSOURCED", "每月几号必须是用户原话里说过的", "day_of_month")
+        account = a.get("account_id")
+        if account is not None:
+            try:
+                check_id(account, (IdKind.ACCOUNT,), self.prov.ids)
+            except IdProvenanceError as e:
+                self.add(e.code, "入账账户必须是本会话查询结果里的账户 ID", "account_id")
+        for k in ("payee_id", "date", "from_account_id", "kind", "note"):
+            if a.get(k) is not None:
+                self.add("ARG_UNKNOWN", f"固定收入不接受 {k}", k)
+        if self.facts.active_schedules >= MAX_SCHEDULES:
+            self.add("TRIGGER_QUOTA", f"最多 {MAX_SCHEDULES} 个进行中的定时提醒与固定收入", None)
+
     def aa_track(self, a: Mapping[str, Any]) -> None:
         self.user_text(a.get("title"), "title", "AA 名称", MAX_TITLE_LEN)
         people = a.get("participants")
@@ -290,6 +317,7 @@ def check_local_args(
         "remember_preference": r.remember_preference,
         "forget_memory": r.forget_memory,
         "schedule_create": r.schedule_create,
+        "income_create": r.income_create,
         "aa_track": r.aa_track,
         "trigger_cancel": r.trigger_cancel,
     }

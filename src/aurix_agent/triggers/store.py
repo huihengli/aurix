@@ -1,7 +1,9 @@
 """调度与监听的持久化（`docs/Agent详细设计.md` §10、§11 的 `schedules` / `watchers`）。
 
-- `schedules`：定时转账提醒（每月 N 日或某一天）与普通提醒。**到点只提醒，不 prepare**
-  （§10.3）；转账提醒的收款方存 `payee_id`，金额是用户原话里说的、在确认框里确认过的；
+- `schedules`：定时转账提醒（每月 N 日或某一天）、普通提醒，以及每月固定收入（工资、收租）。
+  **到点只提醒或只推进日期，不 prepare**（§10.3）；转账提醒的收款方存 `payee_id`，金额是用户
+  原话里说的、在确认框里确认过的；固定收入只进预算日历的"预计入账"，不参与可用余额、预留与
+  扣款判断，也不产生任何写操作；
 - `aa`：AA 收款跟踪（每个参与人一行应收），`txn_in` 匹配上就记为已收；
 - `notices`：已发出的主动消息（按键去重：同一件事只提醒一次），也作为下一轮上下文里的
   "最近的提醒"；
@@ -101,6 +103,23 @@ def aa_change(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def income_change(args: dict[str, Any]) -> dict[str, Any]:
+    """每月固定收入（工资、收租）：复用 `schedules` 表，kind 固定为 income。
+
+    与定时转账提醒共用一套存储、确认与取消流程，但**没有收款方**，也永远不产生扣款：
+    它只是预算日历上的一条"预计入账"。`account_id` 是入账账户（可选），存进 `account_id` 列。
+    """
+    return {
+        "kind": "income",
+        "payee_id": None,
+        "amount": money(args["amount"]),
+        "from_account_id": args.get("account_id"),
+        "day_of_month": int(args["day_of_month"]),
+        "date": None,
+        "note": str(args["name"]).strip(),
+    }
+
+
 def cancel_change(args: dict[str, Any]) -> dict[str, Any]:
     return {"trigger_id": str(args["trigger_id"])}
 
@@ -108,6 +127,8 @@ def cancel_change(args: dict[str, Any]) -> dict[str, Any]:
 def trigger_change(tool: str, args: dict[str, Any]) -> dict[str, Any]:
     if tool == "schedule_create":
         return schedule_change(args)
+    if tool == "income_create":
+        return income_change(args)
     if tool == "aa_track":
         return aa_change(args)
     if tool == "trigger_cancel":
@@ -128,7 +149,7 @@ def schedule_text(day_of_month: int | None, on_date: str | None) -> str:
 @dataclass(frozen=True)
 class Schedule:
     id: str
-    kind: str  # transfer / reminder
+    kind: str  # transfer / reminder / income（每月固定收入，只进预算日历）
     payee_id: str | None
     amount: str | None
     account_id: str | None
@@ -245,6 +266,10 @@ class TriggerStore:
             ).fetchall()
         return [self._schedule(r) for r in rows]
 
+    def incomes(self, user_id: str) -> list[Schedule]:
+        """进行中的每月固定收入（预算日历用）。"""
+        return [s for s in self.schedules(user_id) if s.kind == "income"]
+
     def calendar_reminder_sources(self, user_id: str) -> set[str]:
         with self._lock:
             rows = self._db.execute(
@@ -295,7 +320,7 @@ class TriggerStore:
     ) -> dict[str, Any]:
         approval.check(tool, change)
         with self._lock:
-            if tool == "schedule_create":
+            if tool == "schedule_create" or tool == "income_create":
                 return self._create_schedule(user_id, change, source)
             if tool == "aa_track":
                 return self._create_aa(user_id, change, source)
@@ -314,6 +339,8 @@ class TriggerStore:
                 return self._schedule(existing).view()
         if len(self.schedules(user_id)) >= MAX_SCHEDULES:
             raise LocalChangeError("TRIGGER_QUOTA", f"最多 {MAX_SCHEDULES} 个进行中的定时提醒")
+        if c["kind"] == "income":
+            self._reject_duplicate_income(user_id, c)
         today = self._today()
         day = c.get("day_of_month")
         if day is not None:
@@ -354,9 +381,28 @@ class TriggerStore:
                 (user_id, source),
             ).fetchone()
             if row is None:
-                raise LocalChangeError("SCHEDULE_CHANGED", "提醒状态已变化，请刷新资金日历")
+                raise LocalChangeError("SCHEDULE_CHANGED", "提醒状态已变化，请刷新预算日历")
             return self._schedule(row).view()
         return next(s.view() for s in self.schedules(user_id) if s.id == sid)
+
+    def _reject_duplicate_income(self, user_id: str, c: dict[str, Any]) -> None:
+        """同名、同一天、同金额的固定收入已经存在时不再重复创建。
+
+        日历上的手动入口是表单拼话术：连点两下会提交两次，用户确认两遍之后理应只得到一条。
+        金额要改，先停用旧的那条再加新的（v1 不做修改工具）。
+        """
+        for s in self.schedules(user_id):
+            if (
+                s.kind == "income"
+                and s.day_of_month == c.get("day_of_month")
+                and s.amount == c.get("amount")
+                and s.note == c["note"]
+            ):
+                raise LocalChangeError(
+                    "INCOME_DUPLICATE",
+                    f"已经有一条一样的固定收入了：每月 {s.day_of_month} 日「{s.note}」"
+                    f"{s.amount} 元。要改金额或日期，请先停用这一条再新增",
+                )
 
     def _create_aa(self, user_id: str, c: dict[str, Any], source: str) -> dict[str, Any]:
         if len(self.aa_trackers(user_id)) >= MAX_AA:

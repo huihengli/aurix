@@ -1,4 +1,8 @@
-"""从当前授权读取资金日历所需的最小数据。"""
+"""从当前授权读取预算日历所需的最小数据。
+
+`bills`（银行代扣、Aurix 定时转账提醒）与 `incomes`（每月固定收入）是两类东西：前者是预计支出，
+后者是**预计入账**，只用于展示，不参与可用余额、预留与可支配的推算（`docs/前端设计.md` 预算日历）。
+"""
 
 from collections.abc import Mapping
 from datetime import timedelta
@@ -65,6 +69,33 @@ async def cash_calendar(engine: TriggerEngine) -> dict[str, Any]:
                 }
             )
 
+    # 每月固定收入（工资、收租）：只作"预计入账"展示，**不**进入 bills，也不参与下面任何
+    # 可用余额 / 预留 / 可支配的推算——否则没到账的钱会被当成能花。前端同理（`spendable` 不含它）。
+    incomes: list[dict[str, Any]] = []
+    for schedule in engine.triggers.incomes(engine.user_id):
+        if schedule.amount is None or schedule.day_of_month is None:
+            continue
+        day = schedule.next_date
+        projected = False
+        if day < today:
+            # 调度器还没扫过（离线过一段时间）：按月推算下一次入账，与代扣的推算同一口径
+            offset = (today.year - day.year) * 12 + today.month - day.month
+            occurrence = add_months(day, offset)
+            day = occurrence if occurrence >= today else add_months(day, offset + 1)
+            projected = True
+        if today <= day < end:
+            incomes.append(
+                {
+                    "id": schedule.id,
+                    "account": schedule.account_id or "",
+                    "date": day.isoformat(),
+                    "amount": schedule.amount,
+                    "name": safe_name(schedule.note),
+                    "source": "Aurix 固定收入",
+                    "projected": projected,
+                }
+            )
+
     balances = []
     for index, account in enumerate(accounts.get("items", []), start=1):
         if not isinstance(account, Mapping) or not isinstance(account.get("id"), str):
@@ -115,6 +146,7 @@ async def cash_calendar(engine: TriggerEngine) -> dict[str, Any]:
         "today": today.isoformat(),
         "accounts": balances,
         "bills": bills,
+        "incomes": incomes,
         "reservations": reservations,
         "mandateSummary": {"received": received, "unusable": unusable},
     }

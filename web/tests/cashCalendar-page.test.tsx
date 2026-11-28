@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Status } from "../chat/src/api";
 import { CashCalendar } from "../chat/src/components/CashCalendar";
@@ -24,7 +24,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("在独立资金日历上核对缺口、切换月份并核对本地预留", () => {
+it("在独立预算日历上核对缺口、切换月份并核对本地预留", () => {
   const onBack = vi.fn();
   render(<CashCalendar onBack={onBack} />);
   fireEvent.click(screen.getByRole("button", { name: "查看示例" }));
@@ -79,7 +79,7 @@ it("日期格只显示当天净额并按方向整格变色，且日历上不再�
   vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => live })));
   useChat.setState({ status: statusOf() });
   render(<CashCalendar onBack={() => {}} />);
-  await screen.findByLabelText("30 天资金日历");
+  await screen.findByLabelText("30 天预算日历");
 
   // 银行代扣那一块按钮已移除：日历上只剩账单本身（右侧详情里的来源照常显示）
   expect(screen.queryByLabelText("银行代扣索引")).toBeNull();
@@ -129,6 +129,71 @@ it("日期格只显示当天净额并按方向整格变色，且日历上不再�
   expect(reminder.getByText("Aurix 定时转账提醒 · 到点只提醒，确认后才转出")).toBeTruthy();
 });
 
+it("固定收入的日期格与转出同口径（净额带颜色），管理入口是弹窗", async () => {
+  const live = {
+    today: "2026-12-01",
+    accounts: [{ id: "acc_1", name: "活期账户 ****1001", available: "5000" }],
+    bills: [
+      { id: "rent", account: "acc_1", date: "2026-12-10", amount: "3800", name: "房租", source: "澜台代扣" },
+    ],
+    reservations: [],
+    incomes: [
+      { id: "sch_a1", account: "acc_1", date: "2026-12-10", amount: "8000", name: "工资", source: "Aurix 固定收入" },
+    ],
+  };
+  const send = vi.fn(async () => {});
+  vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => live })));
+  useChat.setState({ status: statusOf(), send });
+  const onBack = vi.fn();
+  render(<CashCalendar onBack={onBack} />);
+  await screen.findByLabelText("30 天预算日历");
+
+  // 格子里只有一个数字：8,000 工资 − 3,800 房租 = 净流入 4,200，绿底绿字，
+  // 与转出同一套渲染（不再另写一行"入 +¥8,000"）
+  const cell = screen.getByRole("button", { name: /12 月 10 日，当天净流入 ¥4,200/ });
+  expect(cell.className).toContain("bg-green-soft");
+  expect(within(cell).getByText("+¥4,200").className).toContain("text-green");
+  expect(within(cell).getAllByText(/¥/)).toHaveLength(1);
+  expect(within(cell).queryByText(/入 \+/)).toBeNull();
+
+  fireEvent.click(cell);
+  const details = within(screen.getByLabelText("资金去留"));
+  expect(details.getByText("当天预计入账")).toBeTruthy();
+  expect(details.getAllByText("+¥8,000")).toHaveLength(2); // 余额行 + 下方"预计入账"明细
+  expect(details.getByText("−¥3,800")).toBeTruthy();
+  // 展示口径要写明含未到账的预计收入，且与可支配分开
+  expect(details.getByText("含预计收入（未到账）")).toBeTruthy();
+  expect(details.getByText("¥9,200")).toBeTruthy();
+  expect(details.getByText("Aurix 固定收入 · 预计入账、未到账")).toBeTruthy();
+
+  // 管理入口是弹窗：表单只是拼一句用户话术，写库仍要回对话走确认框
+  fireEvent.click(screen.getByRole("button", { name: /固定收入 · 1 条/ }));
+  const dialog = screen.getByRole("dialog", { name: "固定收入管理" });
+  const panel = within(dialog);
+  const stop = panel.getByRole("button", { name: "停用「工资」" });
+  // 停用是"减"的动作：红色调，且有明显的 hover 反馈（hover 时整块转实心红）
+  expect(stop.className).toContain("bg-red-soft");
+  expect(stop.className).toContain("text-red");
+  expect(stop.className).toContain("hover:bg-red");
+  expect(panel.getByRole("button", { name: "添加" }).className).toContain("bg-ink");
+  fireEvent.click(panel.getByRole("button", { name: "添加" }));
+  expect((await panel.findByRole("alert")).textContent).toContain("先填收入名称");
+  fireEvent.change(panel.getByLabelText("收入名称"), { target: { value: "工资" } });
+  fireEvent.change(panel.getByLabelText("金额（元）"), { target: { value: "8000" } });
+  fireEvent.change(panel.getByLabelText("每月几号"), { target: { value: "10" } });
+  fireEvent.click(panel.getByRole("button", { name: "添加" }));
+  expect(send).toHaveBeenCalledWith("每月 10 日有 8000 元的工资收入，记进预算日历（固定收入）");
+  expect(onBack).toHaveBeenCalled();
+
+  fireEvent.click(panel.getByRole("button", { name: "停用「工资」" }));
+  expect(send).toHaveBeenCalledWith("取消「工资」这条固定收入（编号 sch_a1）");
+
+  // Esc 关闭弹窗，不改任何数据
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "固定收入管理" })).toBeNull());
+  expect(send).toHaveBeenCalledTimes(2);
+});
+
 it("扣款账户下拉可以切换账户并重算当天净额", async () => {
   const live = {
     today: "2026-12-01",
@@ -144,7 +209,7 @@ it("扣款账户下拉可以切换账户并重算当天净额", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => live })));
   useChat.setState({ status: statusOf() });
   render(<CashCalendar onBack={() => {}} />);
-  await screen.findByLabelText("30 天资金日历");
+  await screen.findByLabelText("30 天预算日历");
 
   const trigger = screen.getByRole("button", { name: /扣款账户/ });
   expect(trigger.getAttribute("aria-expanded")).toBe("false");

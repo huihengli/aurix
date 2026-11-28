@@ -50,6 +50,7 @@ from aurix_executor.dialog import (
 from aurix_executor.dialog.templates import (
     AGENT_ACTION_TOOLS,
     FREE_TEXT_NOTE,
+    INCOME_NOTICE,
     MEMORY_LABELS,
     NOTE_BANK_CONFIRM,
     NOTE_BANK_OTP,
@@ -334,6 +335,8 @@ def _step_rows(step: AgentStep) -> DialogStep:
         notes.append(RESERVE_CREATE_NOTICE)
     if step.tool == "schedule_create":
         notes.append(SCHEDULE_NOTICE)
+    if step.tool == "income_create":
+        notes.append(INCOME_NOTICE)
     return DialogStep(title=title, rows=rows, notes=notes)
 
 
