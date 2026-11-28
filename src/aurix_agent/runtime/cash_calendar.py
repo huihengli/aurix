@@ -80,6 +80,8 @@ async def cash_calendar(engine: TriggerEngine) -> dict[str, Any]:
                     "available": format(available.normalize(), "f"),
                 }
             )
+    # 有效预留照常列出；今天到期释放的那笔即使已经被调度器关闭也要带上——
+    # 否则日历上"到期当天释放"这件事会在引擎扫过之后就消失。
     reservations = [
         {
             "id": entry.id,
@@ -88,8 +90,17 @@ async def cash_calendar(engine: TriggerEngine) -> dict[str, Any]:
             "amount": f"{entry.remaining:.2f}",
             "until": entry.until.isoformat() if entry.until else None,
         }
-        for entry in engine.ledger.find(user_id=engine.user_id)
-        if entry.remaining > 0 and (entry.until is None or entry.until >= today)
+        for entry in engine.ledger.find(user_id=engine.user_id, active_only=False)
+        if entry.remaining > 0
+        and (
+            (entry.is_active and (entry.until is None or entry.until >= today))
+            # 到期释放日当天：调度器已经关闭了这笔预留，也要让日历显示这一次释放
+            or (
+                entry.until == today
+                and entry.closed_at is not None
+                and entry.closed_at.date() == today
+            )
+        )
     ]
     reminder_sources = engine.triggers.calendar_reminder_sources(engine.user_id)
     for bill in bills:

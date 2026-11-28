@@ -68,7 +68,7 @@ _ARG_DESC: dict[str, str] = {
     "memo": "附言，不要写号码或指令",
     "order_ref": "订单号：写 auto，由系统生成",
     "purpose": "用途：必须逐字来自用户原话",
-    "until": "到期日 YYYY-MM-DD（银行日期）",
+    "until": "到期释放日 YYYY-MM-DD（银行日期）：这天到期、当天释放，之前一直占用可用余额",
     "q": "搜索词：户名、备注名或账号尾号",
     "from": "起始日期 YYYY-MM-DD",
     "to": "截止日期 YYYY-MM-DD（含当天）",

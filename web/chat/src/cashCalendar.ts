@@ -34,8 +34,10 @@ export function forecast(data: CashCalendarData, account: string) {
       : [];
     const scheduledOut = [...bills, ...unmappedBills].reduce((total, bill) => total + cents(bill.amount), 0);
     const outgoing = bills.reduce((total, bill) => total + cents(bill.amount), 0);
-    const reservations = accountReservations.filter((entry) => !entry.until || entry.until >= date);
-    const released = accountReservations.filter((entry) => entry.until === addDays(date, -1));
+    // until 是到期释放日：这一天当天释放。占用的最后一天是 until 的前一天，
+    // 一笔预留只在一个日期上出现（之前是"仍有预留"，到期当天是"释放"）。
+    const reservations = accountReservations.filter((entry) => !entry.until || entry.until > date);
+    const released = accountReservations.filter((entry) => entry.until === date);
     const releasedAmount = released.reduce((total, entry) => total + cents(entry.amount), 0);
     const reserved = reservations.reduce((total, entry) => total + cents(entry.amount), 0);
     const beforeBills = balance;
@@ -52,7 +54,7 @@ export function demoCalendar(): CashCalendarData {
   return {
     today,
     accounts: [{ id: "demo", name: "示例账户", available: "4640" }],
-    reservations: [{ id: "travel", account: "demo", name: "交通备用金", amount: "200", until: "2026-12-02" }],
+    reservations: [{ id: "travel", account: "demo", name: "交通备用金", amount: "200", until: "2026-12-03" }],
     bills: [
       { id: "rent", date: "2026-12-01", name: "房租", amount: "3800" },
       { id: "card", date: "2026-12-03", name: "信用卡还款", amount: "1260" },
