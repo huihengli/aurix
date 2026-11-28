@@ -1,8 +1,8 @@
 // 结果卡：只认运行时给的 effect；字段来自 display 与白名单 result；执行时间按银行时钟显示。
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { PlanNodeView, PlanView } from "../chat/src/api";
-import { ResultCard, receiptsOf } from "../chat/src/components/ResultCard";
+import { ResultCard, ResultCards, receiptsOf } from "../chat/src/components/ResultCard";
 
 afterEach(cleanup);
 
@@ -89,5 +89,66 @@ describe("结果卡", () => {
     );
     const { container } = render(<ResultCard tool={r!.tool} run={r!.run} />);
     expect(container.textContent).toContain("2027-10-09");
+  });
+});
+
+describe("多张结果卡叠成一摞", () => {
+  /** 两张都办成了：一笔转账、一次卡片冻结 */
+  const two = plan([
+    {
+      tool: "prepare_transfer",
+      run: {
+        key: "n0",
+        status: "DONE",
+        display: { amount: "200.00", payee: "张三（尾号3301）" },
+        effect: "executed",
+        result: { transaction_id: "txn_5b1e7c6d2f" },
+      },
+    },
+    { tool: "freeze_card", run: { key: "n1", status: "DONE", display: { card: "尾号8821" }, effect: "changed" } },
+  ]);
+
+  it("一次只显示顶牌：默认第一张，后面只露牌边", () => {
+    const { container, getByRole, getAllByRole, getByText } = render(<ResultCards receipts={receiptsOf(two)} />);
+    const panel = getByRole("tabpanel");
+    // 只有顶牌有内容；牌边不带内容、对读屏隐藏
+    expect(panel.querySelectorAll("section")).toHaveLength(1);
+    expect(panel.querySelector("section")?.getAttribute("aria-label")).toBe("转账 · 已执行");
+    const peeks = [...panel.children].filter((el) => el.getAttribute("aria-hidden") === "true");
+    expect(peeks).toHaveLength(1);
+    expect((peeks[0] as HTMLElement).textContent).toBe("");
+    expect(panel.textContent).toContain("¥200.00");
+    expect(panel.textContent).not.toContain("尾号8821");
+    // 两张牌两个圆点，文字说明「第几张 / 共几张」
+    expect(getAllByRole("tab").map((t) => t.getAttribute("aria-label"))).toEqual([
+      "第 1 张：转账 · 已执行",
+      "第 2 张：紧急冻结 · 已生效",
+    ]);
+    expect(getByText(/1 \/ 2/)).toBeTruthy();
+    expect(container.textContent).toContain("左右拖动卡片切换");
+  });
+
+  it("点圆点翻到下一张，旧牌去掉、计数跟着走", async () => {
+    const { getByRole, getAllByRole, getByText } = render(<ResultCards receipts={receiptsOf(two)} />);
+    const panel = getByRole("tabpanel");
+    const top = () => panel.querySelectorAll("section");
+    fireEvent.click(getAllByRole("tab")[1]!);
+    await waitFor(() => expect(top()).toHaveLength(1));
+    expect(top()[0]?.getAttribute("aria-label")).toMatch(/冻结/);
+    expect(panel.textContent).toContain("尾号8821");
+    expect(panel.textContent).not.toContain("¥200.00");
+    expect(getByText(/2 \/ 2/)).toBeTruthy();
+  });
+
+  it("只有一张时就是一张普通的卡，不出折叠与索引", () => {
+    const { container, queryByRole } = render(<ResultCards receipts={receiptsOf(plan([{ tool: "prepare_transfer", run: { key: "n0", status: "DONE", display: {}, effect: "executed" } }]))} />);
+    expect(queryByRole("tablist")).toBeNull();
+    expect(queryByRole("tabpanel")).toBeNull();
+    expect(container.querySelectorAll("section")).toHaveLength(1);
+  });
+
+  it("一张都没办成时什么都不出", () => {
+    const { container } = render(<ResultCards receipts={[]} />);
+    expect(container.textContent).toBe("");
   });
 });

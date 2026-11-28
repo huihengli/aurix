@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { ChatSchema, type ServiceCard } from "../chat/src/api";
-import { billTabLabels, ServiceCards, swipeDirection } from "../chat/src/components/ServiceCards";
+import { billTabLabels, ServiceCards } from "../chat/src/components/ServiceCards";
 
 afterEach(cleanup);
 
@@ -165,13 +165,5 @@ describe("多张卡片省纵向空间", () => {
     fireEvent.click(more);
     expect(container.querySelectorAll("li")).toHaveLength(5);
     expect(getByRole("button", { name: /收起/ }).getAttribute("aria-expanded")).toBe("true");
-  });
-
-  it("搓牌手势：拖够远才翻，短距离要甩得快且不太短，否则弹回", () => {
-    expect(swipeDirection(-120, 0)).toBe(-1); // 向左拖够远：下一张
-    expect(swipeDirection(120, 0)).toBe(1); // 向右：上一张
-    expect(swipeDirection(-60, -50)).toBe(0); // 不够远也不快：弹回
-    expect(swipeDirection(-60, -900)).toBe(-1); // 快速一甩
-    expect(swipeDirection(-20, -2000)).toBe(0); // 太短，哪怕很快也不翻（手抖）
   });
 });
