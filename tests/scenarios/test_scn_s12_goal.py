@@ -14,6 +14,7 @@ from __future__ import annotations
 from aurix_agent.graph import PlanStatus
 from aurix_agent.local_change import LocalApproval
 from aurix_agent.local_change import change_hash as local_change_hash
+from aurix_agent.runtime.cash_calendar import cash_calendar
 from aurix_agent.triggers import trigger_change
 from scenario_kit import C, T, assert_invariants, node, plan
 from scn_s7_kit import USER, s7
@@ -139,3 +140,18 @@ async def test_goal_check_counts_a_registered_fixed_income_as_not_yet_received()
         assert "5,332.00" in r.text and "工资" in r.text, r.text
         assert a.exec_calls() == 0
         assert_invariants(a, r)
+
+
+async def test_calendar_reports_pending_debits_without_touching_the_balance() -> None:
+    """`GET /cash-calendar` 的 `accounts[].pending`：未终态扣款占用可支配，但钱还没出去。"""
+    async with s7() as a:
+        a.ledger.track_debit(
+            operation_id="op_pending",
+            tool="prepare_transfer",
+            account_id="acc_001",
+            amount="500",
+        )
+        snapshot = await cash_calendar(a.make_engine())
+        account = next(x for x in snapshot["accounts"] if x["id"] == "acc_001")
+        assert (account["available"], account["pending"]) == ("50800", "500")
+        assert a.exec_calls() == 0

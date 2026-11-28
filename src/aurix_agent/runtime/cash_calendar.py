@@ -14,7 +14,7 @@ from decimal import Decimal
 from hashlib import sha256
 from typing import Any
 
-from aurix_agent.budget.projection import Flow
+from aurix_agent.budget.projection import ZERO, Flow
 from aurix_agent.budget.snapshot import load_snapshot
 from aurix_agent.triggers.engine import TriggerEngine
 
@@ -49,6 +49,9 @@ async def cash_calendar(engine: TriggerEngine) -> dict[str, Any]:
                 "id": account_id,
                 "name": snapshot.account_labels.get(account_id, account_id),
                 "available": format(available.normalize(), "f"),
+                # 无 fund_from 的未终态扣款（已 prepare、等用户在确认框里处理）：占用可支配，
+                # 但钱还没出去，银行余额里不减它（§17.3 的 Aurix 可用口径）
+                "pending": format(snapshot.pending.get(account_id, ZERO).normalize(), "f"),
             }
             for account_id, available in snapshot.accounts.items()
         ],

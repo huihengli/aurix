@@ -242,6 +242,10 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
               </>}
               <dt className="text-ink-2">预计日末银行余额</dt><dd className="text-right tabular-nums">{money(current.balance)}</dd>
               <dt className="text-ink-2">仍有本地预留</dt><dd className="text-right tabular-nums">{money(current.reserved)}</dd>
+              {current.pending > 0 && <>
+                <dt className="text-ink-2">未确认扣款占用</dt>
+                <dd className="text-right tabular-nums text-ink-2">{money(current.pending)}</dd>
+              </>}
               <dt className="border-t border-line pt-2 font-medium">预计日末可支配</dt>
               <dd className={`border-t border-line pt-2 text-right font-semibold tabular-nums ${current.spendable < 0 ? "text-red" : ""}`}>{money(current.spendable)}</dd>
               {current.incomeTotal > 0 && <>

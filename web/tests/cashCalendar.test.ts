@@ -51,6 +51,18 @@ describe("预算日历", () => {
     expect(day).toMatchObject({ scheduledOut: 2500, outgoing: 0, balance: 464_000, bills });
   });
 
+  it("未确认扣款占用可支配，但不改银行余额", () => {
+    const withPending = {
+      ...data,
+      accounts: [{ id: "demo", name: "示例账户", available: "4640", pending: "500" }],
+    };
+    const day = forecast(withPending, "demo").find((row) => row.date === data.today);
+    // 464,000 − 20,000 预留 − 50,000 未确认扣款
+    expect(day).toMatchObject({ pending: 50_000, spendable: 394_000, balance: 464_000 });
+    // 老快照没有 pending 字段：按 0 处理，行为与之前一致
+    expect(forecast(data, "demo").find((row) => row.date === data.today)?.spendable).toBe(444_000);
+  });
+
   it("不跨账户合并账单、预留或余额", () => {
     const other = { id: "other", name: "其他账户", available: "20000" };
     const rows = forecast({ ...data, accounts: [...data.accounts, other] }, "other");
