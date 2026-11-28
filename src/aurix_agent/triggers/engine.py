@@ -138,14 +138,17 @@ class TriggerEngine:
     # 入口
     # ======================================================================
 
+    async def ensure_clock(self) -> None:
+        if self._clock_sync is not None:
+            await self._clock_sync()
+
     async def tick(self) -> list[Notice]:
         """跑一轮：事件 → 调度。返回本轮新发出的主动消息。银行出错只记日志，下一轮再试。"""
         out: list[Notice] = []
-        if self._clock_sync is not None:
-            try:
-                await self._clock_sync()
-            except BankError as e:
-                log.warning("银行时钟同步失败：%s", e.code)
+        try:
+            await self.ensure_clock()
+        except BankError as e:
+            log.warning("银行时钟同步失败：%s", e.code)
         self._payees = None
         try:
             await self._events(out)
@@ -177,7 +180,7 @@ class TriggerEngine:
         after = int(raw)
         debits: dict[str, list[Mapping[str, Any]]] = {}
         for _ in range(MAX_EVENT_PAGES):
-            data = await self._call("get_events", {"after_id": after, "limit": 200})
+            data = await self.read_bank("get_events", {"after_id": after, "limit": 200})
             for ev in data.get("items") or []:
                 if not isinstance(ev, Mapping) or not isinstance(ev.get("data"), Mapping):
                     continue
@@ -206,7 +209,7 @@ class TriggerEngine:
     async def _latest_event_id(self) -> int:
         latest = 0
         for _ in range(MAX_EVENT_PAGES * 5):
-            data = await self._call("get_events", {"after_id": latest, "limit": 200})
+            data = await self.read_bank("get_events", {"after_id": latest, "limit": 200})
             if isinstance(data.get("latest_id"), int):
                 return int(data["latest_id"])
             nxt = data.get("next_after_id")
@@ -271,7 +274,7 @@ class TriggerEngine:
         cache = TxnCache()
 
         async def fetch(args: dict[str, Any]) -> Any:
-            return await self._call("list_transactions", args)
+            return await self.read_bank("list_transactions", args)
 
         window = await cache.window(account, last - timedelta(days=LOOKBACK_DAYS), last, fetch)
         for ev, t in pairs:
@@ -291,7 +294,7 @@ class TriggerEngine:
             )
 
     async def _shortfall(self, out: list[Notice], account: str, cause: str | None) -> None:
-        bal = await self._call("get_balance", {"account_id": account})
+        bal = await self.read_bank("get_balance", {"account_id": account})
         available = _decimal(bal.get("available"))
         if available is None:
             return
@@ -398,7 +401,7 @@ class TriggerEngine:
 
     async def _renewals(self, out: list[Notice], today: date) -> None:
         """续费提醒：代扣日前 3 天内；有预留的账户附代扣预测（这笔会不会挤占预留）。"""
-        data = await self._call("list_mandates", {"status": "active"})
+        data = await self.read_bank("list_mandates", {"status": "active"})
         items = data.get("items")
         for m in items if isinstance(items, list) else []:
             if not isinstance(m, Mapping) or m.get("status", "active") != "active":
@@ -417,7 +420,7 @@ class TriggerEngine:
                 text += f"如果不想续费，可以对我说「取消{name}的代扣」。"
             account = m.get("account_id")
             if isinstance(account, str) and account in self.monitor.accounts():
-                bal = await self._call("get_balance", {"account_id": account})
+                bal = await self.read_bank("get_balance", {"account_id": account})
                 available = _decimal(bal.get("available"))
                 gap = (
                     mandate_gap(self.ledger, account, available, amount)
@@ -436,7 +439,7 @@ class TriggerEngine:
     # 只读查询
     # ======================================================================
 
-    async def _call(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+    async def read_bank(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
         """只读调用。列表型返回包成 `{"items": [...]}`，调用方统一按字典处理。"""
         data = (await self.bank.call(tool, args)).data
         if isinstance(data, list):
@@ -445,7 +448,7 @@ class TriggerEngine:
 
     async def _payee_map(self) -> dict[str, dict[str, Any]]:
         if self._payees is None:
-            data = await self._call("list_payees", {})
+            data = await self.read_bank("list_payees", {})
             items = data.get("items") or []
             self._payees = {
                 str(p["id"]): dict(p) for p in items if isinstance(p, Mapping) and p.get("id")
@@ -454,7 +457,7 @@ class TriggerEngine:
 
     async def _account_label(self, account: str) -> str:
         if not self._accounts:
-            data = await self._call("list_accounts", {})
+            data = await self.read_bank("list_accounts", {})
             for a in data.get("items") or []:
                 if isinstance(a, Mapping) and isinstance(a.get("id"), str):
                     self._accounts[a["id"]] = {

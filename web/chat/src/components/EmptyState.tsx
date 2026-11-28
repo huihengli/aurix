@@ -9,6 +9,7 @@ import { ease, spring } from "@shared/motion";
 import { HOME_SCENARIOS, SCENARIOS } from "../scenarios";
 import { useChat } from "../store";
 import { useNow } from "../useNow";
+import { CashCalendar } from "./CashCalendar";
 import { Composer } from "./Composer";
 import { PromptLibrary } from "./PromptLibrary";
 import { shiftIso } from "./TopBar";
@@ -51,13 +52,15 @@ export function EmptyState() {
   const scene = SCENARIOS.find((s) => s.id === picked) ?? null;
 
   return (
-    <div className="mx-auto flex max-w-[720px] flex-col gap-7 pt-[clamp(56px,28vh,320px)] pb-10">
+    <div className="mx-auto flex max-w-[720px] flex-col gap-7 pt-[clamp(24px,6vh,72px)] pb-10">
       <div className="flex items-center justify-center gap-3.5">
         <img src={AURIX_LOGO_URL} alt="" width={40} height={40} className="size-10 rounded-xl" />
         <h1 className="m-0 text-[28px] font-semibold tracking-[-0.02em] text-ink">
           {greeting(Number.isNaN(hour) ? null : hour)}
         </h1>
       </div>
+
+      <CashCalendar />
 
       <Composer variant="hero" />
 

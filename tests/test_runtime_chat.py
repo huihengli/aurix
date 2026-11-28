@@ -82,6 +82,8 @@ async def test_chat_endpoint_end_to_end(tmp_path: Path) -> None:
             r = await rt.post("/chat", json={"session_id": "s1", "text": "我还有多少钱"})
             assert r.status_code == 409 and r.json()["code"] == "NOT_AUTHORIZED"
 
+            assert (await rt.get("/cash-calendar")).status_code == 401
+
             # 授权接入：执行器转交的 Agent 令牌与通道密钥（与 harness 中执行器签发的是同一枚）
             cred = h.credentials.current()
             assert cred is not None
@@ -102,6 +104,16 @@ async def test_chat_endpoint_end_to_end(tmp_path: Path) -> None:
             r = await rt.post("/chat", json={"session_id": "s1", "text": "我还有多少钱"})
             assert r.status_code == 200, r.text
             assert "50800.00" in r.json()["reply"]
+
+            calendar = await rt.get("/cash-calendar")
+            assert calendar.status_code == 200, calendar.text
+            assert calendar.headers["cache-control"] == "no-store"
+            snapshot = calendar.json()
+            assert snapshot["today"] == h.clock.now().date().isoformat()
+            assert any(
+                a["id"] == "acc_001" and a["available"] == "50800" for a in snapshot["accounts"]
+            )
+            assert AGENT_TOKEN not in calendar.text
 
             task = asyncio.create_task(
                 rt.post("/chat", json={"session_id": "s1", "text": "给李四转200"})

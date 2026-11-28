@@ -1,0 +1,65 @@
+"""从当前授权读取资金日历所需的最小数据。"""
+
+from collections.abc import Mapping
+from datetime import timedelta
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+from aurix_agent.analysis.subscriptions import mandate_amount, mandate_date
+from aurix_agent.triggers.engine import TriggerEngine, safe_name
+
+
+async def cash_calendar(engine: TriggerEngine) -> dict[str, Any]:
+    await engine.ensure_clock()
+    today = engine.clock.now().date()
+    end = today + timedelta(days=30)
+    accounts = await engine.read_bank("list_accounts", {})
+    mandates = await engine.read_bank("list_mandates", {"status": "active"})
+    bills: list[dict[str, str]] = []
+    for item in mandates.get("items", []):
+        if not isinstance(item, Mapping) or not isinstance(item.get("id"), str):
+            continue
+        day, amount = mandate_date(item), mandate_amount(item)
+        if item.get("status", "active") == "active" and day and amount and today <= day < end:
+            bills.append(
+                {
+                    "id": str(item["id"]),
+                    "account": str(item.get("account_id") or ""),
+                    "date": day.isoformat(),
+                    "amount": format(amount.normalize(), "f"),
+                    "name": safe_name(item.get("merchant")),
+                    "source": "澜台代扣",
+                }
+            )
+    for schedule in engine.triggers.schedules(engine.user_id):
+        if schedule.kind == "transfer" and today <= schedule.next_date < end:
+            bills.append(
+                {
+                    "id": schedule.id,
+                    "account": schedule.account_id or "",
+                    "date": schedule.next_date.isoformat(),
+                    "amount": schedule.amount or "0",
+                    "name": schedule.note or "定时转账",
+                    "source": "Aurix 定时转账计划",
+                }
+            )
+
+    balances = []
+    for index, account in enumerate(accounts.get("items", []), start=1):
+        if not isinstance(account, Mapping) or not isinstance(account.get("id"), str):
+            continue
+        account_id = account["id"]
+        balance = await engine.read_bank("get_balance", {"account_id": account_id})
+        try:
+            available = Decimal(str(balance.get("available")))
+        except InvalidOperation:
+            continue
+        if available.is_finite():
+            balances.append(
+                {
+                    "id": account_id,
+                    "name": account.get("account_no_masked") or f"账户 {index}",
+                    "available": format(available.normalize(), "f"),
+                }
+            )
+    return {"today": today.isoformat(), "accounts": balances, "bills": bills}
