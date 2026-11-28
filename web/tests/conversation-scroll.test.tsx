@@ -1,7 +1,7 @@
-// 中栏滚动（docs/前端设计.md §7.2）：新内容出现时跟随到底部；用户手动上滚后停止跟随，
-// 但再发送新消息时要回到最新位置——发送是用户主动的动作，说明他已经不看历史了；
-// 只收到回复/提醒则不打断阅读位置，维持停止跟随。
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
+// 中栏滚动（docs/前端设计.md §7.2）：新内容出现时跟随到底部；用户手动上滚后停止跟随并浮出
+// 「回到最新」按钮，但再发送新消息时要回到最新位置——发送是用户主动的动作，说明他已经不看
+// 历史了；只收到回复/提醒则不打断阅读位置，维持停止跟随。点按钮同样回到最新位置。
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Conversation } from "../chat/src/components/Conversation";
 import { useChat, type Msg } from "../chat/src/store";
@@ -46,14 +46,21 @@ function sendUser(text: string) {
   );
 }
 
-/** 模拟用户上滚：jsdom 没有布局，先把滚动容器的尺寸撑出来，再派发 scroll 事件（距底远超 48px） */
-function scrollUp() {
+/** 把滚动容器撑出布局量：jsdom 没有布局，不撑出来就永远算"在最新位置" */
+function stretchScroller() {
   const el = document.querySelector<HTMLElement>(".overflow-y-auto");
   if (!el) throw new Error("找不到滚动容器");
   Object.defineProperty(el, "scrollHeight", { value: 1200, configurable: true });
   Object.defineProperty(el, "clientHeight", { value: 300, configurable: true });
-  fireEvent.scroll(el);
+  return el;
 }
+
+/** 模拟用户上滚：距底远超 48px，应停止跟随并浮出「回到最新」 */
+function scrollUp() {
+  fireEvent.scroll(stretchScroller());
+}
+
+const jumpButton = () => document.querySelector<HTMLButtonElement>('button[title="滚动到最新对话位置"]');
 
 describe("中栏滚动", () => {
   beforeEach(() => {
@@ -99,9 +106,11 @@ describe("中栏滚动", () => {
     expect(scrollTo).toHaveBeenCalled();
   });
 
-  it("在底部时发送新消息照常滚到底部", () => {
+  it("跟随状态下发送新消息：平滑滚到最新位置", () => {
     render(<Conversation />);
     act(() => useChat.setState({ messages: [userMsg("查一下余额"), replyMsg("余额是 1,000.00 元")] }));
+    // jsdom 没有布局：撑出尺寸表示"发送后不在最新位置"，验证发送路径本身会平滑滚动
+    stretchScroller();
     scrollTo.mockClear();
 
     sendUser("帮我分析这个月账单");
@@ -109,13 +118,30 @@ describe("中栏滚动", () => {
     expect(scrollTo.mock.calls.at(-1)?.[0]).toMatchObject({ behavior: "smooth" });
   });
 
-  it("上滚看历史后只收到新回复：不滚动，保持阅读位置", () => {
+  it("上滚看历史后只收到新回复：不滚动，保持阅读位置，按钮仍浮出", () => {
     render(<Conversation />);
     act(() => useChat.setState({ messages: [userMsg("查一下余额"), replyMsg("余额是 1,000.00 元")] }));
     scrollUp();
+    expect(jumpButton()).toBeTruthy();
     scrollTo.mockClear();
 
     act(() => useChat.setState({ messages: [...useChat.getState().messages, replyMsg("这是新的回复")] }));
     expect(scrollTo).not.toHaveBeenCalled();
+    expect(jumpButton()).toBeTruthy();
+  });
+
+  it("在最新位置时按钮不显示；上滚后浮出，点击滚回底部并恢复跟随（按钮收起）", async () => {
+    const { getByRole, queryByRole } = render(<Conversation />);
+    act(() => useChat.setState({ messages: [userMsg("查一下余额"), replyMsg("余额是 1,000.00 元")] }));
+    expect(queryByRole("button", { name: "回到最新" })).toBeNull();
+
+    scrollUp();
+    expect(getByRole("button", { name: "回到最新" })).toBeTruthy();
+    scrollTo.mockClear();
+
+    fireEvent.click(getByRole("button", { name: "回到最新" }));
+    expect(scrollTo.mock.calls.at(-1)?.[0]).toMatchObject({ behavior: "smooth" });
+    // 恢复跟随（follow=true）后按钮条件不成立，退出动画结束后从 DOM 移除
+    await waitFor(() => expect(queryByRole("button", { name: "回到最新" })).toBeNull());
   });
 });
