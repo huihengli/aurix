@@ -14,6 +14,18 @@ describe("资金日历", () => {
     });
   });
 
+  it("日期格用的净额是当天支出与预留释放相抵后的结果", () => {
+    const rows = forecast(data, "demo");
+    // 12-01 只有 3,800 房租支出；12-03 是 1,260 还款 − 200 预留释放
+    expect(rows.find((row) => row.date === "2026-12-01")?.net).toBe(-380_000);
+    expect(rows.find((row) => row.date === "2026-12-03")).toMatchObject({
+      scheduledOut: 126_000, releasedAmount: 20_000, net: -106_000,
+    });
+    expect(rows.filter((row) => row.net !== 0).map((row) => row.date)).toEqual([
+      "2026-12-01", "2026-12-03", "2026-12-05",
+    ]);
+  });
+
   it("只从可支配余额扣除预留，并在到期释放日当天释放", () => {
     const rows = forecast(data, "demo");
     expect(rows.find((row) => row.date === "2026-12-01")).toMatchObject({

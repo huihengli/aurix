@@ -45,6 +45,8 @@ export function forecast(data: CashCalendarData, account: string) {
     return {
       date, bills: [...bills, ...unmappedBills], outgoing, scheduledOut, reservations, released, releasedAmount,
       reserved, beforeBills, balance, spendable: balance - reserved,
+      // 日历格子只显示当天净额：预计支出与预留到期释放相抵
+      net: releasedAmount - scheduledOut,
     };
   });
 }
