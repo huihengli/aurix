@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Icon } from "@shared/Icon";
 import { addDays, cents, demoCalendar, forecast, type Bill, type CashCalendarData } from "../cashCalendar";
 import { useChat } from "../store";
 
@@ -91,13 +92,20 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
     ?? rows.find((row) => row.date.startsWith(month));
   const hasUnmappedBills = data.bills.some((bill) => !data.accounts.some((item) => item.id === bill.account));
 
-  const mandates = data.bills.filter((bill) => bill.source === "澜台代扣")
-    .sort((left, right) => left.date.localeCompare(right.date));
-  const mandateSummary = data.mandateSummary;
-  const mandateCount = mandateSummary?.received;
-  const unpaidMandateMessage = mandateCount === null ? "澜台代扣返回格式无法识别。"
-    : mandateCount === 0 ? "澜台没有返回有效代扣协议。"
-      : mandateCount !== undefined && !mandates.length ? "未来 30 天内没有可排期的银行代扣。" : "";
+  // 日期格只放当天净额（预计支出与预留到期释放相抵），格子按净额方向整格变色。
+  function dayTone(row?: { net: number; scheduledOut: number; releasedAmount: number }) {
+    if (!row) return "border-line/60 bg-surface";
+    if (row.net < 0) return "border-red/40 bg-red-soft";
+    if (row.net > 0) return "border-green/40 bg-green-soft";
+    if (row.scheduledOut > 0 || row.releasedAmount > 0) return "border-line/60 bg-sunken";
+    return "border-line/60 bg-surface";
+  }
+  function daySummary(row: { net: number; scheduledOut: number; releasedAmount: number }) {
+    if (row.net < 0) return `，当天净流出 ${money(-row.net)}`;
+    if (row.net > 0) return `，当天净流入 ${money(row.net)}`;
+    if (row.scheduledOut > 0 || row.releasedAmount > 0) return "，当天净变动 ¥0";
+    return "";
+  }
 
   function selectDay(day: string) {
     setMonthChoice(day.slice(0, 7));
@@ -139,12 +147,20 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
                   onClick={() => setMonthChoice(months[monthIndex + 1])}>›</button>
               </div>
               <div className="flex items-center gap-3 text-xs text-ink-2">
-                {data.accounts.length > 1 && <label className="flex items-center gap-1">扣款账户
-                  <select className="rounded-lg border border-line bg-surface p-1" value={account.id}
-                    onChange={(event) => { setAccountId(event.target.value); setSelected(undefined); setMonthChoice(undefined); }}>
-                    {data.accounts.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-                  </select>
-                </label>}
+                {data.accounts.length > 1 && (
+                  <label className="flex items-center gap-1.5">
+                    <span className="whitespace-nowrap text-ink-3">扣款账户</span>
+                    <span className="relative inline-flex items-center">
+                      <select value={account.id}
+                        className="max-w-[11rem] cursor-pointer appearance-none truncate rounded-chip border border-line bg-surface py-1 pl-2.5 pr-7 text-xs font-medium text-ink transition-colors hover:border-line-strong focus:border-brand/45"
+                        onChange={(event) => { setAccountId(event.target.value); setSelected(undefined); setMonthChoice(undefined); }}>
+                        {data.accounts.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+                      </select>
+                      <Icon name="chevronDown" size={13}
+                        className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-ink-3" />
+                    </span>
+                  </label>
+                )}
                 {!isDemo && <button className="font-medium text-brand-ink" onClick={refresh}>刷新</button>}
               </div>
             </header>
@@ -155,36 +171,21 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
                 const row = byDate.get(day);
                 const active = current?.date === day;
                 return <button key={day} type="button" disabled={!row} aria-pressed={active}
-                  aria-label={row ? `${dayLabel(day)}${row.scheduledOut ? `，预计支出 ${money(row.scheduledOut)}` : ""}${row.releasedAmount ? `，预留释放 ${money(row.releasedAmount)}` : ""}` : dayLabel(day)}
+                  aria-label={row ? `${dayLabel(day)}${daySummary(row)}` : dayLabel(day)}
                   onClick={() => selectDay(day)}
-                  className={`flex min-h-[70px] min-w-0 flex-col items-center justify-center gap-1 rounded-lg border px-1 py-2 transition-colors disabled:opacity-40 ${active
-                    ? "border-brand bg-brand-soft" : "border-line/60 bg-surface enabled:hover:bg-sunken"}`}>
+                  className={`flex min-h-[70px] min-w-0 flex-col items-center justify-center gap-1 rounded-lg border px-1 py-2 transition-colors disabled:opacity-40 enabled:hover:brightness-95 ${dayTone(row)} ${active ? "ring-2 ring-brand" : ""}`}>
                   <span className="text-sm font-semibold">{Number(day.slice(8))}{day === data.today && <small className="ml-1 text-brand-ink">今</small>}</span>
-                  {row && row.scheduledOut > 0 && <span className="text-xs font-medium tabular-nums text-red">
-                    −{money(row.scheduledOut)}
+                  {row && row.net !== 0 && <span className={`text-xs font-medium tabular-nums ${row.net > 0 ? "text-green" : "text-red"}`}>
+                    {row.net > 0 ? "+" : "−"}{money(Math.abs(row.net))}
                   </span>}
-                  {row && row.releasedAmount > 0 && <span className="text-xs font-medium tabular-nums text-green">
-                    +{money(row.releasedAmount)}
-                  </span>}
-                  {row && !row.scheduledOut && !row.releasedAmount && <span aria-hidden="true" className="text-xs text-ink-3">—</span>}
+                  {row && row.net === 0 && (row.scheduledOut > 0 || row.releasedAmount > 0) &&
+                    <span className="text-xs font-medium tabular-nums text-ink-2">±{money(0)}</span>}
+                  {row && row.net === 0 && !row.scheduledOut && !row.releasedAmount &&
+                    <span aria-hidden="true" className="text-xs text-ink-3">—</span>}
                 </button>;
               })}
             </div>
-            <p className="mt-3 text-xs text-ink-3">预测截至 {dayLabel(lastDay)}，红色为预计支出，绿色为本地预留到期释放。</p>
-            {!isDemo && (mandates.length > 0 || unpaidMandateMessage || Boolean(mandateSummary?.unusable)) &&
-              <div className="mt-3 border-t border-line pt-3 text-xs" aria-label="银行代扣索引">
-                <p className="font-semibold">银行代扣{mandates.length > 0 && ` · ${mandates.length} 笔`}</p>
-                {unpaidMandateMessage && <p className="mt-1 text-ink-3">{unpaidMandateMessage}</p>}
-                {Boolean(mandateSummary?.unusable) && <p className="mt-1 text-ink-3">{mandateSummary?.unusable} 笔协议缺少可用编号、日期或金额。</p>}
-                {mandates.map((bill) => <button key={`${bill.id}:${bill.date}`} type="button"
-                  className="mt-1 mr-2 rounded-lg border border-line px-2 py-1 text-brand-ink hover:bg-brand-soft"
-                  onClick={() => {
-                    setAccountId(data.accounts.find((item) => item.id === bill.account)?.id ?? data.accounts[0]?.id ?? "");
-                    selectDay(bill.date);
-                  }}>
-                  {dayLabel(bill.date)} {bill.name} {money(cents(bill.amount))}
-                </button>)}
-              </div>}
+            <p className="mt-3 text-xs text-ink-3">预测截至 {dayLabel(lastDay)}：格子里是当天净额（预计支出与预留到期释放相抵），红格为净流出、绿格为净流入，详情见右侧。</p>
             {hasUnmappedBills && <p className="mt-1 text-xs text-ink-3">扣款账户未知的账单列在首个账户下供查看，不计入该账户的余额预测。</p>}
           </section>
 
@@ -202,8 +203,10 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
             <h3 className="mt-5 border-t border-line pt-3 text-sm font-semibold">账单与本地预留</h3>
             {current.bills.length === 0 && current.reservations.length === 0 && current.released.length === 0 &&
               <p className="mt-2 text-sm text-ink-3">当天暂无待付账单或预留事项。</p>}
+            {/* 金额按方向着色：支出红、释放（收入）绿；本地预留只是占用、钱没出去，用中性色不加符号 */}
             {current.bills.map((bill) => <div key={bill.id} className="mt-3 text-sm">
-              <div className="flex justify-between gap-2 font-medium"><span>{bill.name}</span><span className="tabular-nums">{money(cents(bill.amount))}</span></div>
+              <div className="flex justify-between gap-2 font-medium"><span>{bill.name}</span>
+                <span className="font-medium tabular-nums text-red">−{money(cents(bill.amount))}</span></div>
               <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-xs text-ink-3">
                 <span>{bill.source}{bill.projected && " · 按月推算"}{bill.account !== account.id && " · 扣款账户未知"}</span>
                 {!isDemo && bill.date > data.today && bill.reminderKey &&
@@ -214,12 +217,15 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
               </div>
             </div>)}
             {current.reservations.map((entry) => <div key={entry.id} className="mt-3 text-sm">
-              <div className="flex justify-between gap-2 font-medium"><span>{entry.name}</span><span className="tabular-nums">{money(cents(entry.amount))}</span></div>
+              <div className="flex justify-between gap-2 font-medium"><span>{entry.name}</span>
+                <span className="tabular-nums text-ink-2">{money(cents(entry.amount))}</span></div>
               <p className="mt-1 text-xs text-ink-3">Aurix 本地预留 · {entry.until ? `${dayLabel(entry.until)} 到期释放` : "持续预留"}</p>
             </div>)}
-            {current.released.map((entry) => <p key={entry.id} className="mt-2 text-sm text-ink-2">
-              {entry.name} · 到期释放 {money(cents(entry.amount))}
-            </p>)}
+            {current.released.map((entry) => <div key={entry.id} className="mt-3 text-sm">
+              <div className="flex justify-between gap-2 font-medium"><span>{entry.name}</span>
+                <span className="font-medium tabular-nums text-green">+{money(cents(entry.amount))}</span></div>
+              <p className="mt-1 text-xs text-ink-3">Aurix 本地预留 · 已到期释放</p>
+            </div>)}
           </section>}
         </div>
       </div>
