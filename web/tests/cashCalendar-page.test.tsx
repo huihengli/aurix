@@ -18,8 +18,11 @@ it("在独立资金日历上核对缺口、切换月份并核对本地预留", (
 
   const details = within(screen.getByLabelText("资金去留"));
   expect(details.getByText(/交通备用金 · 到期释放/)).toBeTruthy();
-  const rent = screen.getByRole("button", { name: /12 月 1 日，预计可支配/ });
-  expect(within(rent).getByText("¥640")).toBeTruthy();
+  const payment = screen.getByRole("button", { name: /12 月 3 日，预计支出/ });
+  expect(within(payment).getByText("−¥1,260")).toBeTruthy();
+  expect(within(payment).getByText("+¥200")).toBeTruthy();
+  const rent = screen.getByRole("button", { name: /12 月 1 日，预计支出/ });
+  expect(within(rent).getByText("−¥3,800")).toBeTruthy();
   expect(within(rent).queryByText("¥3,800")).toBeNull();
   fireEvent.click(rent);
   expect(details.getByText("房租")).toBeTruthy();
