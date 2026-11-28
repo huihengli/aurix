@@ -18,6 +18,7 @@ from aurix_agent.local_change import change_hash as local_change_hash
 from aurix_agent.reserve import LedgerApproval, change_hash, create_payload
 from aurix_agent.reserve.ledger import ReservationStatus
 from aurix_agent.runtime.cash_calendar import cash_calendar
+from aurix_agent.triggers import trigger_change
 from scenario_kit import C, T, assert_invariants, bank, node, plan, rejection_codes, transfer
 from scn_s7_kit import USER, at, remember, s7, v1_writes
 
@@ -227,6 +228,39 @@ async def test_cash_calendar_marks_scheduled_transfer_as_reminder_only() -> None
         assert bill["date"] == "2026-10-20" and bill["amount"] == "50.00"
         assert bill["source"] == "Aurix 定时转账提醒" and bill["remindOnly"] is True
         assert snapshot["reservations"] == []  # 提醒不是预留，不占可用余额
+
+
+async def test_cash_calendar_lists_monthly_income_without_touching_availability() -> None:
+    """每月固定收入只出现在资金日历的"预计入账"里。
+
+    它不进 bills（那是预计支出）、不占预留、不动账户可用；到点也不推消息、不办理任何操作，
+    只把下次入账日推进——否则没到账的工资就会被当成能花的钱。
+    """
+    async with s7() as a:
+        assert a.triggers is not None and a.make_engine is not None
+        before = await cash_calendar(a.make_engine())
+        change = trigger_change(
+            "income_create", {"name": "工资", "amount": "8000", "day_of_month": 20}
+        )
+        approval = LocalApproval(
+            "income_create", "pln_seed", "n1", local_change_hash("income_create", change)
+        )
+        created = a.triggers.apply(USER, "income_create", change, approval=approval, source="seed")
+        snapshot = await cash_calendar(a.make_engine())
+        (income,) = snapshot["incomes"]
+        assert income["id"] == created["trigger_id"]
+        assert income["date"] == "2026-10-20" and income["amount"] == "8000.00"
+        assert income["source"] == "Aurix 固定收入" and income["projected"] is False
+        # 与没有固定收入时完全一样的口径：不是账单、不是预留、账户可用不变
+        assert snapshot["bills"] == before["bills"]
+        assert snapshot["reservations"] == before["reservations"]
+        assert snapshot["accounts"] == before["accounts"]
+
+        # 到点：不推消息、不调澜台写接口，只推进下次入账日
+        at(a, 10, 20)
+        assert [n for n in await a.tick() if "income" in n.kind] == []
+        assert a.triggers.incomes(USER)[0].next_date == date(2026, 11, 20)
+        assert v1_writes(a) == 0
 
 
 def _release(a: AgentHarness, rsv_id: str) -> None:
