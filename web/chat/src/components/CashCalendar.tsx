@@ -208,7 +208,7 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
               <div className="flex justify-between gap-2 font-medium"><span>{bill.name}</span>
                 <span className="font-medium tabular-nums text-red">−{money(cents(bill.amount))}</span></div>
               <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-xs text-ink-3">
-                <span>{bill.source}{bill.projected && " · 按月推算"}{bill.account !== account.id && " · 扣款账户未知"}</span>
+                <span>{bill.source}{bill.projected && " · 按月推算"}{bill.remindOnly && " · 到点只提醒，确认后才转出"}{bill.account !== account.id && " · 扣款账户未知"}</span>
                 {!isDemo && bill.date > data.today && bill.reminderKey &&
                   <button className={action + " bg-brand-soft text-brand-ink disabled:opacity-40"}
                     disabled={chatBusy || bill.reminderSet} onClick={() => requestReminder(bill)}>

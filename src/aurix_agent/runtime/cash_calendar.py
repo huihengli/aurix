@@ -58,7 +58,10 @@ async def cash_calendar(engine: TriggerEngine) -> dict[str, Any]:
                     "date": schedule.next_date.isoformat(),
                     "amount": schedule.amount or "0",
                     "name": schedule.note or "定时转账",
-                    "source": "Aurix 定时转账计划",
+                    "source": "Aurix 定时转账提醒",
+                    # 定时提醒到点只提醒，钱不会自己转出去：它不是预留，也没有扣过款。
+                    # 释放预留不会取消这条提醒，日历上也必须让用户一眼看出这一点。
+                    "remindOnly": True,
                 }
             )
 

@@ -1,4 +1,9 @@
-export type Bill = { id: string; account: string; date: string; amount: string; name: string; source: string; reminderKey?: string; reminderSet?: boolean; projected?: boolean };
+export type Bill = {
+  id: string; account: string; date: string; amount: string; name: string; source: string;
+  reminderKey?: string; reminderSet?: boolean; projected?: boolean;
+  /** 定时转账提醒：到点只提醒、不会自动转出（不是预留，也没有扣过款） */
+  remindOnly?: boolean;
+};
 export type Reservation = { id: string; account: string; name: string; amount: string; until: string | null };
 export type CashCalendarData = {
   today: string;
