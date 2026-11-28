@@ -62,4 +62,20 @@ async def cash_calendar(engine: TriggerEngine) -> dict[str, Any]:
                     "available": format(available.normalize(), "f"),
                 }
             )
-    return {"today": today.isoformat(), "accounts": balances, "bills": bills}
+    reservations = [
+        {
+            "id": entry.id,
+            "account": entry.account_id,
+            "name": safe_name(entry.purpose),
+            "amount": f"{entry.remaining:.2f}",
+            "until": entry.until.isoformat() if entry.until else None,
+        }
+        for entry in engine.ledger.find(user_id=engine.user_id)
+        if entry.remaining > 0 and (entry.until is None or entry.until >= today)
+    ]
+    return {
+        "today": today.isoformat(),
+        "accounts": balances,
+        "bills": bills,
+        "reservations": reservations,
+    }
