@@ -453,6 +453,7 @@ _TOOL_SAY = {
     "resolve_payee_by_phone": "正在确认手机号对应的收款人",
     "list_merchants": "正在核对商户",
     "list_mandates": "正在查你的代扣协议",
+    "budget_goal_check": "正在推算到时候能不能攒出这笔钱",
     "bill_summary": "正在汇总你的收支",
     "bill_query": "正在查你的账单明细",
     "bill_anomalies": "正在找出不寻常的消费",

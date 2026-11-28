@@ -1,8 +1,8 @@
 """每轮动态生成的工具 schema（`docs/Agent详细设计.md` §1.5 第一层、§3.1、§8）。
 
 大模型能用的只有：
-- 只读工具（绿色，自动执行）：查询类银行工具、`reserve_list`、`trigger_list`、账单分析 `bill_*`
-  与理财 `wealth_*`；
+- 只读工具（绿色，自动执行）：查询类银行工具、`reserve_list`、`trigger_list`、账单分析 `bill_*`、
+  理财 `wealth_*` 与攒钱测算 `budget_goal_check`；
 - 控制工具：`ask_user`、`reply`、`submit_plan`、`calc`。
 
 **没有任何写工具，也没有任何确认类工具。** 写操作只能经 `submit_plan` 整体提交。
@@ -20,6 +20,7 @@ from typing import Any
 
 from aurix_agent.analysis.tools import ANALYSIS_SPECS, ANALYSIS_TOOLS
 from aurix_agent.bank import BANK_TOOLS, Category
+from aurix_agent.budget.tools import BUDGET_SPECS, BUDGET_TOOLS
 from aurix_agent.ingress.extract import NumberKind
 from aurix_agent.llm import ToolSpec
 from aurix_agent.plan.dsl import MAX_NODES, NODE_ID
@@ -39,6 +40,7 @@ READ_TOOLS: tuple[str, ...] = (
     ),
     "reserve_list",
     "trigger_list",
+    *BUDGET_TOOLS,
     *ANALYSIS_TOOLS,
     *WEALTH_TOOLS,
 )
@@ -298,6 +300,8 @@ def read_tool_spec(tool: str, vault: RefVault) -> ToolSpec | None:
         return ANALYSIS_SPECS[tool]
     if tool in WEALTH_SPECS:
         return WEALTH_SPECS[tool]
+    if tool in BUDGET_SPECS:
+        return BUDGET_SPECS[tool]
     meta = TOOL_CATALOG[tool]
     args = args_schema(tool, vault)
     if args is None:

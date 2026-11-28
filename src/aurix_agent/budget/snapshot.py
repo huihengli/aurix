@@ -21,8 +21,9 @@ from aurix_agent.provenance import add_months
 from aurix_agent.reserve import ReservationLedger
 from aurix_agent.triggers.store import TriggerStore, safe_name
 
-# 只读查询：运行时的 `TriggerEngine.read_bank` 与网关的 `internal` 都满足这个签名
-ReadFn = Callable[[str, dict[str, Any]], Awaitable[Mapping[str, Any]]]
+# 只读查询：运行时的 `TriggerEngine.read_bank`（列表已包成 `{"items": …}`）与网关的 `internal`
+# （原样返回，可能是 list）都满足这个签名
+ReadFn = Callable[[str, dict[str, Any]], Awaitable[Any]]
 
 
 def next_on_or_after(day: date, today: date) -> date:
@@ -57,7 +58,7 @@ async def load_snapshot(
         if not isinstance(account_id, str):
             continue
         balance = await read("get_balance", {"account_id": account_id})
-        value = _decimal(balance.get("available"))
+        value = _decimal(balance.get("available") if isinstance(balance, Mapping) else None)
         if value is None:  # 账户在列表里但读不到可用余额：不参与预测
             continue
         available[account_id] = value
@@ -66,7 +67,8 @@ async def load_snapshot(
 
     flows: list[Flow] = []
     mandates = await read("list_mandates", {"status": "active"})
-    received = len(mandates["items"]) if isinstance(mandates.get("items"), list) else None
+    raw_items = mandates.get("items") if isinstance(mandates, Mapping) else mandates
+    received = len(raw_items) if isinstance(raw_items, list) else None
     unusable = 0
     for item in _items(mandates):
         mandate_id = item.get("id") if isinstance(item, Mapping) else None
@@ -169,10 +171,17 @@ async def load_snapshot(
     )
 
 
-def _items(data: Mapping[str, Any]) -> list[Any]:
-    """列表型返回的 `items`（原样，坏数据由调用方决定算不算"用不了"）。"""
-    items = data.get("items")
-    return items if isinstance(items, list) else []
+def _items(data: Any) -> list[Any]:
+    """列表型返回的条目：`internal` 原样返回 list，`read_bank` 包成 `{"items": …}`。
+
+    坏数据原样留着，由调用方决定算不算"用不了"。
+    """
+    if isinstance(data, list):
+        return data
+    if isinstance(data, Mapping):
+        items = data.get("items")
+        return items if isinstance(items, list) else []
+    return []
 
 
 def _decimal(value: Any) -> Decimal | None:

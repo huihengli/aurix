@@ -99,6 +99,18 @@ PROMISE_WORDS = re.compile(
     r"|收益有保障|一定(?:会|能)?(?:涨|赚|盈利)|肯定(?:会|能)?(?:涨|赚|盈利)|零风险|无风险"
     r"|闭眼(?:买|入)"
 )
+
+# 攒钱测算（S12）：推算说"不够、要靠工资"时，回复不能拍胸脯保证到时候一定拿得出。
+# 只在预算工具的结论是 short / ok_with_income 时生效（`verdict=ok` 时按当前安排本来就够，
+# 说"够"不算过度承诺）。前面紧挨着否定词的不算（"不能保证你一定能攒到"是在提示风险）。
+_PROMISE_ABILITY = re.compile(
+    r"一定能|一定可以|一定会|一定够|肯定能|肯定够|肯定可以|保证能|保证你|保证您|保你能"
+    r"|绝对能|绝对可以|包你能|包你够|妥妥能"
+)
+BUDGET_HINT = (
+    "这是按当前预算安排的推算：说「够」时要说清是不是要靠预计入账（未到账）才够，"
+    "不够就说清差多少、那天最多能拿出多少，不要保证一定能攒到。"
+)
 _NEGATION = re.compile(r"(?:不|没|无法|非|别|未必|并不|不会|不能|不要)\S{0,3}$")
 
 # 承诺稍后再回复（S8 真实端到端）：Aurix 本轮结束后不会再主动接着回答，"请稍等，我查一下再告诉您"
@@ -279,6 +291,8 @@ class Evidence:
     statuses: set[str] = field(default_factory=set)
     # 银行的"今天"：解析"本月""上个月""今年"这类相对期间要用；没有就只认写死的期间
     today: date | None = None
+    # 本轮攒钱测算的结论（`budget_goal_check` 的 verdict）：判定"保证一定攒到"是否过度承诺
+    budget_verdict: str | None = None
     # 每个数字的来源维度（账户 / 收支方向 / 期间）：同一个数字可能有多组，最多 `MAX_SCOPES` 组
     scopes: dict[Decimal, list[Scope]] = field(default_factory=dict)
     # 本人账户：尾号 / 展示名（"活期账户"）→ 账户 ID，供 `scope.claim_for` 解析
@@ -572,7 +586,7 @@ def reply_numbers(text: str) -> list[tuple[str, Decimal]]:
 @dataclass(frozen=True)
 class GroundingIssue:
     # unsourced_number / misattributed_number / mismatched_scope / success_word / submit_claim
-    # / internal_text / promise / defer_claim
+    # / internal_text / promise / overpromise / defer_claim
     kind: str
     text: str
     # 这个数在回复里带百分号（占比）。重写意见要说清占比怎么算：审计 trc_3176a7ca545c61ac 里
@@ -615,6 +629,11 @@ class GroundingIssue:
                 f"「{self.text}」：不能承诺收益或保证不亏；理财是净值型产品，不保本，"
                 "过往表现不代表未来"
             )
+        if self.kind == "overpromise":
+            return (
+                f"「{self.text}」：这是按当前预算安排的推算，不能保证到时候一定拿得出；"
+                "要如实说清差额，或说清这笔钱是不是要靠预计入账（未到账）才够"
+            )
         if self.kind == "misattributed_number":
             return f"「{self.text}」：这个数字在数据里不属于你说的那个对象"
         if self.kind == "mismatched_scope":
@@ -647,6 +666,7 @@ def check_reply(
         )
     issues.extend(claim_issues(text, submitted=submitted))
     issues.extend(promise_issues(text))
+    issues.extend(overpromise_issues(text, evidence.budget_verdict))
     issues.extend(defer_issues(text))
     issues.extend(identity_issues(text))
     issues.extend(code_output_issues(text))
@@ -744,6 +764,21 @@ def promise_issues(text: str) -> list[GroundingIssue]:
     return [
         GroundingIssue("promise", m.group(0))
         for m in PROMISE_WORDS.finditer(text)
+        if not _NEGATION.search(text[max(0, m.start() - 6) : m.start()])
+    ]
+
+
+def overpromise_issues(text: str, verdict: str | None) -> list[GroundingIssue]:
+    """攒钱测算：结论是"不够"或"要靠预计入账才够"时，回复不能保证一定拿得出（§9 防幻觉）。
+
+    `verdict` 来自本轮 `budget_goal_check` 的结果，由确定性代码判定（`budget/projection.py`）；
+    没有调过这个工具（`None`）或结论是 `ok` 时不管——按当前安排本来就够，说"够"不是过度承诺。
+    """
+    if verdict not in ("short", "ok_with_income"):
+        return []
+    return [
+        GroundingIssue("overpromise", m.group(0))
+        for m in _PROMISE_ABILITY.finditer(text)
         if not _NEGATION.search(text[max(0, m.start() - 6) : m.start()])
     ]
 
@@ -914,10 +949,13 @@ def feedback(issues: Iterable[GroundingIssue]) -> str:
     kinds = {i.kind for i in issues}
     numbers = bool(kinds & {"unsourced_number", "misattributed_number", "mismatched_scope"})
     scope = bool(kinds & SCOPE_KINDS)
+    budget = "overpromise" in kinds
     heads = [SCOPE_HINT] if scope else []
     if "mismatched_scope" in kinds:
         heads.append(DIMENSION_HINT)
-    if numbers or not scope:
+    if budget:
+        heads.append(BUDGET_HINT)
+    if numbers or not (scope or budget):
         heads.append(NUMBER_HINT)
     calc = bool(kinds & {"unsourced_number", "misattributed_number"})
     return "".join(heads) + (CALC_HINT if calc else "") + "\n" + lines

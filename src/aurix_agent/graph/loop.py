@@ -18,6 +18,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from aurix_agent.audit import AuditEvent, AuditLog
+from aurix_agent.budget.tools import BUDGET_TOOLS
 from aurix_agent.compose.grounding import Evidence
 from aurix_agent.compose.templates import (
     CLARIFY_PREFIX,
@@ -328,6 +329,9 @@ class AgentLoop:
                 if outcome.ok:
                     read_ok = True
                     evidence.add_data(outcome.data, scope=outcome.scope)
+                    if outcome.name in BUDGET_TOOLS and isinstance(outcome.data, Mapping):
+                        # 攒钱测算的结论交给回复防幻觉：不够时不许说"一定能攒到"（§9）
+                        evidence.budget_verdict = outcome.data.get("verdict")
                 messages.append(_tool(call, outcome.content))
         return done("final", text=LOOP_EXHAUSTED_TEXT)
 

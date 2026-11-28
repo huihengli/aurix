@@ -13,6 +13,8 @@
   `trigger_cancel` 黄色计划节点，经 `agent_action` 确认。到点只提醒，不会自动办理任何写操作。
 - 每月固定收入（§10.7）：`income_create` 黄色计划节点，经 `agent_action` 确认；只作为预算日历
   里的"预计入账"展示，不进资金预留账本、不参与可用余额与扣款金额判断，到点也不办理任何操作。
+- 攒钱测算（§10.8）：`budget_goal_check` 绿色只读，只能直接调用、不能进计划；结论（`verdict`）
+  由确定性代码判定，大模型只负责解释。要锁定资金仍走 `reserve_create`。
 """
 
 from __future__ import annotations
@@ -86,10 +88,16 @@ TRIGGER_WRITE_TOOLS: frozenset[str] = frozenset(
     {"schedule_create", "income_create", "aa_track", "trigger_cancel"}
 )
 
-# 不能出现在计划里的工具：取消操作只由计划执行器在中断/补偿时调用；分析工具、提醒列表只在对话里
-# 直接调用
+# 不能出现在计划里的工具：取消操作只由计划执行器在中断/补偿时调用；分析工具、提醒列表、
+# 攒钱测算只在对话里直接调用
 NOT_PLANNABLE: frozenset[str] = frozenset(
-    {"cancel_operation", "trigger_list", *ANALYSIS_TOOL_ARGS, *WEALTH_TOOL_ARGS}
+    {
+        "cancel_operation",
+        "trigger_list",
+        "budget_goal_check",
+        *ANALYSIS_TOOL_ARGS,
+        *WEALTH_TOOL_ARGS,
+    }
 )
 
 _LOCAL: tuple[ToolMeta, ...] = (
@@ -143,6 +151,17 @@ _LOCAL: tuple[ToolMeta, ...] = (
         frozenset({"relation", "preference"}),
     ),
     ToolMeta("trigger_list", ToolOrigin.LOCAL, Category.QUERY, AgentTier.GREEN, frozenset()),
+    # 攒钱测算：绿色只读。`amount` 进 `money_fields` 只为做金额来源校验（用户原话或 calc），
+    # 它不是扣款金额，不参与任何可用性判断
+    ToolMeta(
+        "budget_goal_check",
+        ToolOrigin.LOCAL,
+        Category.QUERY,
+        AgentTier.GREEN,
+        frozenset({"account_id", "amount", "date"}),
+        required=("account_id",),
+        money_fields=("amount",),
+    ),
     ToolMeta(
         "schedule_create",
         ToolOrigin.LOCAL,
