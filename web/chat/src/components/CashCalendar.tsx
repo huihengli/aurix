@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Icon } from "@shared/Icon";
 import { addDays, cents, demoCalendar, forecast, type Bill, type CashCalendarData } from "../cashCalendar";
 import { useChat } from "../store";
+import { AccountPicker } from "./AccountPicker";
 
 const money = (amount: number) =>
   Number.isFinite(amount) ? new Intl.NumberFormat("zh-CN", {
@@ -148,20 +149,13 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
               </div>
               <div className="flex items-center gap-3 text-xs text-ink-2">
                 {data.accounts.length > 1 && (
-                  <label className="flex items-center gap-1.5">
-                    <span className="whitespace-nowrap text-ink-3">扣款账户</span>
-                    <span className="relative inline-flex items-center">
-                      <select value={account.id}
-                        className="max-w-[11rem] cursor-pointer appearance-none truncate rounded-chip border border-line bg-surface py-1 pl-2.5 pr-7 text-xs font-medium text-ink transition-colors hover:border-line-strong focus:border-brand/45"
-                        onChange={(event) => { setAccountId(event.target.value); setSelected(undefined); setMonthChoice(undefined); }}>
-                        {data.accounts.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-                      </select>
-                      <Icon name="chevronDown" size={13}
-                        className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-ink-3" />
-                    </span>
-                  </label>
+                  <AccountPicker accounts={data.accounts} value={account.id}
+                    onChange={(id) => { setAccountId(id); setSelected(undefined); setMonthChoice(undefined); }} />
                 )}
-                {!isDemo && <button className="font-medium text-brand-ink" onClick={refresh}>刷新</button>}
+                {!isDemo && <button className="flex items-center gap-1 rounded-chip px-1.5 py-1 font-medium text-brand-ink transition-colors hover:bg-brand-soft"
+                  onClick={refresh}>
+                  <Icon name="refresh" size={13} />刷新
+                </button>}
               </div>
             </header>
             <div className="grid grid-cols-7 gap-1" aria-label={`${month} 日历`}>
