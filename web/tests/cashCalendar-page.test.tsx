@@ -129,3 +129,54 @@ it("日期格只显示当天净额并按方向整格变色，且日历上不再�
   expect(reminder.getByText("Aurix 定时转账提醒 · 到点只提醒，确认后才转出")).toBeTruthy();
 });
 
+it("扣款账户下拉可以切换账户并重算当天净额", async () => {
+  const live = {
+    today: "2026-12-01",
+    accounts: [
+      { id: "acc_1", name: "活期账户 ****1001", available: "5000" },
+      { id: "acc_2", name: "储蓄账户 ****1002", available: "800" },
+    ],
+    bills: [
+      { id: "rent", account: "acc_1", date: "2026-12-02", amount: "3800", name: "房租", source: "澜台代扣" },
+    ],
+    reservations: [],
+  };
+  vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => live })));
+  useChat.setState({ status: statusOf() });
+  render(<CashCalendar onBack={() => {}} />);
+  await screen.findByLabelText("30 天资金日历");
+
+  const trigger = screen.getByRole("button", { name: /扣款账户/ });
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  expect(screen.queryByRole("listbox")).toBeNull();
+  expect(screen.getByRole("button", { name: /12 月 2 日，当天净流出 ¥3,800/ })).toBeTruthy();
+
+  // 展开后是自绘的 listbox：每项带账户名与可用余额
+  fireEvent.click(trigger);
+  expect(trigger.getAttribute("aria-expanded")).toBe("true");
+  const list = screen.getByRole("listbox", { name: "扣款账户" });
+  expect(within(list).getAllByRole("option")).toHaveLength(2);
+  const first = within(list).getByRole("option", { name: /活期账户 \*\*\*\*1001/ });
+  expect(within(first).getByText(/可用 5,000\.00 元/)).toBeTruthy();
+  expect(first.getAttribute("aria-selected")).toBe("true");
+
+  fireEvent.click(within(list).getByRole("option", { name: /储蓄账户/ }));
+  expect(screen.queryByRole("listbox")).toBeNull();
+  // 换账户后重新预测：储蓄账户当天没有这笔房租
+  expect(screen.queryByRole("button", { name: /12 月 2 日，当天净流出/ })).toBeNull();
+  expect(screen.getByRole("button", { name: "12 月 2 日" })).toBeTruthy();
+
+  // 键盘：↓ 打开（焦点落在当前账户）、↑ 移到上一个、Enter 选中
+  fireEvent.keyDown(screen.getByRole("button", { name: /扣款账户/ }), { key: "ArrowDown" });
+  const again = screen.getByRole("listbox", { name: "扣款账户" });
+  fireEvent.keyDown(again, { key: "ArrowUp" });
+  fireEvent.keyDown(again, { key: "Enter" });
+  expect(screen.queryByRole("listbox")).toBeNull();
+  expect(screen.getByRole("button", { name: /12 月 2 日，当天净流出 ¥3,800/ })).toBeTruthy();
+
+  // Esc 只关闭，不改选择
+  fireEvent.keyDown(screen.getByRole("button", { name: /扣款账户/ }), { key: "Enter" });
+  fireEvent.keyDown(screen.getByRole("listbox", { name: "扣款账户" }), { key: "Escape" });
+  expect(screen.queryByRole("listbox")).toBeNull();
+  expect(screen.getByRole("button", { name: /12 月 2 日，当天净流出 ¥3,800/ })).toBeTruthy();
+});
