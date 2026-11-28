@@ -152,3 +152,22 @@ describe("首屏滚动", () => {
     expect(scrollTo).toHaveBeenCalled();
   });
 });
+
+describe("发送键指示", () => {
+  it("处理中时发送键换成三点波动指示（不再是静态太阳花图标）", () => {
+    useChat.setState({
+      pending: { text: "你好", startedAt: 0, awaiting: false, confirmed: false, autoOpened: false, progress: [] },
+    });
+    const { getByRole } = render(<Composer />);
+    const btn = getByRole("button", { name: "处理中" });
+    expect(btn.querySelectorAll("span.rounded-full")).toHaveLength(3);
+    expect(btn.querySelector("svg")).toBeNull();
+  });
+
+  it("空闲时发送键是向上箭头图标", () => {
+    const { getByRole } = render(<Composer />);
+    const btn = getByRole("button", { name: "发送" });
+    expect(btn.querySelector("svg")).not.toBeNull();
+    expect(btn.querySelectorAll("span.rounded-full")).toHaveLength(0);
+  });
+});
