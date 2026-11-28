@@ -292,7 +292,7 @@ PARAM_LABELS: Mapping[str, str] = {
     "single_limit": "单笔额度",
     "daily_limit": "单日额度",
     "purpose": "用途",
-    "until": "到期日",
+    "until": "到期释放日",
     "available_after": "释放后 Aurix 可用余额",
     "schedule": "提醒时间",
     "note": "事项",

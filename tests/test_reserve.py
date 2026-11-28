@@ -334,9 +334,9 @@ def test_release_returns_remaining(ledger: ReservationLedger) -> None:
 
 def test_expiry_by_bank_clock(ledger: ReservationLedger, clock: FixedClock) -> None:
     rsv = make(ledger, "1000.00")
-    clock.set(NOW.replace(month=11, day=20, hour=23))
-    assert ledger.expire_due() == []  # 到期日当天仍有效
-    clock.advance(timedelta(hours=2))
+    clock.set(NOW.replace(month=11, day=19, hour=23))
+    assert ledger.expire_due() == []  # 到期释放日前一天仍在占用
+    clock.advance(timedelta(hours=2))  # 跨过午夜，银行日期到了 11-20
     expired = ledger.expire_due()
     assert [r.id for r in expired] == [rsv.id] and expired[0].status is ReservationStatus.EXPIRED
     assert ledger.expire_due() == []

@@ -215,7 +215,7 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
             </div>)}
             {current.reservations.map((entry) => <div key={entry.id} className="mt-3 text-sm">
               <div className="flex justify-between gap-2 font-medium"><span>{entry.name}</span><span className="tabular-nums">{money(cents(entry.amount))}</span></div>
-              <p className="mt-1 text-xs text-ink-3">Aurix 本地预留 · {entry.until ? `预留至 ${dayLabel(entry.until)}` : "持续预留"}</p>
+              <p className="mt-1 text-xs text-ink-3">Aurix 本地预留 · {entry.until ? `${dayLabel(entry.until)} 到期释放` : "持续预留"}</p>
             </div>)}
             {current.released.map((entry) => <p key={entry.id} className="mt-2 text-sm text-ink-2">
               {entry.name} · 到期释放 {money(cents(entry.amount))}

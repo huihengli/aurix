@@ -14,7 +14,7 @@ describe("资金日历", () => {
     });
   });
 
-  it("只从可支配余额扣除预留，并在到期次日释放", () => {
+  it("只从可支配余额扣除预留，并在到期释放日当天释放", () => {
     const rows = forecast(data, "demo");
     expect(rows.find((row) => row.date === "2026-12-01")).toMatchObject({
       balance: 84_000, reserved: 20_000, spendable: 64_000,
@@ -23,6 +23,10 @@ describe("资金日历", () => {
     expect(rows.find((row) => row.date === "2026-12-03")).toMatchObject({
       balance: -42_000, reserved: 0, spendable: -42_000,
       released: [{ name: "交通备用金" }],
+    });
+    // 一笔预留只在一个日期上出现：到期释放日的次日不再有"释放"，也不再占用可支配余额
+    expect(rows.find((row) => row.date === "2026-12-04")).toMatchObject({
+      released: [], releasedAmount: 0, reserved: 0,
     });
   });
 

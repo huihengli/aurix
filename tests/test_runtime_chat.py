@@ -110,7 +110,7 @@ async def test_chat_endpoint_end_to_end(tmp_path: Path) -> None:
             assert "50800.00" in r.json()["reply"]
 
             amount = Decimal("200.00")
-            due = h.clock.now().date()
+            due = h.clock.now().date() + timedelta(days=3)  # 到期释放日：当天到期、当天释放
             purpose = "交通备用金"
             payload = create_payload("acc_001", amount, purpose, due)
             reservation = app.state.runtime.ledger.create(
