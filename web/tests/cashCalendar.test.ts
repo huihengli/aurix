@@ -14,15 +14,18 @@ describe("资金日历", () => {
     });
   });
 
-  it("日期格用的净额是当天支出与预留释放相抵后的结果", () => {
+  it("日期格的净额 = 预计入账 + 预留释放 − 预计支出", () => {
     const rows = forecast(data, "demo");
-    // 12-01 只有 3,800 房租支出；12-03 是 1,260 还款 − 200 预留释放
+    // 12-01 只有 3,800 房租支出；12-03 是 1,260 还款 − 200 预留释放；12-10 是 8,000 工资入账
     expect(rows.find((row) => row.date === "2026-12-01")?.net).toBe(-380_000);
     expect(rows.find((row) => row.date === "2026-12-03")).toMatchObject({
       scheduledOut: 126_000, releasedAmount: 20_000, net: -106_000,
     });
+    expect(rows.find((row) => row.date === "2026-12-10")).toMatchObject({
+      incomeTotal: 800_000, scheduledOut: 0, net: 800_000,
+    });
     expect(rows.filter((row) => row.net !== 0).map((row) => row.date)).toEqual([
-      "2026-12-01", "2026-12-03", "2026-12-05",
+      "2026-12-01", "2026-12-03", "2026-12-05", "2026-12-10",
     ]);
   });
 
@@ -52,5 +55,35 @@ describe("资金日历", () => {
     const other = { id: "other", name: "其他账户", available: "20000" };
     const rows = forecast({ ...data, accounts: [...data.accounts, other] }, "other");
     expect(rows.every((row) => row.spendable === 2_000_000)).toBe(true);
+  });
+
+  it("预计入账计入当天净额，但不进余额与可支配", () => {
+    const day = forecast(data, "demo").find((row) => row.date === "2026-12-10");
+    const bare = forecast({ ...data, incomes: [] }, "demo").find((row) => row.date === "2026-12-10");
+    expect(day?.incomeTotal).toBe(800_000);
+    expect(day?.incomes.map((income) => income.name)).toEqual(["工资"]);
+    // 日历格：当天净额含预计入账（8,000 全额），与转出用同一个数字口径
+    expect(bare?.net).toBe(0);
+    expect(day?.net).toBe(800_000);
+    // 安全口径：预计余额与可支配都和不设固定收入时完全一样
+    expect(day).toMatchObject({ balance: bare?.balance, spendable: bare?.spendable });
+    // 展示口径单独算，界面上要分开标注
+    expect(day?.balanceWithIncome).toBe((day?.balance ?? 0) + 800_000);
+    expect(day?.spendableWithIncome).toBe((day?.spendable ?? 0) + 800_000);
+    // 收入之后的日子也不会因为"预计到账"而提前多出钱
+    const after = forecast(data, "demo").find((row) => row.date === "2026-12-11");
+    const bareAfter = forecast({ ...data, incomes: [] }, "demo").find((row) => row.date === "2026-12-11");
+    expect(after?.balance).toBe(bareAfter?.balance);
+    expect(after?.spendable).toBe(bareAfter?.spendable);
+  });
+
+  it("入账账户未知的固定收入列在首个账户下，但不计入该账户的预测", () => {
+    const unknown = {
+      id: "reimburse", account: "", date: "2026-12-02", amount: "100", name: "报销", source: "Aurix 固定收入",
+    };
+    const row = forecast({ ...data, incomes: [unknown] }, "demo").find((item) => item.date === "2026-12-02");
+    expect(row?.incomes.map((income) => income.name)).toEqual(["报销"]);
+    expect(row?.incomeTotal).toBe(0);
+    expect(row?.spendableWithIncome).toBe(row?.spendable);
   });
 });
