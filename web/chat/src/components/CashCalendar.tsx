@@ -91,6 +91,14 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
     ?? rows.find((row) => row.date.startsWith(month));
   const hasUnmappedBills = data.bills.some((bill) => !data.accounts.some((item) => item.id === bill.account));
 
+  const mandates = data.bills.filter((bill) => bill.source === "澜台代扣")
+    .sort((left, right) => left.date.localeCompare(right.date));
+  const mandateSummary = data.mandateSummary;
+  const mandateCount = mandateSummary?.received;
+  const unpaidMandateMessage = mandateCount === null ? "澜台代扣返回格式无法识别。"
+    : mandateCount === 0 ? "澜台没有返回有效代扣协议。"
+      : mandateCount !== undefined && !mandates.length ? "未来 30 天内没有可排期的银行代扣。" : "";
+
   function selectDay(day: string) {
     setMonthChoice(day.slice(0, 7));
     setSelected(day);
@@ -163,6 +171,20 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
               })}
             </div>
             <p className="mt-3 text-xs text-ink-3">预测截至 {dayLabel(lastDay)}，红色为预计支出，绿色为本地预留到期释放。</p>
+            {!isDemo && (mandates.length > 0 || unpaidMandateMessage || Boolean(mandateSummary?.unusable)) &&
+              <div className="mt-3 border-t border-line pt-3 text-xs" aria-label="银行代扣索引">
+                <p className="font-semibold">银行代扣{mandates.length > 0 && ` · ${mandates.length} 笔`}</p>
+                {unpaidMandateMessage && <p className="mt-1 text-ink-3">{unpaidMandateMessage}</p>}
+                {Boolean(mandateSummary?.unusable) && <p className="mt-1 text-ink-3">{mandateSummary?.unusable} 笔协议缺少可用编号、日期或金额。</p>}
+                {mandates.map((bill) => <button key={`${bill.id}:${bill.date}`} type="button"
+                  className="mt-1 mr-2 rounded-lg border border-line px-2 py-1 text-brand-ink hover:bg-brand-soft"
+                  onClick={() => {
+                    setAccountId(data.accounts.find((item) => item.id === bill.account)?.id ?? data.accounts[0]?.id ?? "");
+                    selectDay(bill.date);
+                  }}>
+                  {dayLabel(bill.date)} {bill.name} {money(cents(bill.amount))}
+                </button>)}
+              </div>}
             {hasUnmappedBills && <p className="mt-1 text-xs text-ink-3">扣款账户未知的账单列在首个账户下供查看，不计入该账户的余额预测。</p>}
           </section>
 

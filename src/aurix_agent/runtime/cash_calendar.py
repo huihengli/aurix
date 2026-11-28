@@ -18,11 +18,18 @@ async def cash_calendar(engine: TriggerEngine) -> dict[str, Any]:
     accounts = await engine.read_bank("list_accounts", {})
     mandates = await engine.read_bank("list_mandates", {"status": "active"})
     bills: list[dict[str, Any]] = []
-    for item in mandates.get("items", []):
+    items = mandates.get("items")
+    received = len(items) if isinstance(items, list) else None
+    unusable = 0
+    for item in items if isinstance(items, list) else []:
         if not isinstance(item, Mapping) or not isinstance(item.get("id"), str):
+            unusable += 1
             continue
         day, amount = mandate_date(item), mandate_amount(item)
-        if item.get("status", "active") != "active" or day is None or amount is None:
+        if item.get("status", "active") != "active":
+            continue
+        if day is None or amount is None:
+            unusable += 1
             continue
         monthly = item.get("cycle") == "monthly"
         projected = day < today and monthly
@@ -95,4 +102,5 @@ async def cash_calendar(engine: TriggerEngine) -> dict[str, Any]:
         "accounts": balances,
         "bills": bills,
         "reservations": reservations,
+        "mandateSummary": {"received": received, "unusable": unusable},
     }

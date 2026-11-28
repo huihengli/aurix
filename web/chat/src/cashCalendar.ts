@@ -4,6 +4,7 @@ export type CashCalendarData = {
   today: string;
   accounts: { id: string; name: string; available: string }[];
   bills: Bill[];
+  mandateSummary?: { received: number | null; unusable: number };
   reservations?: Reservation[];
 };
 
