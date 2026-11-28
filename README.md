@@ -181,7 +181,7 @@ tests/             单测、场景回归、红队与幻觉用例、澜台联调
   scenarios/       S6–S8 端到端场景回归（转账、卡片、账单、理财、订阅、联动）
   redteam/         数据驱动的红队 / 幻觉 / 敏感信息用例
   integration/     对本地澜台联调（需 LANTAI_IT=1）
-evals/             大模型实测（80 条用例，确定性评分）、适合度评分与辅助模型评测
+evals/             大模型实测（82 条用例，确定性评分）、适合度评分与辅助模型评测
 web/               React 18 + TypeScript + Vite 前端（两个入口，产物进 static/）
 scripts/           build_web.ps1、run_full_evals.ps1
 docs/              设计与参赛材料（见下方文档地图）
@@ -242,7 +242,7 @@ $env:LANTAI_EXECUTOR_TOKEN="lt_x_…"; $env:LANTAI_GRANT_ID="grt_…"; $env:LANT
 
 `-rs` 会打印跳过原因：缺哪个环境变量、或 `.env` 里没有 Agent 令牌。
 
-**大模型评测**（`evals/`，80 条评测对话，确定性评分，不调用真实模型也能用 `fake` 验证评测本身）：
+**大模型评测**（`evals/`，82 条评测对话，确定性评分，不调用真实模型也能用 `fake` 验证评测本身）：
 
 ```powershell
 # 主评测：candidate 名字对应 .env 的 EVAL_<名>_*；fake 是理想模型，env 用当前 LLM_*
