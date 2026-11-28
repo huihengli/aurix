@@ -161,30 +161,33 @@ def test_savings_installment_occupies_from_its_own_day_until_the_deadline() -> N
         for seq in (1, 2, 3)
     )
     days = project(snapshot(holds=installments), "acc", deadline)
-    # 今天：只有第一期开始占用
-    assert (days[0].savings, days[0].reserved, days[0].spendable) == (
+    # 今天：只有第一期开始占用；`reserved` 只算资金预留，存钱单列（模型不会把两者说成一件事）
+    assert (days[0].savings, days[0].savings_held, days[0].reserved, days[0].spendable) == (
         D("20.00"),
         D("20.00"),
+        D("0.00"),
         D("980.00"),
     )
     # 余额不被存钱改变，当天净额也不受影响（这不是花掉）
     assert (days[0].balance, days[0].net) == (D("1000.00"), D("0.00"))
-    # 三期末尾：三期合计 60 元被占住，仍然不重复计
-    assert (days[2].savings, days[2].reserved, days[2].spendable) == (
+    # 三期末尾：三期合计 60 元被占住，仍然不重复计（当天只新增一期）
+    assert (days[2].savings, days[2].savings_held, days[2].reserved, days[2].spendable) == (
         D("20.00"),
         D("60.00"),
+        D("0.00"),
         D("940.00"),
     )
     # 截止日当天整体释放（与预留 until 同一口径）
-    assert (days[-1].savings, days[-1].reserved, days[-1].spendable) == (
+    assert (days[-1].savings, days[-1].savings_held, days[-1].reserved, days[-1].spendable) == (
+        D("0.00"),
         D("0.00"),
         D("0.00"),
         D("1000.00"),
     )
 
 
-def test_savings_occupation_never_overlaps_a_reservation() -> None:
-    """预留与存钱计划同属"占住的额度"，但各自算各自的：合起来才是可用余额的扣减。"""
+def test_savings_occupation_is_reported_separately_from_reservations() -> None:
+    """预留与自动存钱都占可支配，但数量分开报：`reserved` 只算预留，存钱进 `savings_held`。"""
     reserve = Held(
         id="rsv_1", account_id="acc", name="备用金", amount=D("100.00"), until=date(2026, 12, 5)
     )
@@ -197,9 +200,9 @@ def test_savings_occupation_never_overlaps_a_reservation() -> None:
         since=TODAY,
     )
     day = project(snapshot(holds=(reserve, saving)), "acc", TODAY)[0]
-    assert day.reserved == D("300.00")
-    assert day.savings == D("200.00")
-    assert day.spendable == D("700.00")
+    assert day.reserved == D("100.00")
+    assert day.savings == D("200.00") and day.savings_held == D("200.00")
+    assert day.spendable == D("700.00")  # 两者合计 300 元仍然要从可支配里扣掉
 
 
 def test_unmapped_bill_shows_but_does_not_touch_the_account_balance() -> None:

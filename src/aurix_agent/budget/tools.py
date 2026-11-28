@@ -63,8 +63,10 @@ BUDGET_SPECS: Mapping[str, ToolSpec] = {
             "给了金额与日期 → 那天够不够；只给金额 → 最早哪天够；只给日期 → 那天最多能拿出多少。"
             "verdict 是系统算好的结论（ok / ok_with_income / short），照它回答、不要自己加减："
             "ok_with_income 表示只有预计入账（未到账）按时到账才够，必须说明这一点；short 要说清"
-            "差多少、那天最多能拿出多少（max_affordable）。savings_* 是你自己存钱计划占住的额度："
-            "那不是花掉的钱，说的时候要讲明白。这是按当前安排的推算，不能保证一定攒到。"
+            "差多少、那天最多能拿出多少（max_affordable）。三个占用数要分开说："
+            "reserved_now 是你的资金预留，savings_held_now 是自动存钱正在占着的额度，"
+            "savings_today 是今天新存的一期——后两者不是花掉的钱、也不是预留，到期会释放。"
+            "这是按当前安排的推算，不能保证一定攒到。"
         ),
         input_schema={
             "type": "object",
@@ -202,8 +204,11 @@ def _view(snapshot: Snapshot, goal: Goal, account: str) -> dict[str, Any]:
         "checked_days": len(goal.days),
         "horizon_days": (goal.target - goal.today).days,
         "balance_today": money(snapshot.accounts[account]),
+        # 三个数分开给，别让回复把"存钱占用"说成"预留"（`docs/自动存钱设计.md` §3.4）：
+        # 今天仍占着的资金预留 / 今天仍占着的自动存钱 / 今天新开始占用的存钱
         "reserved_now": money(first.reserved),
-        "savings_now": money(first.savings),
+        "savings_held_now": money(first.savings_held),
+        "savings_today": money(first.savings),
         "savings_in_window": money(savings_total),
         "savings_days": len(savings_days),
         "pending_debits": money(first.pending),
@@ -215,7 +220,15 @@ def _view(snapshot: Snapshot, goal: Goal, account: str) -> dict[str, Any]:
         "bills": [_flow(f) for f in bills[:MAX_ITEMS]],
         "incomes": [_flow(f) for f in incomes[:MAX_ITEMS]],
         "bills_total": len(bills),
-        "notes": _notes(goal, bills, incomes, unmapped, savings_days, savings_total),
+        "notes": _notes(
+            goal,
+            bills,
+            incomes,
+            unmapped,
+            savings_days,
+            savings_total,
+            savings_held=first.savings_held,
+        ),
     }
     return data
 
@@ -245,6 +258,8 @@ def _notes(
     unmapped: list[Flow],
     savings_days: list[Day] | None = None,
     savings_total: Decimal = Decimal("0.00"),
+    *,
+    savings_held: Decimal = Decimal("0.00"),
 ) -> list[str]:
     """固定口径说明：由确定性代码给出，回复里可以直接引用，不必自己组织。"""
     notes = ["这是按当前安排（代扣、预留、已登记的固定收入、自动存钱）推算的结果，不是承诺"]
@@ -261,6 +276,11 @@ def _notes(
         notes.append("预计入账尚未到账，是否到账以流水为准")
     if any(flow.remind_only for flow in bills):
         notes.append("定时转账提醒到点只会提醒，确认后才会转出")
+    if savings_held > ZERO:
+        notes.append(
+            f"今天的可支配里还扣着自动存钱占用 {money(savings_held)} 元"
+            "（reserved_now 是资金预留，savings_held_now 是自动存钱，两者别混着说）"
+        )
     if savings_days:
         total = money(savings_total)
         notes.append(

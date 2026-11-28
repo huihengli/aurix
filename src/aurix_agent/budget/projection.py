@@ -111,12 +111,15 @@ class Day:
     scheduled_out: Decimal = ZERO  # 含账户未知的支出：只用于当天的"净额"
     income: Decimal = ZERO  # 当天预计入账（本账户）：只有展示口径用它
     released: Decimal = ZERO  # 当天到期释放的预留
-    reserved: Decimal = ZERO  # 当天仍占着的额度（有效预留 + 自动存钱期次）
+    reserved: Decimal = ZERO  # 当天仍占着的**资金预留**（remaining 之和，不含自动存钱）
     # 当天刚开始占用的自动存钱期次（自己的钱挪进信封，不是花掉：不进 net）
     savings: Decimal = ZERO
+    # 当天结束时仍在占用的自动存钱合计（含之前各期），与 `reserved` 分开算：
+    # 大模型能把"预留"与"自动存钱"说成两件事，数字也得是两个（`docs/自动存钱设计.md` §3.4）
+    savings_held: Decimal = ZERO
     pending: Decimal = ZERO  # 未终态扣款占用
     balance: Decimal = ZERO  # 当天日末银行余额（不含预计入账）
-    spendable: Decimal = ZERO  # 安全口径：余额 − 预留占用 − 未终态扣款
+    spendable: Decimal = ZERO  # 安全口径：余额 − 预留 − 存钱占用 − 未终态扣款
     spendable_with_income: Decimal = ZERO  # 展示口径：含预计入账，不能当成能花的钱
     net: Decimal = ZERO  # 当天净额：预计入账 + 预留释放 − 预计支出
 
@@ -189,9 +192,12 @@ def project(snapshot: Snapshot, account_id: str, until: date) -> tuple[Day, ...]
         )
         released = tuple(h for h in holds if h.until == day)
         released_amount = _sum_holds(released)
-        # 自动存钱：当天刚开始占用的期次。它是自己的钱挪进信封，不进 net（不是花掉），
-        # 只从可支配里扣（已经算在 `active` 里）
-        savings = _sum_holds(tuple(h for h in active if h.since == day))
+        # 自动存钱（`since` 非空）与资金预留（`since` 为空）分开算：两者都占可支配，
+        # 但"预留"和"自己的钱挪进存钱计划"是两件事，回复里的数字必须分得开。
+        # 存钱不进 net（不是花掉），只从可支配里扣（已经算在 `active` 里）。
+        saving_holds = tuple(h for h in active if h.since is not None)
+        savings_held = _sum_holds(saving_holds)
+        savings = _sum_holds(tuple(h for h in saving_holds if h.since == day))
         balance -= outgoing
         spendable = balance - _sum_holds(active) - pending
         out.append(
@@ -207,8 +213,9 @@ def project(snapshot: Snapshot, account_id: str, until: date) -> tuple[Day, ...]
                 scheduled_out=scheduled_out,
                 income=income,
                 released=released_amount,
-                reserved=_sum_holds(active),
+                reserved=_sum_holds(active) - savings_held,
                 savings=savings,
+                savings_held=savings_held,
                 pending=pending,
                 balance=balance,
                 spendable=spendable,
