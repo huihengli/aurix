@@ -17,6 +17,8 @@ const LABEL: Record<string, string> = {
   schedule: "时间",
   memory: "记住",
   note: "备注",
+  // 自动存钱：代码算出来的分期日程（"2026-11-01 起每天 20.00 元，共 10 期"）
+  saving_plan: "分期安排",
 };
 const ORDER = Object.keys(LABEL);
 

@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { PlanNodeView, PlanView } from "../chat/src/api";
 import { ResultCard, ResultCards, receiptsOf } from "../chat/src/components/ResultCard";
+import { toolLabel } from "../chat/src/tools";
 
 afterEach(cleanup);
 
@@ -89,6 +90,35 @@ describe("结果卡", () => {
     );
     const { container } = render(<ResultCard tool={r!.tool} run={r!.run} />);
     expect(container.textContent).toContain("2027-10-09");
+  });
+
+  it("存钱计划的结果卡写中文名，不暴露 savings_create", () => {
+    const [r] = receiptsOf(
+      plan([
+        {
+          tool: "savings_create",
+          run: {
+            key: "n0",
+            status: "DONE",
+            display: { amount: "200.00", purpose: "买手机", saving_plan: "2026-11-01 起每天 20.00 元，共 10 期" },
+            effect: "changed",
+          },
+        },
+      ]),
+    );
+    const { container } = render(<ResultCard tool={r!.tool} run={r!.run} />);
+    const text = container.textContent ?? "";
+    expect(text).toContain("创建存钱计划");
+    expect(text).toContain("已生效");
+    expect(text).toContain("¥200.00");
+    // 要素行：用途与代码算出来的分期安排
+    expect(text).toContain("买手机");
+    expect(text).toContain("分期安排");
+    expect(text).toContain("每天 20.00 元");
+    expect(text).not.toContain("savings_create");
+    // 三种存钱工具都有自己的名字
+    expect(toolLabel("savings_adjust")).toBe("调整存钱计划");
+    expect(toolLabel("savings_cancel")).toBe("停用存钱计划");
   });
 });
 

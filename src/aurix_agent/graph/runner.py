@@ -1221,18 +1221,18 @@ class PlanExecutor:
         elif tool == "savings_create":
             # 存钱计划：结果句里不写"扣款 / 转走"，钱一直在账户里（只占账本额度）
             sched = self._savings_schedule("savings_create", args)
-            out["note"] = str(args.get("purpose") or "")
+            out["purpose"] = str(args.get("purpose") or "")
             out["amount"] = money(Decimal(str(args.get("target_amount"))))
             if sched is not None:
                 out["saving_plan"] = _saving_plan_text(sched)
         elif tool == "savings_adjust":
             sched = self._savings_schedule("savings_adjust", args)
-            out["note"] = str(self._savings_purpose(args.get("plan_id")) or "")
+            out["purpose"] = str(self._savings_purpose(args.get("plan_id")) or "")
             if sched is not None:
                 out["amount"] = str(sched.get("target_amount") or "")
                 out["saving_plan"] = _saving_plan_text(sched)
         elif tool == "savings_cancel":
-            out["note"] = str(self._savings_purpose(args.get("plan_id")) or "")
+            out["purpose"] = str(self._savings_purpose(args.get("plan_id")) or "")
         elif tool == "aa_track":
             out["note"] = str(args.get("title") or "")
             out["amount"] = money(_aa_total(args))
