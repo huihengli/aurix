@@ -306,6 +306,7 @@ def test_matrix_covers_every_write_tool_in_the_tier_table() -> None:
         "aa_track",
         "trigger_cancel",
         "savings_create",
+        "savings_adjust",
         "savings_cancel",
     }
     assert leftover == {"reserve_release", "update_payee_alias", "remove_payee", *local}, leftover

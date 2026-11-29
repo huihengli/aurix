@@ -45,7 +45,7 @@ from aurix_agent.memory import MemoryStore
 from aurix_agent.reserve import ReservationLedger
 from aurix_agent.reserve.ledger import ReservationStatus
 from aurix_agent.reserve.monitor import ShortfallMonitor, mandate_gap
-from aurix_agent.savings import SavingsStore
+from aurix_agent.savings import InstallmentStatus, SavingsStore
 from aurix_agent.savings.model import PlanStatus, SavingsPlan
 from aurix_agent.triggers.store import Notice, Schedule, TriggerStore, money, safe_name
 from aurix_agent.wealth.facts import risk_level
@@ -63,6 +63,7 @@ CURSOR_KEY = "event_cursor"
 DAILY_KEY = "daily_scan"
 FREEZE_OPTION = "冻结卡片"
 SAVINGS_CATCH_UP = 3  # 离线多日后一次最多补几期（`docs/自动存钱设计.md` §3.3）
+SAVINGS_WARN_DAYS = 3  # 到期前 3 天开始看"按现在的进度只攒到多少"（M3 预警）
 
 
 def _day_word(days: int) -> str:
@@ -368,6 +369,9 @@ class TriggerEngine:
                 )
                 continue
             await self._savings_progress(out, plan, today)
+        # 已暂停（at_risk）的计划不再自动推进，但到期前要提醒一次"到那天只能攒到多少"
+        for paused in store.find(user_id=self.user_id, states=(PlanStatus.AT_RISK,)):
+            self._savings_warning(out, paused, today)
 
     async def _savings_progress(self, out: list[Notice], plan: SavingsPlan, today: date) -> None:
         store = self.savings
@@ -431,6 +435,39 @@ class TriggerEngine:
                     f"{done.deadline} 当天会释放回可用余额。",
                 ),
             )
+            return
+        self._savings_warning(out, plan, today)
+
+    def _savings_warning(self, out: list[Notice], plan: SavingsPlan, today: date) -> None:
+        """到期前预警：按现在的进度（已占用 + 还排得上的期次）到截止日只能攒到多少。
+
+        正常推进时排着的期次加起来正好等于目标，不会触发；触发的是"有期次被跳过后仍未转 at_risk"
+        或"目标被调大但期次没排满"这类情况——提前几天说，比到点才说"没攒满"有用。
+        """
+        days_left = (plan.deadline - today).days
+        if not 0 <= days_left <= SAVINGS_WARN_DAYS:
+            return
+        current = self.savings.get(plan.id) if self.savings is not None else None
+        if current is None or current.status in (PlanStatus.CANCELLED, PlanStatus.EXPIRED):
+            return
+        planned = current.saved + sum(
+            (i.amount for i in current.installments if i.status is InstallmentStatus.PENDING),
+            Decimal("0.00"),
+        )
+        if planned >= current.target:
+            return
+        short = current.target - planned
+        self._emit(
+            out,
+            Notice(
+                f"savings_short:{current.id}:{current.deadline.isoformat()}",
+                "savings_short",
+                f"⚠️ 存钱计划「{current.purpose}」还有 {max(1, days_left)} 天到截止日。"
+                f"按现在的进度，到 {current.deadline} 只能攒到 {money(planned)} 元"
+                f"（目标 {money(current.target)}，差 {money(short)}）。"
+                "要调整目标或期限吗？也可以停用，剩下的额度会回到可用余额。",
+            ),
+        )
 
     @staticmethod
     def _savings_release(plan: SavingsPlan) -> Notice:

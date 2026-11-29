@@ -346,6 +346,8 @@ class _Checker:
             self._check_reserve_create(nid, bank_args)
         if tool == "savings_create":
             self._check_savings_create(nid, bank_args)
+        if tool == "savings_adjust":
+            self._check_savings_adjust(nid, bank_args)
         if tool == "reserve_release":
             rid = bank_args.get("reservation_id")
             if isinstance(rid, str) and rid not in self.ctx.reservation_ids_seen:
@@ -414,6 +416,59 @@ class _Checker:
         today = self.ctx.clock.now().date()
         if not today <= d <= today + timedelta(days=MAX_DAYS):
             self.add("DATE_INVALID", f"到期释放日须在今天到 {MAX_DAYS} 天之内", nid, "until")
+
+    def _check_savings_adjust(self, nid: str, args: Mapping[str, Any]) -> None:
+        """调整计划：新日程的第一期也要放得进 Aurix 可用；已攒满的不必调整，提示直接停用。
+
+        与创建同一套算法复核（`savings/planner.py`），只是把"目标"换成"目标 − 已占用"。
+        """
+        plan_id = args.get("plan_id")
+        if not isinstance(plan_id, str) or self.ctx.savings is None:
+            return
+        plan = self.ctx.savings.get(plan_id)
+        if plan is None:
+            return
+        today = self.ctx.clock.now().date()
+        target = (
+            Decimal(str(args["target_amount"]))
+            if args.get("target_amount") is not None
+            else plan.target
+        )
+        try:
+            deadline = (
+                date.fromisoformat(str(args["deadline"]))
+                if args.get("deadline") is not None
+                else plan.deadline
+            )
+        except ValueError:
+            return  # 日期格式的问题已由 `local_rules` 记过
+        if deadline <= today or plan.saved >= target:
+            return  # 这两种情况规则里已经拦过一次；已攒满由执行器再确认
+        try:
+            sched = schedule(today, deadline, target - plan.saved, plan.cadence_days)
+        except SavingsError as e:
+            self.add(e.code, str(e), nid, "deadline")
+            return
+        bank = self.ctx.balances.get(plan.account_id)
+        if bank is None:
+            self.add(
+                "BALANCE_UNKNOWN",
+                "需要先查询付款账户的余额（get_balance）",
+                nid,
+                "account_id",
+            )
+            return
+        occupied = self.ctx.savings.occupied_total(plan.account_id, today)
+        available = self.ctx.ledger.aurix_available(plan.account_id, bank, occupied)
+        if sched.per_amount > available:
+            per = f"{sched.per_amount:.2f}"
+            self.add(
+                "AURIX_AVAILABLE_EXCEEDED",
+                f"新日程第一期要存 {per} 元，超过可用余额（已扣除预留与存钱占用）；"
+                "把期限拉长、目标调小，或先补足余额",
+                nid,
+                "target_amount",
+            )
 
     def _check_savings_create(self, nid: str, args: Mapping[str, Any]) -> None:
         """自动存钱：第一期马上要占住的额度不能超过 Aurix 可用（否则建了也存不上）。

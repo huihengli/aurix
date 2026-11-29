@@ -397,6 +397,40 @@ class _Rules:
                 "plan_id",
             )
 
+    def savings_adjust(self, a: Mapping[str, Any]) -> None:
+        """调整计划：只认用户说的新目标金额与新截止日，每期金额与期数仍由代码分摊。"""
+        plan_id = a.get("plan_id")
+        if not isinstance(plan_id, str) or plan_id not in self.facts.savings_ids:
+            self.add(
+                "SAVINGS_UNSEEN",
+                "要调整的存钱计划必须是本会话见过的（先调用 savings_list）",
+                "plan_id",
+            )
+        target, raw = a.get("target_amount"), a.get("deadline")
+        if target is None and raw is None:
+            self.add("ARG_MISSING", "调整计划至少要给新的目标金额或新的截止日", None)
+            return
+        if target is not None:
+            self.amount(target, "target_amount")
+        if raw is not None:
+            deadline = self.iso_date(raw, "deadline", SAVINGS_MAX_DAYS)
+            if deadline is not None:
+                if deadline <= self.today:
+                    self.add(
+                        "DATE_INVALID",
+                        "新的截止日要晚于今天；不想继续攒的话可以直接停用计划",
+                        "deadline",
+                    )
+                elif not (
+                    month_day_mentioned(deadline.month, deadline.day, self.texts)
+                    or day_mentioned(deadline.day, self.texts)
+                ):
+                    self.add(
+                        "DATE_UNSOURCED",
+                        "新的截止日必须是用户原话里说过的日子，请向用户确认",
+                        "deadline",
+                    )
+
     def aa_track(self, a: Mapping[str, Any]) -> None:
         self.user_text(a.get("title"), "title", "AA 名称", MAX_TITLE_LEN)
         people = a.get("participants")
@@ -444,6 +478,7 @@ def check_local_args(
         "schedule_create": r.schedule_create,
         "income_create": r.income_create,
         "savings_create": r.savings_create,
+        "savings_adjust": r.savings_adjust,
         "savings_cancel": r.savings_cancel,
         "aa_track": r.aa_track,
         "trigger_cancel": r.trigger_cancel,

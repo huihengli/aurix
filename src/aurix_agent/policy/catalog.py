@@ -92,7 +92,9 @@ TRIGGER_WRITE_TOOLS: frozenset[str] = frozenset(
     {"schedule_create", "income_create", "aa_track", "trigger_cancel"}
 )
 # 自动存钱的写工具：同样走 `agent_action` 确认。每期金额 / 期数 / 日期由代码分摊，模型填不进来
-SAVINGS_WRITE_TOOLS: frozenset[str] = frozenset({"savings_create", "savings_cancel"})
+SAVINGS_WRITE_TOOLS: frozenset[str] = frozenset(
+    {"savings_create", "savings_adjust", "savings_cancel"}
+)
 
 # 不能出现在计划里的工具：取消操作只由计划执行器在中断/补偿时调用；分析工具、提醒列表、
 # 攒钱测算与存钱计划列表只在对话里直接调用
@@ -185,6 +187,17 @@ _LOCAL: tuple[ToolMeta, ...] = (
         frozenset({"plan_id"}),
         required=("plan_id",),
         reversible=False,  # 停用后要重新创建并再次确认
+    ),
+    # 调整计划：改目标 / 截止日，已占用的期次不动、剩余金额重摊。同样黄色、要重新确认
+    ToolMeta(
+        "savings_adjust",
+        ToolOrigin.LOCAL,
+        Category.DIRECT,
+        AgentTier.YELLOW,
+        frozenset({"plan_id", "target_amount", "deadline"}),
+        required=("plan_id",),
+        money_fields=("target_amount",),
+        reversible=True,
     ),
     # 攒钱测算：绿色只读。`amount` 进 `money_fields` 只为做金额来源校验（用户原话或 calc），
     # 它不是扣款金额，不参与任何可用性判断

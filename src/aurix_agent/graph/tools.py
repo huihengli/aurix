@@ -120,6 +120,9 @@ _TOOL_ARG_DESC |= {
         "每 N 天存一次（1–30）：用户说过「每 3 天」「每周」才填，没说就填 null（= 每天）"
     ),
     ("savings_cancel", "plan_id"): "要停用的存钱计划编号，必须来自 savings_list 或上下文",
+    ("savings_adjust", "plan_id"): "要调整的存钱计划编号，必须来自 savings_list 或上下文",
+    ("savings_adjust", "target_amount"): "新的目标金额：必须来自用户原话或 calc；不改就不填",
+    ("savings_adjust", "deadline"): "新的截止日 YYYY-MM-DD：用户原话里说过的日子；不改就不填",
 }
 
 

@@ -20,7 +20,9 @@ from aurix_agent.savings import (
     MAX_PLANS_PER_ACCOUNT,
     InstallmentStatus,
     PlanStatus,
+    SavingsError,
     SavingsStore,
+    adjust_change,
     cancel_change,
     savings_change,
 )
@@ -335,6 +337,115 @@ def test_cancel_requires_matching_approval() -> None:
         )
     assert e.value.code == "APPROVAL_MISMATCH"
     assert store.get(plan.id).status is PlanStatus.ACTIVE
+
+
+# ---------------- 调整：只重摊剩下的部分 ----------------
+
+
+def _adjust(
+    store: SavingsStore,
+    plan_id: str,
+    *,
+    target: str | None,
+    deadline: str | None,
+    available: str = "1000",
+    tamper: dict[str, Any] | None = None,
+):
+    plan = store.get(plan_id)
+    assert plan is not None
+    args: dict[str, Any] = {"plan_id": plan_id}
+    if target is not None:
+        args["target_amount"] = target
+    if deadline is not None:
+        args["deadline"] = deadline
+    change = adjust_change(args, plan, START)
+    return store.adjust(
+        approval=LocalApproval(
+            "savings_adjust", "pln_t", "n1", change_hash("savings_adjust", tamper or change)
+        ),
+        plan_id=plan_id,
+        payload=change,
+        available=Decimal(available),
+        today=START,
+    )
+
+
+def test_adjust_re_splits_only_the_remaining_amount() -> None:
+    store, _ = _store()
+    plan = _create(store)  # 200 元 / 10 期 / 每天 20 元
+    store.hold(plan.id, START, Decimal("1000"), limit=3)  # 已占 1 期 20 元
+    adjusted = _adjust(
+        store, plan.id, target="500", deadline=(START + timedelta(days=20)).isoformat()
+    )
+    assert adjusted.target == Decimal("500.00")
+    assert adjusted.saved == Decimal("20.00")  # 已攒的不动
+    assert adjusted.per_amount == Decimal("24.00")  # 剩 480 元摊到 20 天
+    assert adjusted.count == 21  # 1 期已占 + 20 期新日程
+    pending = [i for i in adjusted.installments if i.status is InstallmentStatus.PENDING]
+    assert len(pending) == 20 and pending[0].due_date == START
+    assert adjusted.status is PlanStatus.ACTIVE
+    assert store.verify(adjusted) is True
+
+
+def test_adjust_can_extend_the_deadline_without_changing_the_target() -> None:
+    store, _ = _store()
+    plan = _create(store)
+    longer = _adjust(store, plan.id, target=None, deadline=(START + timedelta(days=20)).isoformat())
+    assert longer.target == Decimal("200.00")
+    # 200 元摊到 20 天 = 每天 10 元，比原来轻松
+    assert longer.per_amount == Decimal("10.00")
+    assert longer.deadline == START + timedelta(days=20)
+
+
+def test_adjust_refuses_a_target_not_above_what_is_already_saved() -> None:
+    store, _ = _store()
+    plan = _create(store)
+    store.hold(plan.id, START, Decimal("1000"), limit=3)  # 已占 20 元
+    with pytest.raises(SavingsError) as e:
+        _adjust(store, plan.id, target="10", deadline=None)
+    assert e.value.code == "SAVINGS_ALREADY_FULL"
+    assert "攒满" in str(e.value)
+    assert store.get(plan.id).target == Decimal("200.00")  # 没被改动
+
+
+def test_adjust_revives_an_at_risk_plan() -> None:
+    store, _ = _store()
+    plan = _create(store)
+    store.mark_at_risk(plan.id)
+    revived = _adjust(
+        store, plan.id, target=None, deadline=(START + timedelta(days=15)).isoformat()
+    )
+    assert revived.status is PlanStatus.ACTIVE
+    assert store.find(user_id="u1") != []  # 又能自动推进了
+
+
+def test_adjust_requires_matching_approval() -> None:
+    store, _ = _store()
+    plan = _create(store)
+    with pytest.raises(LocalChangeError) as e:
+        _adjust(
+            store,
+            plan.id,
+            target="500",
+            deadline=None,
+            tamper={"kind": "savings_adjust", "plan_id": plan.id, "target_amount": "600.00"},
+        )
+    assert e.value.code == "APPROVAL_MISMATCH"
+    assert store.get(plan.id).target == Decimal("200.00")
+
+
+def test_adjust_must_fit_the_available_balance() -> None:
+    store, _ = _store()
+    plan = _create(store)
+    with pytest.raises(LocalChangeError) as e:
+        _adjust(
+            store,
+            plan.id,
+            target="1000",
+            deadline=(START + timedelta(days=1)).isoformat(),
+            available="10",
+        )
+    assert e.value.code == "AURIX_AVAILABLE_EXCEEDED"
 
 
 # ---------------- 参数被改过就不再推进 ----------------

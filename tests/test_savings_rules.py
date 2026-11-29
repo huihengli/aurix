@@ -124,15 +124,39 @@ def test_cancel_needs_a_plan_seen_in_this_session() -> None:
 
 
 def test_tiers_and_confirmation() -> None:
-    create = tool_meta("savings_create")
-    cancel = tool_meta("savings_cancel")
-    assert isinstance(create, ToolMeta) and isinstance(cancel, ToolMeta)
-    for meta in (create, cancel):
+    for name in ("savings_create", "savings_adjust", "savings_cancel"):
+        meta = tool_meta(name)
+        assert isinstance(meta, ToolMeta)
         assert meta.agent_tier is AgentTier.YELLOW  # 本地账本变更：黄色、用户确认
         assert decide(meta.name).confirm is ConfirmKind.AGENT_ACTION
     assert tool_meta("savings_list") is not None
     assert tool_meta("savings_list").agent_tier is AgentTier.GREEN
     assert "savings_list" in READ_TOOLS
+
+
+def test_adjust_rules() -> None:
+    """调整计划：编号要见过，新目标金额与新截止日照旧只认用户原话。"""
+    seen = LocalFacts(savings_ids=frozenset({"svp_1"}))
+    text = "把这笔存钱改成到11月20日攒出300元"
+    ok = {"plan_id": "svp_1", "target_amount": "300", "deadline": "2026-11-20"}
+    assert _check("savings_adjust", ok, text, facts=seen) == set()
+    # 编号没见过 / 两个都没给
+    assert "SAVINGS_UNSEEN" in _check("savings_adjust", {**ok, "plan_id": "svp_x"}, text)
+    assert "ARG_MISSING" in _check("savings_adjust", {"plan_id": "svp_1"}, text, facts=seen)
+    # 金额与日期都只认用户原话
+    assert "AMOUNT_UNSOURCED" in _check(
+        "savings_adjust", {**ok, "target_amount": "500"}, text, facts=seen
+    )
+    assert "DATE_UNSOURCED" in _check(
+        "savings_adjust", {**ok, "deadline": "2026-11-25"}, text, facts=seen
+    )
+    # 新的截止日必须在今天之后
+    assert "DATE_INVALID" in _check(
+        "savings_adjust",
+        {"plan_id": "svp_1", "deadline": "2026-11-01"},
+        "改到11月1日",
+        facts=seen,
+    )
 
 
 def test_model_cannot_fill_in_the_installment_schedule() -> None:
@@ -149,8 +173,11 @@ def test_plan_branch_schema() -> None:
     tools = {t.name: t for t in build_tools(RefVault(NOW), allow_write=True)}
     branches = tools["submit_plan"].input_schema["properties"]["nodes"]["items"]["anyOf"]
     by_tool = {b["properties"]["tool"]["enum"][0]: b for b in branches}
-    assert {"savings_create", "savings_cancel"} <= by_tool.keys()
+    assert {"savings_create", "savings_adjust", "savings_cancel"} <= by_tool.keys()
     assert "savings_list" not in by_tool  # 只读工具不能进计划
+    adjust_args = by_tool["savings_adjust"]["properties"]["args"]
+    assert set(adjust_args["required"]) == {"deadline", "plan_id", "target_amount"}
+    assert "per_amount" not in adjust_args["properties"]
     args = by_tool["savings_create"]["properties"]["args"]
     # 严格模式：所有字段都必填，可选字段允许 null
     assert set(args["required"]) == {

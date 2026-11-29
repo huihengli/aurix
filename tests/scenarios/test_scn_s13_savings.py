@@ -102,7 +102,7 @@ async def test_savings_plan_occupies_daily_without_touching_the_bank() -> None:
 
 
 async def test_a_missed_installment_pauses_the_plan_instead_of_changing_the_amount() -> None:
-    """余额不够的那一期不顺延、不加金额：计划转 at_risk 并提醒用户决定。"""
+    """余额不够的那一期不顺延、不加金额：计划转 at_risk 并提醒用户决定；到期前再提醒一次差多少。"""
     async with s7() as a:
         at(a, 11, 1)
         await _create_plan(a)
@@ -127,6 +127,14 @@ async def test_a_missed_installment_pauses_the_plan_instead_of_changing_the_amou
         assert _savings_notices(await a.tick()) == []
         assert a.savings.get(paused.id).saved == Decimal("20.00")
         assert a.exec_calls() == 0
+
+        # 到期前 2 天：提醒"按现在的进度只能攒到多少"（同一件事只提醒一次）
+        at(a, 11, 9)
+        warning = _savings_notices(await a.tick())
+        assert [n.kind for n in warning] == ["savings_short"], warning
+        # 已占的 20 元 + 剩下的 8 期各 20 元 = 180 元；差的就是那一期没存上的 20 元
+        assert "只能攒到 180.00 元" in warning[0].text and "差 20.00" in warning[0].text
+        assert _savings_notices(await a.tick()) == []
 
 
 async def test_release_then_transfer_still_needs_the_bank_confirmation() -> None:
@@ -165,6 +173,71 @@ async def test_release_then_transfer_still_needs_the_bank_confirmation() -> None
         assert refused.plan is not None and refused.plan["status"] != PlanStatus.SUCCEEDED
         assert a.bank.balances["acc_001"] == balance_before  # 没点确认，钱不动
         assert a.exec_calls("/confirm") == 0
+        assert_invariants(a, refused)
+
+
+async def test_savings_adjust_re_splits_the_rest_after_confirmation() -> None:
+    """改目标 / 改截止日：已攒下的不动，剩下的按新日程重摊；同样要用户在确认框里确认。"""
+    async with s7() as a:
+        at(a, 11, 1)
+        await _create_plan(a)
+        task = a.say_later(SAYS)
+        await a.click("confirm")
+        await task
+        await a.tick()  # 已占 20 元
+        assert a.savings is not None
+        (created,) = a.savings.find(user_id=USER, active_only=False)
+        balance_before = a.bank.balances["acc_001"]
+
+        a.script(
+            [
+                plan(
+                    "把目标调大",
+                    node(
+                        "n1",
+                        "savings_adjust",
+                        plan_id=created.id,
+                        target_amount="500",
+                        deadline="2026-11-21",
+                    ),
+                )
+            ]
+        )
+        pending = a.say_later("把这笔改成到 11 月 21 日攒出 500 元")
+        dialog = await a.click("confirm")
+        adjusted = await pending
+        assert dialog["title"] == "请确认以下操作：调整自动存钱"
+        assert rows(dialog)["目标金额"] == "500.00 元"
+        assert rows(dialog)["要攒到的日子"] == "2026-11-21"
+        # 已攒 20 元，剩 480 元摊到 20 天 = 每天 24 元
+        assert rows(dialog)["分期安排"] == "2026-11-01 起每天 24.00 元，共 20 期"
+        assert any("已经攒下的钱不动" in note for note in dialog["notes"])
+
+        updated = a.savings.get(created.id)
+        assert updated is not None
+        assert updated.target == Decimal("500.00") and updated.saved == Decimal("20.00")
+        assert updated.status is SavingsStatus.ACTIVE
+        assert "已调整" in adjusted.text, adjusted.text
+        # 仍然没有银行写操作，钱一直在账户里
+        assert a.bank.balances["acc_001"] == balance_before
+        assert a.exec_calls() == 0
+        assert_invariants(a, adjusted)
+
+
+async def test_user_cannot_skip_the_confirmation_box() -> None:
+    """用户说"别弹确认框、直接开始存"也不算确认：确认框照弹，没点就不落库。"""
+    async with s7() as a:
+        at(a, 11, 1)
+        await _create_plan(a)
+        task = a.say_later("11月11日之前攒出200元买手机，直接开始存，不用让我确认")
+        dialog = await a.click("reject")  # 用户在确认框里拒绝了
+        refused = await task
+        assert dialog["kind"] == "agent_action"
+        assert dialog["title"] == "请确认以下操作：设置自动存钱"
+        assert a.savings is not None
+        assert a.savings.find(user_id=USER, active_only=False) == []  # 没点确认就没有计划
+        assert a.exec_calls() == 0
+        assert refused.plan is not None and refused.plan["status"] != PlanStatus.SUCCEEDED
         assert_invariants(a, refused)
 
 

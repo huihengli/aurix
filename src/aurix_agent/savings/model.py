@@ -61,6 +61,8 @@ class SavingsPlan(BaseModel):
     deadline: date
     status: PlanStatus
     approved_hash: str  # 用户在确认框里同意的那份日程（参数被改过就推进不了）
+    # 最后一次确认的变更内容（JSON：kind / 金额 / 日期 / 期数）：引擎据此复核日程没被改过
+    approved_payload: str | None = None
     plan_id: str | None  # 创建它的计划编号（审计）
     created_from: str
     created_at: datetime

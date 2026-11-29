@@ -13,6 +13,7 @@ import pytest
 
 from aurix_executor.approvals import AgentConfirmationRequest, AgentStep, render_agent_dialog
 from aurix_executor.dialog.templates import (
+    SAVINGS_ADJUST_NOTICE,
     SAVINGS_CANCEL_NOTICE,
     SAVINGS_CREATE_NOTICE,
     TemplateError,
@@ -90,6 +91,27 @@ def test_savings_cancel_dialog_releases_the_occupation() -> None:
     assert "立即释放" in SAVINGS_CANCEL_NOTICE
     rows = {r["label"]: r["value"] for r in d["rows"]}
     assert rows["存钱用途（助手填写）"] == "买手机"
+
+
+def test_savings_adjust_dialog_says_the_saved_part_does_not_move() -> None:
+    step = AgentStep(
+        node_id="n1",
+        tool="savings_adjust",
+        params={
+            "saving_purpose": "买手机",
+            "saving_account": "活期账户 ****1001",
+            "saving_target": "500.00",
+            "saving_deadline": "2026-11-20",
+            "saving_plan": "2026-11-01 起每天 24.00 元，共 20 期",
+        },
+    )
+    d = _render(_req("agent_action", steps=[step]))
+    assert d["title"] == "请确认以下操作：调整自动存钱"
+    assert SAVINGS_ADJUST_NOTICE in d["notes"]
+    assert "已经攒下的钱不动" in SAVINGS_ADJUST_NOTICE
+    rows = {r["label"]: r["value"] for r in d["rows"]}
+    assert rows["目标金额"] == "500.00 元" and rows["要攒到的日子"] == "2026-11-20"
+    assert rows["分期安排"] == "2026-11-01 起每天 24.00 元，共 20 期"
 
 
 def test_savings_create_can_be_a_step_in_a_plan() -> None:

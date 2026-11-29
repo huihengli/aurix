@@ -256,6 +256,7 @@ AGENT_ACTION_TOOLS: Mapping[str, str] = {
     "trigger_cancel": "取消提醒、AA 跟踪或固定收入",
     # 自动存钱：只在 Aurix 账本里占用额度，不动银行（`docs/自动存钱设计.md` §9）
     "savings_create": "设置自动存钱",
+    "savings_adjust": "调整自动存钱",
     "savings_cancel": "停用自动存钱",
 }
 
@@ -349,6 +350,10 @@ SAVINGS_CREATE_NOTICE = (
     "中途可以随时停用。"
 )
 SAVINGS_CANCEL_NOTICE = "停用后剩余占用的额度会立即释放，回到可用余额；已经攒下的钱仍在你的账户里。"
+SAVINGS_ADJUST_NOTICE = (
+    "已经攒下的钱不动，新的日程只把剩下的部分重新分摊；改完照常在预算日历上逐期占用，"
+    "不会再从账户里转走任何钱。"
+)
 
 _LONG_DIGITS = re.compile(r"\d{9,}")
 MAX_VALUE_LEN = 100

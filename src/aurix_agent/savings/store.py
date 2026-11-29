@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+import itertools
+import json
 import secrets
 import sqlite3
 import threading
@@ -46,7 +48,7 @@ CREATE TABLE IF NOT EXISTS plans (
     purpose TEXT NOT NULL, target_cents INTEGER NOT NULL, per_cents INTEGER NOT NULL,
     last_cents INTEGER NOT NULL, cadence_days INTEGER NOT NULL, count INTEGER NOT NULL,
     start_date TEXT NOT NULL, deadline TEXT NOT NULL, status TEXT NOT NULL,
-    approved_hash TEXT NOT NULL, plan_id TEXT, created_from TEXT NOT NULL,
+    approved_hash TEXT NOT NULL, payload TEXT, plan_id TEXT, created_from TEXT NOT NULL,
     created_at TEXT NOT NULL, closed_at TEXT
 );
 CREATE TABLE IF NOT EXISTS installments (
@@ -75,6 +77,10 @@ def _decimal(value: Any) -> Decimal:
         return Decimal(str(value))
     except InvalidOperation as e:
         raise planner.SavingsError("AMOUNT_INVALID", "目标金额格式不合法") from e
+
+
+def _dump(payload: Mapping[str, Any]) -> str:
+    return json.dumps(dict(payload), ensure_ascii=False, sort_keys=True, default=str)
 
 
 def payload_of(sched: planner.Schedule, account_id: str, purpose: str) -> dict[str, Any]:
@@ -109,12 +115,63 @@ def cancel_change(plan_id: str) -> dict[str, Any]:
     return {"kind": "savings_cancel", "plan_id": plan_id}
 
 
+def adjust_payload(
+    *, plan_id: str, saved: Decimal, target: Decimal, deadline: date, cadence_days: int, today: date
+) -> dict[str, Any]:
+    """调整计划的变更内容：**已经占用的期次不动**，把剩下的钱从今天起重摊到新截止日。
+
+    与创建一样，分摊结果由代码算；`saved` 也进哈希——它决定了"还剩多少要摊"，模型改不了。
+    """
+    remaining = target - saved
+    if remaining <= planner.ZERO:
+        raise planner.SavingsError(
+            "SAVINGS_ALREADY_FULL", "这笔已经攒满了，不用再调整；不想继续的话可以直接停用"
+        )
+    sched = planner.schedule(today, deadline, remaining, cadence_days)
+    return {
+        "kind": "savings_adjust",
+        "plan_id": plan_id,
+        "saved": money(saved),
+        "target_amount": money(target),
+        "deadline": sched.deadline.isoformat(),
+        "start_date": sched.start.isoformat(),
+        "cadence_days": sched.cadence_days,
+        "per_amount": money(sched.per_amount),
+        "last_amount": money(sched.last_amount),
+        "installments": sched.count,
+    }
+
+
+def adjust_change(args: Mapping[str, Any], plan: SavingsPlan, today: date) -> dict[str, Any]:
+    """计划节点 + 现有计划 → 调整内容。目标或截止日缺一项时沿用原值。"""
+    target = (
+        _decimal(args["target_amount"]) if args.get("target_amount") is not None else plan.target
+    )
+    deadline = (
+        date.fromisoformat(str(args["deadline"]))
+        if args.get("deadline") is not None
+        else plan.deadline
+    )
+    return adjust_payload(
+        plan_id=plan.id,
+        saved=plan.saved,
+        target=target,
+        deadline=deadline,
+        cadence_days=plan.cadence_days,
+        today=today,
+    )
+
+
 class SavingsStore:
     def __init__(self, clock: Clock, path: str = ":memory:") -> None:
         self._clock = clock
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         self._db.executescript(_SCHEMA)
+        # 老库补列（`payload` 是 M3 加的：调整计划后要能复核"确认过的那份日程"）
+        columns = {str(r["name"]) for r in self._db.execute("PRAGMA table_info(plans)")}
+        if "payload" not in columns:
+            self._db.execute("ALTER TABLE plans ADD COLUMN payload TEXT")
         self._lock = threading.RLock()
 
     def close(self) -> None:
@@ -140,6 +197,7 @@ class SavingsStore:
             deadline=date.fromisoformat(row["deadline"]),
             status=PlanStatus(row["status"]),
             approved_hash=row["approved_hash"],
+            approved_payload=row["payload"],
             plan_id=row["plan_id"],
             created_from=row["created_from"],
             created_at=datetime.fromisoformat(row["created_at"]),
@@ -258,7 +316,8 @@ class SavingsStore:
             self._db.execute(
                 "INSERT INTO plans (id, user_id, account_id, purpose, target_cents, per_cents,"
                 " last_cents, cadence_days, count, start_date, deadline, status, approved_hash,"
-                " plan_id, created_from, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " payload, plan_id, created_from, created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     plan_id,
                     user_id,
@@ -273,6 +332,7 @@ class SavingsStore:
                     sched.deadline.isoformat(),
                     PlanStatus.ACTIVE.value,
                     approval.payload_hash,
+                    _dump(expected),
                     approval.plan_id,
                     created_from,
                     self._clock.now().isoformat(),
@@ -317,16 +377,144 @@ class SavingsStore:
             (status.value, self._clock.now().isoformat(), plan_id),
         )
 
+    def adjust(
+        self,
+        *,
+        approval: LocalApproval,
+        plan_id: str,
+        payload: Mapping[str, Any],
+        available: Decimal,
+        today: date,
+    ) -> SavingsPlan:
+        """按用户确认过的新日程**重摊剩余金额**：已经占用的期次不动，待占的作废重排。
+
+        已占用的钱是用户早先确认过的（也可能已经真的花掉了），不能因为调整目标就退回去；
+        所以只把"目标 − 已占用"这部分按新截止日重新分摊，并从 `at_risk` 恢复成 `active`。
+        """
+        if not isinstance(approval, LocalApproval) or approval.kind != "savings_adjust":
+            raise LocalChangeError("APPROVAL_REQUIRED", "调整存钱计划必须经过用户在确认框中的同意")
+        with self._lock:
+            plan = self.get(plan_id)
+            if plan is None:
+                raise LocalChangeError("SAVINGS_NOT_FOUND", "没有这个存钱计划")
+            if plan.status in (PlanStatus.CANCELLED, PlanStatus.EXPIRED):
+                raise LocalChangeError("SAVINGS_CLOSED", "这个存钱计划已经结束了")
+            try:
+                expected = adjust_payload(
+                    plan_id=plan.id,
+                    saved=plan.saved,
+                    target=_decimal(payload["target_amount"]),
+                    deadline=date.fromisoformat(str(payload["deadline"])),
+                    cadence_days=int(payload["cadence_days"]),
+                    today=today,
+                )
+            except (KeyError, ValueError, planner.SavingsError) as e:
+                raise LocalChangeError("SAVINGS_INVALID", f"新的日程算不出来：{e}") from e
+            if dict(payload) != expected:
+                raise LocalChangeError("APPROVAL_MISMATCH", "确认内容与新的分期安排不一致")
+            approval.check("savings_adjust", expected)
+            per = _decimal(expected["per_amount"])
+            if per > available:
+                raise LocalChangeError(
+                    "AURIX_AVAILABLE_EXCEEDED",
+                    f"新日程第一期要存 {money(per)} 元，超过可用余额（已扣除预留、存钱占用与"
+                    f"未确认的扣款），差 {money(per - available)} 元；把期限拉长或目标调小",
+                )
+            remaining = _decimal(expected["target_amount"]) - plan.saved
+            sched = planner.schedule(
+                date.fromisoformat(str(expected["start_date"])),
+                date.fromisoformat(str(expected["deadline"])),
+                remaining,
+                int(expected["cadence_days"]),
+            )
+            self._db.execute(
+                "DELETE FROM installments WHERE plan_id = ? AND status = ?",
+                (plan.id, InstallmentStatus.PENDING.value),
+            )
+            base = max(
+                (i.seq for i in plan.installments if i.status is not InstallmentStatus.PENDING),
+                default=0,
+            )
+            for item in sched.items:
+                seq = base + item.seq
+                self._db.execute(
+                    "INSERT INTO installments (id, plan_id, seq, due_date, amount_cents, status)"
+                    " VALUES (?,?,?,?,?,?)",
+                    (
+                        f"{plan.id}_i{seq:03d}",
+                        plan.id,
+                        seq,
+                        item.due_date.isoformat(),
+                        _cents(item.amount),
+                        InstallmentStatus.PENDING.value,
+                    ),
+                )
+            self._db.execute(
+                "UPDATE plans SET target_cents = ?, per_cents = ?, last_cents = ?, count = ?,"
+                " deadline = ?, status = ?, approved_hash = ?, payload = ? WHERE id = ?",
+                (
+                    _cents(sched.target + plan.saved),
+                    _cents(sched.per_amount),
+                    _cents(sched.last_amount),
+                    base + sched.count,
+                    sched.deadline.isoformat(),
+                    PlanStatus.ACTIVE.value,
+                    approval.payload_hash,
+                    _dump(expected),
+                    plan.id,
+                ),
+            )
+            updated = self.get(plan.id)
+        if updated is None:  # 刚更新，不会发生
+            raise LocalChangeError("INTERNAL", "存钱计划不存在")
+        return updated
+
     # ---------------- 调度引擎用：逐期占用、顺延、完成、到期 ----------------
 
     def verify(self, plan: SavingsPlan) -> bool:
-        """参数被改过（哈希对不上）的计划一律不再推进，引擎会把它转成 `at_risk`。"""
+        """复核"用户确认过的那份变更"与账本里现在的日程是否还一致。
+
+        两道都要过：① 存下来的变更内容重新哈希后必须等于 `approved_hash`（有人改了参数就不对）；
+        ② 账本里已经占用的 + 待占的金额正好等于目标，且待占的期次按规则排开（有人改了期次也不对）。
+        调整过目标的计划（`savings_adjust`）同样是"最后一次确认的内容"，所以这里不认死 kind：
+        任何一处对不上，引擎都会把计划转成 `at_risk`，不再自动推进。
+        """
+        if plan.approved_payload is None:  # 老库没有 payload 列：只做账本自洽检查
+            return self._rows_consistent(plan)
         try:
-            sched = planner.schedule(plan.start_date, plan.deadline, plan.target, plan.cadence_days)
-        except planner.SavingsError:
+            payload = json.loads(plan.approved_payload)
+        except ValueError:
             return False
-        expected = payload_of(sched, plan.account_id, plan.purpose)
-        return change_hash("savings_create", expected) == plan.approved_hash
+        if not isinstance(payload, dict):
+            return False
+        kind = str(payload.get("kind", ""))
+        if kind not in ("savings_create", "savings_adjust"):
+            return False
+        # `change_hash` 自己会把 kind 拼进规范化 JSON：payload 里也带着 kind，键值相同不冲突
+        if change_hash(kind, payload) != plan.approved_hash:
+            return False
+        return self._rows_consistent(plan)
+
+    @staticmethod
+    def _rows_consistent(plan: SavingsPlan) -> bool:
+        """账本自洽：已占用 + 待占 = 目标，待占期次金额与间隔符合规则。"""
+        pending = [i for i in plan.installments if i.status is InstallmentStatus.PENDING]
+        if not pending:
+            # 攒满 / 全部 missed / 已停用：不再按日程推进，没什么可核的
+            return plan.saved <= plan.target
+        if any(i.status is InstallmentStatus.MISSED for i in plan.installments):
+            return True  # at_risk：等用户决定，引擎本来就不推进
+        if sum((i.amount for i in pending), ZERO) + plan.saved != plan.target:
+            return False
+        if len({i.due_date for i in pending}) != len(pending):
+            return False
+        amounts = [i.amount for i in pending]
+        if len(set(amounts[:-1])) > 1 or any(a > planner.MAX_PER_INSTALLMENT for a in amounts):
+            return False
+        gaps = {(b.due_date - a.due_date).days for a, b in itertools.pairwise(pending)}
+        if gaps and gaps != {plan.cadence_days}:
+            return False
+        return plan.start_date <= pending[0].due_date < plan.deadline
 
     def due_installments(self, plan_id: str, today: date) -> list[Installment]:
         with self._lock:

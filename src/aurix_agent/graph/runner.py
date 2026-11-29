@@ -80,7 +80,13 @@ from aurix_agent.policy import (
     tool_meta,
 )
 from aurix_agent.reserve import LedgerApproval, LedgerError, change_hash, create_payload
-from aurix_agent.savings import SavingsError, cancel_change, savings_change
+from aurix_agent.savings import (
+    SavingsError,
+    adjust_change,
+    cancel_change,
+    savings_change,
+)
+from aurix_agent.savings.model import SavingsPlan
 from aurix_agent.triggers import trigger_change
 from aurix_agent.triggers.store import calendar_reminder_source, money, schedule_text
 
@@ -878,11 +884,16 @@ class PlanExecutor:
             payload: Any = confirm_payload(node.tool, local_payload)
         elif node.tool in SAVINGS_WRITE_TOOLS:
             try:
-                savings_payload = (
-                    savings_change(dict(args), self.state.clock.now().date())
-                    if node.tool == "savings_create"
-                    else cancel_change(str(args["plan_id"]))
-                )
+                if node.tool == "savings_create":
+                    savings_payload = savings_change(dict(args), self.state.clock.now().date())
+                elif node.tool == "savings_adjust":
+                    plan = self._savings_plan(args.get("plan_id"))
+                    if plan is None:
+                        self._fail(nr, "SAVINGS_NOT_FOUND", "没有这个存钱计划")
+                        return
+                    savings_payload = adjust_change(dict(args), plan, self.state.clock.now().date())
+                else:
+                    savings_payload = cancel_change(str(args["plan_id"]))
             except (KeyError, ValueError):
                 self._fail(nr, "SAVINGS_INVALID", "存钱计划参数不完整")
                 return
@@ -1154,6 +1165,24 @@ class PlanExecutor:
                     available=st.ledger.aurix_available(account, bank, occupied),
                     created_from=f"{run.plan_id}/turn={run.turn}",
                 )
+            elif node.tool == "savings_adjust":
+                current = self._savings_plan(change.get("plan_id"))
+                if current is None:  # 刚查过一次，不会发生
+                    self._fail(nr, "SAVINGS_NOT_FOUND", "没有这个存钱计划")
+                    return
+                account = current.account_id
+                bank = st.balances.get(account)
+                if bank is None:
+                    self._fail(nr, "BALANCE_UNKNOWN", "需要先查询付款账户的余额（get_balance）")
+                    return
+                occupied = st.savings.occupied_total(account, st.clock.now().date())
+                plan = st.savings.adjust(
+                    approval=approval,
+                    plan_id=current.id,
+                    payload=change,
+                    available=st.ledger.aurix_available(account, bank, occupied),
+                    today=st.clock.now().date(),
+                )
             else:
                 plan = st.savings.cancel(approval=approval, plan_id=str(change["plan_id"]))
         except LocalChangeError as e:
@@ -1191,10 +1220,16 @@ class PlanExecutor:
             out["note"] = str(args.get("name") or "")
         elif tool == "savings_create":
             # 存钱计划：结果句里不写"扣款 / 转走"，钱一直在账户里（只占账本额度）
-            sched = self._savings_schedule(args)
+            sched = self._savings_schedule("savings_create", args)
             out["note"] = str(args.get("purpose") or "")
             out["amount"] = money(Decimal(str(args.get("target_amount"))))
             if sched is not None:
+                out["saving_plan"] = _saving_plan_text(sched)
+        elif tool == "savings_adjust":
+            sched = self._savings_schedule("savings_adjust", args)
+            out["note"] = str(self._savings_purpose(args.get("plan_id")) or "")
+            if sched is not None:
+                out["amount"] = str(sched.get("target_amount") or "")
                 out["saving_plan"] = _saving_plan_text(sched)
         elif tool == "savings_cancel":
             out["note"] = str(self._savings_purpose(args.get("plan_id")) or "")
@@ -1242,8 +1277,24 @@ class PlanExecutor:
                 params["saving_account"] = f"****{tail}"
             params["saving_target"] = money(Decimal(str(args.get("target_amount"))))
             params["saving_deadline"] = str(args.get("deadline") or "")
-            sched = self._savings_schedule(args)
+            sched = self._savings_schedule("savings_create", args)
             if sched is not None:
+                params["saving_plan"] = _saving_plan_text(sched)
+        elif tool == "savings_adjust":
+            plan = self._savings_plan(args.get("plan_id"))
+            params["saving_purpose"] = _clip(str((plan.purpose if plan is not None else "") or ""))
+            masked = (
+                self.state.accounts.get(plan.account_id, {}).get("account_no_masked")
+                if plan is not None
+                else None
+            )
+            tail = _tail(masked)
+            if tail:
+                params["saving_account"] = f"****{tail}"
+            sched = self._savings_schedule("savings_adjust", args)
+            if sched is not None:
+                params["saving_target"] = str(sched.get("target_amount") or "")
+                params["saving_deadline"] = str(sched.get("deadline") or "")
                 params["saving_plan"] = _saving_plan_text(sched)
         elif tool == "savings_cancel":
             purpose = self._savings_purpose(args.get("plan_id"))
@@ -1254,17 +1305,26 @@ class PlanExecutor:
             params["note"] = _clip(what or str(args.get("trigger_id")))
         return {k: v for k, v in params.items() if v}
 
-    def _savings_schedule(self, args: Mapping[str, Any]) -> dict[str, Any] | None:
+    def _savings_schedule(self, tool: str, args: Mapping[str, Any]) -> dict[str, Any] | None:
         """按同一套分摊算法复算一遍（只用于确认框与结果句里的说法，不写库）。"""
+        today = self.state.clock.now().date()
         try:
-            return savings_change(dict(args), self.state.clock.now().date())
+            if tool == "savings_create":
+                return savings_change(dict(args), today)
+            if tool == "savings_adjust":
+                plan = self._savings_plan(args.get("plan_id"))
+                return None if plan is None else adjust_change(dict(args), plan, today)
         except (KeyError, ValueError, SavingsError):
             return None
+        return None
 
-    def _savings_purpose(self, plan_id: object) -> str | None:
+    def _savings_plan(self, plan_id: object) -> SavingsPlan | None:
         if not isinstance(plan_id, str) or self.state.savings is None:
             return None
-        plan = self.state.savings.get(plan_id)
+        return self.state.savings.get(plan_id)
+
+    def _savings_purpose(self, plan_id: object) -> str | None:
+        plan = self._savings_plan(plan_id)
         return plan.purpose if plan is not None else None
 
     async def _ledger_write(
