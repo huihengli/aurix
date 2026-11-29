@@ -1,6 +1,6 @@
 [project]
 name = "aurix"
-version = "2.12.11"
+version = "2.17.13"
 description = "Aurix 个人 Banking Agent（运行时与确认执行器），对接澜台模拟银行"
 requires-python = ">=3.11"
 dependencies = [
