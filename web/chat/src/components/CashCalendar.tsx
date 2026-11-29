@@ -139,15 +139,21 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
     return "border-line/60 bg-surface";
   }
   function daySummary(row: {
-    net: number; scheduledOut: number; releasedAmount: number; incomeTotal: number; savingsToday: number;
+    net: number; scheduledOut: number; releasedAmount: number; incomeTotal: number;
+    savingsToday: number; savingsHeld: number; savingsPlansActive: string[];
   }) {
     const parts: string[] = [];
     if (row.net < 0) parts.push(`当天净流出 ${money(-row.net)}`);
     else if (row.net > 0) parts.push(`当天净流入 ${money(row.net)}`);
     // 收支正好相抵（含"工资到账正好抵掉房租"）：格子里显示 ±¥0，读屏时说清当天确实有变动
     else if (row.scheduledOut > 0 || row.releasedAmount > 0 || row.incomeTotal > 0) parts.push("当天净变动 ¥0");
-    // 自动存钱不进净额（不是花掉），但要让读屏知道这天有一期开始占用
-    if (row.savingsToday > 0) parts.push(`当天自动存钱 ${money(row.savingsToday)}，只是占用不含花掉`);
+    // 自动存钱不进净额（不是花掉），但要让读屏知道这天有没有存钱计划在占着
+    if (row.savingsToday > 0) {
+      const who = row.savingsPlansActive.join("、");
+      parts.push(`当天自动存钱 ${money(row.savingsToday)}${who ? `（${who}）` : ""}，只是占用不含花掉`);
+    } else if (row.savingsHeld > 0) {
+      parts.push(`自动存钱占用中 ${money(row.savingsHeld)}`);
+    }
     return parts.length > 0 ? `，${parts.join("，")}` : "";
   }
 
@@ -271,9 +277,14 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
                     <span className="text-xs font-medium tabular-nums text-ink-2">±{money(0)}</span>}
                   {row && row.net === 0 && !row.scheduledOut && !row.releasedAmount && !row.incomeTotal && !row.savingsToday &&
                     <span aria-hidden="true" className="text-xs text-ink-3">—</span>}
-                  {/* 自动存钱不进净额（不是花掉），单独挂一个「存」标记；金额在右侧详情里 */}
+                  {/* 自动存钱不进净额（不是花掉）：当天新存一期标出金额，仍在占用期只挂一个小点 */}
                   {row && row.savingsToday > 0 &&
-                    <span className="rounded-chip bg-brand-soft px-1.5 text-[10.5px] font-medium text-brand-ink">存</span>}
+                    <span className="rounded-chip bg-brand-soft px-1.5 text-[10.5px] font-medium text-brand-ink">
+                      存 {money(row.savingsToday)}
+                    </span>}
+                  {row && row.savingsToday === 0 && row.savingsHeld > 0 &&
+                    <span className="rounded-chip bg-brand-soft/60 px-1.5 text-[10.5px] font-medium text-brand-ink/80"
+                      title={`自动存钱占用中：${money(row.savingsHeld)}`}>存</span>}
                 </button>;
               })}
             </div>
@@ -341,7 +352,9 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
                     {plan.cadenceDays === 1 ? "每天" : `每 ${plan.cadenceDays} 天`} {plan.perAmount} 元
                     {todayAmount > 0
                       ? ` · 当天这一期 ${money(todayAmount)}（占用，不是花掉）`
-                      : ` · 下一期 ${plan.nextDate ? dayLabel(plan.nextDate) : "已存满"}`}
+                      : current.savingsPlansActive.includes(plan.purpose)
+                        ? " · 占用中（当天不再新存）"
+                        : ` · 下一期 ${plan.nextDate ? dayLabel(plan.nextDate) : "已存满"}`}
                     {` · ${dayLabel(plan.deadline)} 截止释放`}
                   </p>
                 </div>;

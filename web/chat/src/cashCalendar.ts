@@ -93,6 +93,8 @@ export function forecast(data: CashCalendarData, account: string) {
     const savingToday = saving.filter((item) => item.date === date);
     const savingsHeld = saving.reduce((total, item) => total + cents(item.amount), 0);
     const savingsToday = savingToday.reduce((total, item) => total + cents(item.amount), 0);
+    // 当天在占用期的计划名（详情里列出来）；占用期不等于"当天新存"，格子上的标记要分得开
+    const savingsPlansActive = [...new Set(saving.map((item) => plans.get(item.planId)?.purpose ?? "存钱计划"))];
     // 预计收入只算本账户的：它只用于"预计入账"的展示口径，绝不参与下面 balance / spendable
     const incomeTotal = incomes.reduce((total, income) => total + cents(income.amount), 0);
     const beforeBills = balance;
@@ -101,8 +103,8 @@ export function forecast(data: CashCalendarData, account: string) {
       date, bills: [...bills, ...unmappedBills], outgoing, scheduledOut, reservations, released, releasedAmount,
       incomes: [...incomes, ...unmappedIncomes], incomeTotal,
       reserved, pending, beforeBills, balance,
-      // 存钱计划：当天开始的期次（界面上挂「存」）与此前各期累计的占用
-      savingToday, savingsToday, savingsHeld,
+      // 存钱计划：当天开始的期次（界面上标出金额）与此前各期累计的占用
+      savingToday, savingsToday, savingsHeld, savingsPlansActive,
       // 安全口径：可支配不含预计收入（没到账的钱不能当成能花的），也不含已 prepare、等确认的扣款
       spendable: balance - reserved - savingsHeld - pending,
       // 展示口径：含预计收入，界面上必须与上面分开标注
@@ -115,7 +117,6 @@ export function forecast(data: CashCalendarData, account: string) {
     };
   });
 }
-
 export function demoCalendar(): CashCalendarData {
   const today = "2026-11-29";
   // 自动存钱示例：20 天攒 600 元、每天 30 元，钱一直留在账户里，只占可支配
