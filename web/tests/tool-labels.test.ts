@@ -16,11 +16,21 @@ const LOCAL_TOOLS = [
   "aa_track",
   "trigger_list",
   "trigger_cancel",
+  "savings_list",
+  "savings_create",
+  "savings_adjust",
+  "savings_cancel",
 ];
 
 describe("工具显示名", () => {
   it("每月固定收入有自己的名字，不在卡片上暴露 income_create", () => {
     expect(toolLabel("income_create")).toBe("创建收入");
+  });
+
+  it("自动存钱的三个写工具各有名字，结果卡上不出现 savings_create", () => {
+    expect(toolLabel("savings_create")).toBe("创建存钱计划");
+    expect(toolLabel("savings_adjust")).toBe("调整存钱计划");
+    expect(toolLabel("savings_cancel")).toBe("停用存钱计划");
   });
 
   it("本地工具都有中文显示名，不会原样露出工具名", () => {
@@ -31,5 +41,6 @@ describe("工具显示名", () => {
     expect(toolLabel("prepare_transfer")).toBe("转账");
     expect(toolLabel("some_future_tool")).toBe("some_future_tool");
     expect(toolLabel("income_anything_new")).toBe("固定收入"); // 前缀兜底
+    expect(toolLabel("savings_anything_new")).toBe("存钱计划"); // 前缀兜底
   });
 });

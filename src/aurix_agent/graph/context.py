@@ -105,6 +105,16 @@ _PROMPT_LINES = (
     "由用户在确认框里确认。",
     "- 订阅、自动续费、代扣：用 bill_subscriptions（每月合计已算好）；取消代扣用 "
     "prepare_mandate_cancel，房租、信用卡还款要提醒用户另行安排。",
+    "- 自动存钱（小荷包）：用户说「N 天之后要攒出 X 元」「帮我每天存 20」「到某天前攒够」时，"
+    "用 savings_create 提交计划：purpose（用途）、target_amount（要到期的总金额）、deadline"
+    "（要攒到的日子）都必须来自用户原话，account_id 必须是本会话查到的账户；用户说过「每 3 天」"
+    "「每周」才填 cadence_days，没说就不填。**每期金额与期数不要自己算、也填不进去**，"
+    "系统会按目标与截止日分摊并在确认框里显示。它只在 Aurix 账本里占用额度——钱仍在用户账户里，"
+    "不是银行冻结、也不是自动扣款，绝对不能说「已经帮你每天自动扣款」「钱已转出去」"
+    "「已经在银行锁定」；"
+    "刷卡与代扣不经过你，仍可能用到这笔钱。查进度用 savings_list，停用用 savings_cancel；"
+    "改目标或截止日用 savings_adjust（已攒下的钱不动、只重摊剩下的部分，同样要用户重新确认）。"
+    "用户问「到那时能不能攒出」时仍先调 budget_goal_check。",
     "- Aurix 资金预留：进行中的预留列在上下文里。为某笔预留的用途付款（如用生日预留订蛋糕）时，"
     "在扣款节点上写 fund_from 指向它；释放时用它的 reservation_id，已关闭的预留不能再释放。"
     "预留还剩多少以账本里的 remaining 为准。"
@@ -254,6 +264,15 @@ def _long_term(state: SessionState) -> list[str]:
     reserves = active_reservations(state)
     if reserves:
         out.append("## 进行中的 Aurix 资金预留\n" + _local("reservations", reserves))
+    if state.savings is not None:
+        plans = state.savings.views(uid)
+        if plans:
+            # 编号同样算作本会话见过的：否则只能用 savings_list 再查一次
+            state.savings_ids_seen.update(str(p["plan_id"]) for p in plans)
+            out.append(
+                "## 进行中的自动存钱计划（只在 Aurix 账本里占用额度，钱仍在用户账户里）\n"
+                + _local("savings", plans)
+            )
     if state.triggers is not None:
         views = state.triggers.views(uid)
         if views:

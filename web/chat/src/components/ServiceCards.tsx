@@ -17,6 +17,7 @@ import type { ServiceCard } from "../api";
 
 type Balance = Extract<ServiceCard, { type: "balance" }>;
 type Bill = Extract<ServiceCard, { type: "bill" }>;
+type Savings = Extract<ServiceCard, { type: "savings" }>;
 
 const CARD = `mt-3 max-w-[520px] ${FRAME}`;
 /** 品类默认显示几个，其余折叠 */
@@ -247,9 +248,55 @@ function BillDeck({ bills }: { bills: Bill[] }) {
   );
 }
 
+/** 存钱计划卡：不进表格、不给动作，只把账本里的进度摆出来；钱一直在账户里（docs/自动存钱设计.md §7） */
+const SAVINGS_NOTE = "存钱计划只占 Aurix 账本里的额度，钱仍在你账户里，不是银行冻结；到截止日释放。";
+const SAVINGS_STATUS: Record<string, string> = {
+  active: "攒钱中",
+  at_risk: "已暂停，等你决定",
+  completed: "已攒满，等到期释放",
+};
+
+function SavingsCard({ c }: { c: Savings }) {
+  const target = cents(c.target);
+  const saved = cents(c.saved);
+  const ratio = target > 0 ? Math.max(0, Math.min(1, saved / target)) : 0;
+  const title = c.purpose ?? "存钱计划";
+  return (
+    <section aria-label={`存钱计划 · ${title}`} className={CARD}>
+      <div className="flex items-baseline gap-2">
+        <span className="text-[14px] font-semibold text-ink">{title}</span>
+        {c.status && <span className="text-[12px] text-ink-3">{SAVINGS_STATUS[c.status] ?? ""}</span>}
+      </div>
+      {accountLabel(c) && <div className="mt-0.5 text-[12.5px] text-ink-2">{accountLabel(c)}</div>}
+      <div className="mt-3 flex items-baseline gap-1.5">
+        <span className="text-[24px] leading-tight font-semibold tracking-[-0.02em] tabular-nums">
+          ¥{money(c.saved)}
+        </span>
+        <span className="text-[13px] text-ink-3">/ {money(c.target)} 元</span>
+      </div>
+      <div className="mt-2 flex items-center gap-2" title={`已攒 ${money(c.saved)} 元，目标 ${money(c.target)} 元`}>
+        <span className="h-2 min-w-0 flex-1 rounded-full bg-sunken" aria-hidden="true">
+          <span className="block h-2 rounded-full bg-brand" style={{ width: `${Math.round(ratio * 100)}%` }} />
+        </span>
+        <span className="shrink-0 text-[12px] tabular-nums text-ink-3">{Math.round(ratio * 100)}%</span>
+      </div>
+      <dl className="m-0 mt-4 space-y-2 border-t border-line pt-4">
+        {c.per_amount && (
+          <KeyValueRow k="每期">{`${c.cadence_days === 1 ? "每天" : c.cadence_days ? `每 ${c.cadence_days} 天` : "每期"} ${money(c.per_amount)} 元`}</KeyValueRow>
+        )}
+        {c.installments && <KeyValueRow k="共几期">{`${c.installments} 期`}</KeyValueRow>}
+        {c.next_date && <KeyValueRow k="下一期">{c.next_date}</KeyValueRow>}
+        {c.deadline && <KeyValueRow k="截止日">{`${c.deadline} 释放`}</KeyValueRow>}
+      </dl>
+      <div className="mt-3 text-[12px] leading-relaxed text-ink-3">{SAVINGS_NOTE}</div>
+    </section>
+  );
+}
+
 export function ServiceCards({ cards }: { cards: ServiceCard[] }) {
   const balances = cards.filter((c): c is Balance => c.type === "balance");
   const bills = cards.filter((c): c is Bill => c.type === "bill");
+  const savings = cards.filter((c): c is Savings => c.type === "savings");
   return (
     <>
       {balances.length === 1 && <BalanceCard c={balances[0]!} />}
@@ -263,6 +310,7 @@ export function ServiceCards({ cards }: { cards: ServiceCard[] }) {
           <div className="mt-2 text-[12px] leading-relaxed text-ink-3">{BALANCE_NOTE}</div>
         </div>
       )}
+      {savings.map((c, i) => <SavingsCard key={i} c={c} />)}
       {bills.length === 1 && <BillCard c={bills[0]!} />}
       {bills.length > 1 && <BillDeck bills={bills} />}
     </>

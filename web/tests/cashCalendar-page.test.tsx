@@ -32,7 +32,9 @@ it("在独立预算日历上核对缺口、切换月份并核对本地预留", (
 
   fireEvent.click(screen.getByRole("button", { name: "上个月" }));
   expect(screen.getByRole("heading", { name: "2026 年 11 月" })).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: /12 月 3 日预计差.*420/ }));
+  // 示例数据里有每期 30 元的自动存钱：到 12-03 已占 5 期（11-29～12-03）共 150 元，
+  // 所以那天可支配缺口是 420 + 150 = 570 元
+  fireEvent.click(screen.getByRole("button", { name: /12 月 3 日预计差 ¥570/ }));
   expect(screen.getByRole("heading", { name: "2026 年 12 月" })).toBeTruthy();
   expect(within(screen.getByLabelText("资金去留")).getByText("信用卡还款")).toBeTruthy();
 
@@ -47,7 +49,11 @@ it("在独立预算日历上核对缺口、切换月份并核对本地预留", (
   expect(within(payment).getByText("−¥1,060")).toBeTruthy();
   expect(within(payment).queryByText("−¥1,260")).toBeNull();
   expect(within(payment).queryByText("+¥200")).toBeNull();
-  expect(within(payment).getAllByText(/¥/)).toHaveLength(1);
+  // 另一个数字是自动存钱的「存」标记（示例数据里有每天 30 元的计划），不是账单金额重复
+  expect(within(payment).getAllByText(/¥/).map((node) => node.textContent)).toEqual([
+    "−¥1,060",
+    "存 ¥30",
+  ]);
   const rent = screen.getByRole("button", { name: /12 月 1 日，当天净流出/ });
   expect(within(rent).getByText("−¥3,800")).toBeTruthy();
   expect(within(rent).queryByText("¥3,800")).toBeNull();
@@ -191,6 +197,87 @@ it("固定收入的日期格与转出同口径（净额带颜色），管理入�
   // Esc 关闭弹窗，不改任何数据
   fireEvent.keyDown(dialog, { key: "Escape" });
   await waitFor(() => expect(screen.queryByRole("dialog", { name: "固定收入管理" })).toBeNull());
+  expect(send).toHaveBeenCalledTimes(2);
+});
+
+it("自动存钱：日期格标出存钱计划、右侧单列占用，管理入口是弹窗且只拼话术", async () => {
+  const live = {
+    today: "2026-12-01",
+    accounts: [{ id: "acc_1", name: "活期账户 ****1001", available: "5000" }],
+    bills: [],
+    reservations: [],
+    // 每 3 天一期：12-01 已占、12-04 与 12-07 待占，12-10 截止释放
+    savingsPlans: [
+      {
+        id: "svp_1", account: "acc_1", purpose: "买手机", target: "600", saved: "200",
+        perAmount: "200", cadenceDays: 3, installments: 3, nextDate: "2026-12-04",
+        deadline: "2026-12-10", status: "active", progress: 0.3333,
+      },
+    ],
+    savings: [
+      { planId: "svp_1", account: "acc_1", date: "2026-12-01", amount: "200", status: "held" },
+      { planId: "svp_1", account: "acc_1", date: "2026-12-04", amount: "200", status: "pending" },
+      { planId: "svp_1", account: "acc_1", date: "2026-12-07", amount: "200", status: "pending" },
+    ],
+  };
+  const send = vi.fn(async () => {});
+  vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => live })));
+  useChat.setState({ status: statusOf(), send });
+  const onBack = vi.fn();
+  render(<CashCalendar onBack={onBack} />);
+  await screen.findByLabelText("30 天预算日历");
+
+  // 12-04：当天有一期开始占用 → 格子标出「存 ¥200」，不重复显示账单金额（当天没有净额）
+  const saving = screen.getByRole("button", { name: /12 月 4 日，当天自动存钱 ¥200（买手机），只是占用不含花掉/ });
+  expect(within(saving).getAllByText(/¥/).map((node) => node.textContent)).toEqual(["存 ¥200"]);
+
+  // 12-02：在占用期里但当天不新存 → 只挂一个「存」小标记，读屏说清占用中
+  const occupying = screen.getByRole("button", { name: /12 月 2 日，自动存钱占用中 ¥200/ });
+  expect(within(occupying).getByText("存")).toBeTruthy();
+  expect(within(occupying).queryByText(/¥/)).toBeNull();
+
+  // 截止日之后：计划释放，格子上不再有标记
+  expect(screen.getByRole("button", { name: "12 月 10 日" })).toBeTruthy();
+
+  fireEvent.click(occupying);
+  const details = within(screen.getByLabelText("资金去留"));
+  // 占用单独一行，且写明"不是预留"（与资金预留分开报）
+  expect(details.getByText("自动存钱占用（不是预留）")).toBeTruthy();
+  expect(details.getByText("¥200")).toBeTruthy(); // 只有 12-01 那一期在占
+  expect(details.getByText("自动存钱")).toBeTruthy();
+  expect(details.getByText("200 / 600 元")).toBeTruthy();
+  expect(details.getByText(/每 3 天 200 元 · 占用中（当天不再新存） · 12 月 10 日 截止释放/)).toBeTruthy();
+  // 可支配 = 余额 − 存钱占用（没有预留、没有未确认扣款）
+  expect(details.getByText("预计日末可支配")).toBeTruthy();
+  expect(details.getByText("¥4,800")).toBeTruthy();
+
+  // 管理入口：弹窗里列出计划、可以停用；新增只是拼一句用户话术，写库仍走确认框
+  fireEvent.click(screen.getByRole("button", { name: /自动存钱 · 1 个/ }));
+  const dialog = screen.getByRole("dialog", { name: "自动存钱管理" });
+  const panel = within(dialog);
+  const stop = panel.getByRole("button", { name: "停用「买手机」" });
+  expect(stop.className).toContain("bg-red-soft");
+  expect(panel.getByText(/每 3 天 200 元/)).toBeTruthy();
+  expect(panel.getByText("攒钱中")).toBeTruthy();
+
+  fireEvent.click(panel.getByRole("button", { name: "添加" }));
+  expect((await panel.findByRole("alert")).textContent).toContain("先填这笔钱打算用来干什么");
+  fireEvent.change(panel.getByLabelText("这笔钱的用途"), { target: { value: "买手机" } });
+  fireEvent.change(panel.getByLabelText("目标金额（元）"), { target: { value: "600" } });
+  fireEvent.change(panel.getByLabelText("要攒到哪天"), { target: { value: "2026-12-20" } });
+  fireEvent.change(panel.getByLabelText("多久存一次"), { target: { value: "3" } });
+  fireEvent.click(panel.getByRole("button", { name: "添加" }));
+  // 话术里必须带用户原话的目标金额、截止日、用途与"每 3 天"：参数来源校验才过得去
+  expect(send).toHaveBeenCalledWith(
+    "到 2026-12-20 之前我要攒出 600 元买手机，每 3 天存一次，从活期账户出",
+  );
+  expect(onBack).toHaveBeenCalled();
+
+  fireEvent.click(panel.getByRole("button", { name: "停用「买手机」" }));
+  expect(send).toHaveBeenCalledWith("停用「买手机」这个自动存钱计划（编号 svp_1）");
+
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "自动存钱管理" })).toBeNull());
   expect(send).toHaveBeenCalledTimes(2);
 });
 

@@ -39,6 +39,9 @@ TOOL_LABELS: Mapping[str, str] = {
     "income_create": "设置每月固定收入",
     "aa_track": "跟踪 AA 收款",
     "trigger_cancel": "取消提醒 / 跟踪 / 固定收入",
+    "savings_create": "设置自动存钱",
+    "savings_adjust": "调整自动存钱",
+    "savings_cancel": "停用自动存钱",
 }
 
 # 直接生效的操作 changed=true 时的说法
@@ -59,6 +62,10 @@ _DONE_DIRECT: Mapping[str, str] = {
     "income_create": "已记入预算日历（只作预计收入，不改变可用余额与预留）",
     "aa_track": "已开始跟踪（收到款会提醒你）",
     "trigger_cancel": "已取消",
+    # 自动存钱只占 Aurix 账本额度、不动银行：不能说"已扣款 / 已转走"（防幻觉，§4.6）
+    "savings_create": "已设置（只在 Aurix 里占用额度，钱仍在你的账户里，到截止日释放）",
+    "savings_adjust": "已调整（已攒下的钱不动，剩下的按新日程继续存）",
+    "savings_cancel": "已停用（剩余占用的额度已释放回可用余额）",
 }
 
 # 执行器 / 运行时的安全结论：一律自动取消，未执行
@@ -191,6 +198,8 @@ def describe(tool: str, display: Mapping[str, str]) -> str:
         parts.append(f"「{display['memory']}」")
     if display.get("schedule"):
         parts.append(f"（{display['schedule']}）")
+    if display.get("saving_plan"):
+        parts.append(f"（{display['saving_plan']}）")
     if display.get("note"):
         parts.append(f"「{display['note']}」")
     return " ".join(parts)

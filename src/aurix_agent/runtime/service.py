@@ -42,6 +42,7 @@ from aurix_agent.policy.user_guard import UserGuardStore
 from aurix_agent.refs import RefVault, new_key
 from aurix_agent.reserve import ReservationLedger
 from aurix_agent.runtime.credentials import AgentCredential, CredentialStore
+from aurix_agent.savings import SavingsStore
 from aurix_agent.screen import Screener
 from aurix_agent.triggers import Notice, TriggerStore
 from aurix_agent.triggers.engine import TriggerEngine
@@ -108,6 +109,8 @@ class AgentRuntime:
         self.guard = UserGuardStore(root / "guard.sqlite3", clock)
         self.memory = MemoryStore(clock, str(root / "memory.sqlite3"))
         self.triggers = TriggerStore(clock, str(root / "triggers.sqlite3"))
+        # 自动存钱计划：本地账本，跨会话持久化（`docs/自动存钱设计.md` §4）
+        self.savings = SavingsStore(clock, str(root / "savings.sqlite3"))
         self.outbox: list[dict[str, Any]] = []  # 用户级主动消息（提醒、异常、缺口）
         self._engine: TriggerEngine | None = None
         self.confirm = ConfirmClient(
@@ -134,6 +137,7 @@ class AgentRuntime:
         self.inflight.close()
         self.memory.close()
         self.triggers.close()
+        self.savings.close()
         self.store.close()
         self.history.close()
         self.guard.close()
@@ -260,6 +264,7 @@ class AgentRuntime:
             grant_id=self._current_grant,
             memory=self.memory,
             triggers=self.triggers,
+            savings=self.savings,
             on_auth_invalid=self.on_auth_invalid,
             inflight=self.inflight,
         )
@@ -312,6 +317,7 @@ class AgentRuntime:
                 audit=self.audit,
                 deliver=self._deliver,
                 clock_sync=sync.ensure_fresh if sync is not None else None,
+                savings=self.savings,
             )
         self._engine.bank.set_token(cred.agent_token)
         return self._engine

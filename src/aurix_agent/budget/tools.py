@@ -23,6 +23,8 @@ from typing import Any
 
 from aurix_agent.budget.projection import (
     MAX_HORIZON_DAYS,
+    ZERO,
+    Day,
     Flow,
     Goal,
     Snapshot,
@@ -34,6 +36,7 @@ from aurix_agent.llm import ToolSpec
 from aurix_agent.plan.local_rules import day_mentioned, month_day_mentioned
 from aurix_agent.provenance.amounts import AmountProvenanceError, AmountSources
 from aurix_agent.reserve import ReservationLedger
+from aurix_agent.savings import SavingsStore
 from aurix_agent.triggers.store import TriggerStore
 
 BUDGET_TOOLS = ("budget_goal_check",)
@@ -56,12 +59,14 @@ BUDGET_SPECS: Mapping[str, ToolSpec] = {
         name="budget_goal_check",
         description=(
             "[只读] 攒钱测算：按预算日历里的预计收支（银行代扣、Aurix 定时转账提醒、资金预留、"
-            "每月固定收入）逐日推算到目标日，回答这笔钱到时能不能攒出。"
+            "每月固定收入、自动存钱的逐期占用）逐日推算到目标日，回答这笔钱到时能不能攒出。"
             "给了金额与日期 → 那天够不够；只给金额 → 最早哪天够；只给日期 → 那天最多能拿出多少。"
             "verdict 是系统算好的结论（ok / ok_with_income / short），照它回答、不要自己加减："
             "ok_with_income 表示只有预计入账（未到账）按时到账才够，必须说明这一点；short 要说清"
-            "差多少、那天最多能拿出多少（max_affordable）。这是按当前安排的推算，"
-            "不能保证一定攒到。"
+            "差多少、那天最多能拿出多少（max_affordable）。三个占用数要分开说："
+            "reserved_now 是你的资金预留，savings_held_now 是自动存钱正在占着的额度，"
+            "savings_today 是今天新存的一期——后两者不是花掉的钱、也不是预留，到期会释放。"
+            "这是按当前安排的推算，不能保证一定攒到。"
         ),
         input_schema={
             "type": "object",
@@ -99,6 +104,7 @@ async def run_budget_tool(
     ledger: ReservationLedger,
     texts: Sequence[str],
     amounts: AmountSources,
+    savings: SavingsStore | None = None,
 ) -> dict[str, Any]:
     """算完一次攒钱测算。参数不合法时抛 `BudgetToolError`（由网关转成 `tool_error`）。"""
     if name not in BUDGET_TOOLS:
@@ -118,7 +124,12 @@ async def run_budget_tool(
         raise BudgetToolError("ARG_MISSING", "需要目标金额或目标日期中的至少一个")
 
     snapshot = await load_snapshot(
-        read, today=today, user_id=user_id, triggers=triggers, ledger=ledger
+        read,
+        today=today,
+        user_id=user_id,
+        triggers=triggers,
+        ledger=ledger,
+        savings=savings,
     )
     if account not in snapshot.accounts:
         raise BudgetToolError(
@@ -168,6 +179,9 @@ def _view(snapshot: Snapshot, goal: Goal, account: str) -> dict[str, Any]:
     bills = [flow for day in goal.days for flow in day.outflows]
     incomes = [flow for day in goal.days for flow in day.inflows]
     unmapped = [flow for day in goal.days for flow in day.unmapped_outflows]
+    # 自动存钱：窗口内新占用的期次合计（自己的钱挪进信封，不是花掉，所以不在 bills 里）
+    savings_days = [day for day in goal.days if day.savings > ZERO]
+    savings_total = sum((day.savings for day in savings_days), Decimal("0.00"))
     data: dict[str, Any] = {
         "account_id": account,
         "account": snapshot.account_labels.get(account, account),
@@ -190,7 +204,13 @@ def _view(snapshot: Snapshot, goal: Goal, account: str) -> dict[str, Any]:
         "checked_days": len(goal.days),
         "horizon_days": (goal.target - goal.today).days,
         "balance_today": money(snapshot.accounts[account]),
+        # 三个数分开给，别让回复把"存钱占用"说成"预留"（`docs/自动存钱设计.md` §3.4）：
+        # 今天仍占着的资金预留 / 今天仍占着的自动存钱 / 今天新开始占用的存钱
         "reserved_now": money(first.reserved),
+        "savings_held_now": money(first.savings_held),
+        "savings_today": money(first.savings),
+        "savings_in_window": money(savings_total),
+        "savings_days": len(savings_days),
         "pending_debits": money(first.pending),
         "total_out": money(sum((day.outgoing for day in goal.days), Decimal("0.00"))),
         "total_in": money(sum((day.income for day in goal.days), Decimal("0.00"))),
@@ -200,7 +220,15 @@ def _view(snapshot: Snapshot, goal: Goal, account: str) -> dict[str, Any]:
         "bills": [_flow(f) for f in bills[:MAX_ITEMS]],
         "incomes": [_flow(f) for f in incomes[:MAX_ITEMS]],
         "bills_total": len(bills),
-        "notes": _notes(goal, bills, incomes, unmapped),
+        "notes": _notes(
+            goal,
+            bills,
+            incomes,
+            unmapped,
+            savings_days,
+            savings_total,
+            savings_held=first.savings_held,
+        ),
     }
     return data
 
@@ -228,9 +256,13 @@ def _notes(
     bills: list[Flow],
     incomes: list[Flow],
     unmapped: list[Flow],
+    savings_days: list[Day] | None = None,
+    savings_total: Decimal = Decimal("0.00"),
+    *,
+    savings_held: Decimal = Decimal("0.00"),
 ) -> list[str]:
     """固定口径说明：由确定性代码给出，回复里可以直接引用，不必自己组织。"""
-    notes = ["这是按当前安排（代扣、预留、已登记的固定收入）推算的结果，不是承诺"]
+    notes = ["这是按当前安排（代扣、预留、已登记的固定收入、自动存钱）推算的结果，不是承诺"]
     if goal.verdict == "ok_with_income":
         notes.append("只有预计入账按时到账才够；没到账的钱不能当成已经有的钱")
     if goal.verdict == "short":
@@ -244,6 +276,18 @@ def _notes(
         notes.append("预计入账尚未到账，是否到账以流水为准")
     if any(flow.remind_only for flow in bills):
         notes.append("定时转账提醒到点只会提醒，确认后才会转出")
+    if savings_held > ZERO:
+        notes.append(
+            f"今天的可支配里还扣着自动存钱占用 {money(savings_held)} 元"
+            "（reserved_now 是资金预留，savings_held_now 是自动存钱，两者别混着说）"
+        )
+    if savings_days:
+        total = money(savings_total)
+        notes.append(
+            f"其中 {len(savings_days)} 天有你在 Aurix 的自动存钱（合计 {total} 元）："
+            "那是你自己的钱挪进存钱计划，不是花掉，到期会释放回可用余额；"
+            "钱不在银行被冻结，刷卡与代扣仍可能用到它"
+        )
     if unmapped:
         notes.append(f"有 {len(unmapped)} 笔流水的账户未知，没有计入这个账户的预测")
     return notes

@@ -109,7 +109,27 @@ export const BillCardSchema = z.object({
   partial: z.boolean().optional(),
 });
 
-export const ServiceCardSchema = z.discriminatedUnion("type", [BalanceCardSchema, BillCardSchema]);
+/** 自动存钱计划卡（docs/自动存钱设计.md §7）：目标、已攒、每期、下一期与截止日 */
+export const SavingsCardSchema = z.object({
+  type: z.literal("savings"),
+  account_tail: z.string().regex(/^\d{4}$/).optional(),
+  account_name: z.string().max(12).optional(),
+  purpose: z.string().max(12).optional(),
+  target: Money,
+  saved: Money,
+  per_amount: Money.optional(),
+  installments: z.number().int().min(1).max(366).optional(),
+  cadence_days: z.number().int().min(1).max(30).optional(),
+  next_date: z.string().optional(),
+  deadline: z.string().optional(),
+  status: z.enum(["active", "at_risk", "completed", "expired", "cancelled"]).optional(),
+});
+
+export const ServiceCardSchema = z.discriminatedUnion("type", [
+  BalanceCardSchema,
+  BillCardSchema,
+  SavingsCardSchema,
+]);
 export type ServiceCard = z.infer<typeof ServiceCardSchema>;
 
 /** 逐张解析：不认识或不合格的卡片丢掉 */

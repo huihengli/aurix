@@ -43,6 +43,7 @@ from aurix_agent.policy import (
 from aurix_agent.provenance import ProvenanceIssue
 from aurix_agent.refs import RefResolutionError, resolve_tool_args
 from aurix_agent.refs.resolver import RefRepair
+from aurix_agent.savings.model import PlanStatus
 from aurix_agent.wealth import WEALTH_TOOLS, WealthToolError, run_wealth_tool
 
 log = logging.getLogger(__name__)
@@ -173,6 +174,8 @@ class ToolGateway:
             return self._reserve_list(args)
         if name == "trigger_list":
             return self._trigger_list()
+        if name == "savings_list":
+            return self._savings_list(args)
         if name in BUDGET_TOOLS:
             return await self._budget(name, args)
         if name in ANALYSIS_TOOLS:
@@ -243,6 +246,34 @@ class ToolGateway:
         self.audit.append(AuditEvent.TOOL_CALL, {"tool": "trigger_list", "count": len(data)})
         return ToolOutcome("trigger_list", True, wrap("trigger_list", data, []), data)
 
+    def _savings_list(self, args: Mapping[str, Any]) -> ToolOutcome:
+        """自动存钱计划：本地账本里的数据，内容是用户自己确认过的日程。
+
+        只读、不碰银行；`savings_ids_seen` 登记给 `savings_cancel` 做来源校验。
+        """
+        st = self.state
+        if st.savings is None:
+            return self._refuse("savings_list", "TOOL_UNAVAILABLE", "存钱计划暂不可用")
+        account = args.get("account_id")
+        states = None
+        if not args.get("include_closed"):
+            states = (PlanStatus.ACTIVE, PlanStatus.AT_RISK, PlanStatus.COMPLETED)
+        found = st.savings.find(
+            user_id=st.user_id,
+            account_id=account if isinstance(account, str) else None,
+            states=states,
+        )
+        data = [p.view() for p in found]
+        st.savings_ids_seen.update(p.id for p in found)
+        st.provenance.observe_tool_result("savings_list", data)
+        # 服务卡片：每个计划一张（数字取自本地账本，不经大模型），每轮最多 MAX_CARDS 张
+        for plan in found:
+            self.cards.add(
+                "savings_list", plan.view(), self._account_of({"account_id": plan.account_id})
+            )
+        self.audit.append(AuditEvent.TOOL_CALL, {"tool": "savings_list", "count": len(data)})
+        return ToolOutcome("savings_list", True, wrap("savings_list", data, []), data)
+
     async def _budget(self, name: str, args: Mapping[str, Any]) -> ToolOutcome:
         """攒钱测算：按预算日历推算"某个日子能不能拿出这笔钱"（绿色只读）。
 
@@ -268,6 +299,7 @@ class ToolGateway:
                 ledger=st.ledger,
                 texts=st.provenance.names.user_texts(),
                 amounts=st.provenance.amounts,
+                savings=st.savings,
             )
         except BudgetToolError as e:
             self.audit.append(

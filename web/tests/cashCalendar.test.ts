@@ -3,6 +3,8 @@ import { demoCalendar, forecast } from "../chat/src/cashCalendar";
 
 describe("预算日历", () => {
   const data = demoCalendar();
+  // 只看预留的用例：把示例里的自动存钱摘掉，断言才是"只有预留"的口径
+  const noSavings = { ...data, savingsPlans: [], savings: [] };
 
   it("首周显示三笔待支付，并算出首个缺口和对应账单", () => {
     const rows = forecast(data, "demo");
@@ -30,7 +32,7 @@ describe("预算日历", () => {
   });
 
   it("只从可支配余额扣除预留，并在到期释放日当天释放", () => {
-    const rows = forecast(data, "demo");
+    const rows = forecast(noSavings, "demo");
     expect(rows.find((row) => row.date === "2026-12-01")).toMatchObject({
       balance: 84_000, reserved: 20_000, spendable: 64_000,
     });
@@ -53,14 +55,14 @@ describe("预算日历", () => {
 
   it("未确认扣款占用可支配，但不改银行余额", () => {
     const withPending = {
-      ...data,
+      ...noSavings,
       accounts: [{ id: "demo", name: "示例账户", available: "4640", pending: "500" }],
     };
     const day = forecast(withPending, "demo").find((row) => row.date === data.today);
     // 464,000 − 20,000 预留 − 50,000 未确认扣款
     expect(day).toMatchObject({ pending: 50_000, spendable: 394_000, balance: 464_000 });
     // 老快照没有 pending 字段：按 0 处理，行为与之前一致
-    expect(forecast(data, "demo").find((row) => row.date === data.today)?.spendable).toBe(444_000);
+    expect(forecast(noSavings, "demo").find((row) => row.date === data.today)?.spendable).toBe(444_000);
   });
 
   it("不跨账户合并账单、预留或余额", () => {
@@ -97,5 +99,64 @@ describe("预算日历", () => {
     expect(row?.incomes.map((income) => income.name)).toEqual(["报销"]);
     expect(row?.incomeTotal).toBe(0);
     expect(row?.spendableWithIncome).toBe(row?.spendable);
+  });
+
+  describe("自动存钱", () => {
+    it("每期从当天起占用可支配，到截止日当天整体释放", () => {
+      const rows = forecast(data, "demo");
+      const first = rows.find((row) => row.date === "2026-11-29");
+      // 示例：每期 30 元，从今天起一天一期，截止 12-19
+      expect(first).toMatchObject({ savingsToday: 3_000, savingsHeld: 3_000 });
+      expect(rows.find((row) => row.date === "2026-11-30")?.savingsHeld).toBe(6_000);
+      // 12-18 是最后一期，合计 20 期 × 30 元
+      expect(rows.find((row) => row.date === "2026-12-18")?.savingsHeld).toBe(60_000);
+      // 截止日（12-19）当天释放
+      expect(rows.find((row) => row.date === "2026-12-19")?.savingsHeld).toBe(0);
+      expect(rows.find((row) => row.date === "2026-12-19")?.savingsToday).toBe(0);
+    });
+
+    it("存钱不进当天净额、不改银行余额，只减可支配", () => {
+      const rows = forecast(data, "demo");
+      const bare = forecast(noSavings, "demo");
+      const day = rows.find((row) => row.date === "2026-12-01")!;
+      const plain = bare.find((row) => row.date === "2026-12-01")!;
+      // 不是花掉：余额与净额都不变（只有红色那条支出）
+      expect(day.balance).toBe(plain.balance);
+      expect(day.net).toBe(plain.net);
+      // 3 期（11-29 / 11-30 / 12-01）× 30 元 从可支配里扣
+      expect(day.savingsHeld).toBe(9_000);
+      expect(day.spendable).toBe(plain.spendable - 9_000);
+      expect(day.spendableWithIncome).toBe(plain.spendableWithIncome - 9_000);
+    });
+
+    it("已经到期、仍在占用期的期次也计入（后端不限起始日）", () => {
+      // 计划从 11-27 开始、每天 30 元，今天之前已经占了两期：今天仍然占着
+      const data2 = {
+        ...data,
+        savingsPlans: [{
+          id: "svp_1", account: "demo", purpose: "买手机", target: "600", saved: "90",
+          perAmount: "30", cadenceDays: 1, installments: 20, nextDate: "2026-11-30",
+          deadline: "2026-12-17", status: "active", progress: 0.15,
+        }],
+        savings: ["2026-11-27", "2026-11-28", "2026-11-29"].map((date) => ({
+          planId: "svp_1", account: "demo", date, amount: "30", status: "held",
+        })),
+      };
+      const day = forecast(data2, "demo").find((row) => row.date === "2026-11-29")!;
+      expect(day.savingsToday).toBe(3_000); // 只有今天这一期是"新开始占用"
+      expect(day.savingsHeld).toBe(9_000); // 三期一起占着
+    });
+
+    it("不跨账户合并存钱占用", () => {
+      const other = { id: "other", name: "其他账户", available: "20000" };
+      const rows = forecast({ ...data, accounts: [...data.accounts, other] }, "other");
+      expect(rows.every((row) => row.savingsHeld === 0 && row.spendable === 2_000_000)).toBe(true);
+    });
+
+    it("老快照没有 savings 字段：按没有存钱计划处理", () => {
+      const { savingsPlans: _plans, savings: _items, ...legacy } = data;
+      const rows = forecast(legacy, "demo");
+      expect(rows.every((row) => row.savingsHeld === 0 && row.savingsToday === 0)).toBe(true);
+    });
   });
 });

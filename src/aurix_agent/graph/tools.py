@@ -40,6 +40,7 @@ READ_TOOLS: tuple[str, ...] = (
     ),
     "reserve_list",
     "trigger_list",
+    "savings_list",
     *BUDGET_TOOLS,
     *ANALYSIS_TOOLS,
     *WEALTH_TOOLS,
@@ -51,7 +52,7 @@ PLAN_QUERY_TOOLS = frozenset(
 CONTROL_TOOLS = frozenset({"ask_user", "reply", "submit_plan", "calc"})
 
 _BOOL_ARGS = frozenset({"online", "overseas", "atm", "include_closed"})
-_INT_ARGS = frozenset({"limit", "cursor", "after_id", "day_of_month"})
+_INT_ARGS = frozenset({"limit", "cursor", "after_id", "day_of_month", "cadence_days"})
 _MONEY_PATTERN = r"^\d{1,12}(\.\d{1,2})?$"
 
 _ARG_DESC: dict[str, str] = {
@@ -109,6 +110,19 @@ _TOOL_ARG_DESC |= {
     ("income_create", "amount"): "每月收入金额：必须来自用户原话或 calc",
     ("income_create", "day_of_month"): "每月几号入账（1–28）：必须是用户原话里说过的日子",
     ("income_create", "account_id"): "入账账户 ID（可选，必须来自本会话的查询结果）",
+}
+_TOOL_ARG_DESC |= {
+    ("savings_create", "purpose"): "存钱用途（如 买手机）：必须逐字来自用户原话",
+    ("savings_create", "target_amount"): "目标金额（到期时要攒到的总数）：必须来自用户原话或 calc",
+    ("savings_create", "deadline"): "要攒到的日子 YYYY-MM-DD：必须是用户原话里说过的日子",
+    ("savings_create", "account_id"): "付款账户 ID，必须来自本会话的查询结果",
+    ("savings_create", "cadence_days"): (
+        "每 N 天存一次（1–30）：用户说过「每 3 天」「每周」才填，没说就填 null（= 每天）"
+    ),
+    ("savings_cancel", "plan_id"): "要停用的存钱计划编号，必须来自 savings_list 或上下文",
+    ("savings_adjust", "plan_id"): "要调整的存钱计划编号，必须来自 savings_list 或上下文",
+    ("savings_adjust", "target_amount"): "新的目标金额：必须来自用户原话或 calc；不改就不填",
+    ("savings_adjust", "deadline"): "新的截止日 YYYY-MM-DD：用户原话里说过的日子；不改就不填",
 }
 
 
@@ -315,6 +329,10 @@ _LOCAL_READ_DESC = {
     "trigger_list": (
         "查询进行中的定时提醒（含定时转账提醒的收款人、金额、下次提醒日）、每月固定收入"
         "（工资、收租：只有金额与每月入账日，只作预算日历的预计入账）与 AA 收款进度（谁已转来）"
+    ),
+    "savings_list": (
+        "查询自动存钱计划（小荷包）：目标金额、已攒多少、每期多少、下一期日期、截止日与状态。"
+        "已攒的部分只是 Aurix 账本里占住的额度，钱仍在你的账户里，不是银行冻结"
     ),
 }
 

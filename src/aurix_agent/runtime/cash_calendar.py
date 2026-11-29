@@ -5,18 +5,24 @@
 
 `bills`（预计支出）与 `incomes`（预计入账）是两类东西：后者只作展示口径，不进 `spendable`
 （`docs/前端设计.md` 预算日历）。
+
+自动存钱（`docs/自动存钱设计.md` §7、`docs/前端设计.md` 自动存钱）单列：`savingsPlans` 是计划摘要、
+`savings` 是期次（含已经到期、仍在占用期的那几期，页面据此算"可支配"）。它**不进 `bills`**
+（那不是花钱，是自己的钱挪进信封），也不混进 `reservations`：日期格的当天净额因此不受影响。
 """
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from typing import Any
 
 from aurix_agent.budget.projection import ZERO, Flow
 from aurix_agent.budget.snapshot import load_snapshot
+from aurix_agent.savings.model import OCCUPYING, InstallmentStatus, SavingsPlan
 from aurix_agent.triggers.engine import TriggerEngine
+from aurix_agent.triggers.store import safe_name
 
 WINDOW_DAYS = 30
 
@@ -30,6 +36,7 @@ async def cash_calendar(engine: TriggerEngine) -> dict[str, Any]:
         user_id=engine.user_id,
         triggers=engine.triggers,
         ledger=engine.ledger,
+        savings=engine.savings,
     )
     end = today + timedelta(days=WINDOW_DAYS)
     window = [flow for flow in snapshot.flows if today <= flow.date < end]
@@ -42,6 +49,15 @@ async def cash_calendar(engine: TriggerEngine) -> dict[str, Any]:
         ]
         bill["reminderKey"] = reminder_key
         bill["reminderSet"] = f"calendar:{reminder_key}" in reminder_sources
+    plans = (
+        [
+            plan
+            for plan in engine.savings.find(user_id=engine.user_id, states=tuple(OCCUPYING))
+            if plan.deadline > today
+        ]
+        if engine.savings is not None
+        else []
+    )
     return {
         "today": today.isoformat(),
         "accounts": [
@@ -66,11 +82,49 @@ async def cash_calendar(engine: TriggerEngine) -> dict[str, Any]:
                 "until": hold.until.isoformat() if hold.until else None,
             }
             for hold in snapshot.holds
+            # 自动存钱的期次由下面单列（`savingsPlans` / `savings`），不混进预留清单
+            if hold.since is None
+        ],
+        "savingsPlans": [_saving_plan(plan) for plan in plans],
+        # 期次连**已经到期、仍在占用期**的一起给（只卡上界 `due_date <= end`）：页面的"可支配"
+        # 要减掉仍在占用期的那些，昨天占住的那一期今天还在占（`docs/前端设计.md` 自动存钱）
+        "savings": [
+            _saving_item(plan, item.due_date, item.amount, item.status.value)
+            for plan in plans
+            for item in plan.installments
+            if item.status is not InstallmentStatus.MISSED and item.due_date <= end
         ],
         "mandateSummary": {
             "received": snapshot.mandate_received,
             "unusable": snapshot.mandate_unusable,
         },
+    }
+
+
+def _saving_plan(plan: SavingsPlan) -> dict[str, Any]:
+    return {
+        "id": plan.id,
+        "account": plan.account_id,
+        "purpose": safe_name(plan.purpose),
+        "target": _amount_text(plan.target, fixed=True),
+        "saved": _amount_text(plan.saved, fixed=True),
+        "perAmount": _amount_text(plan.per_amount, fixed=True),
+        "cadenceDays": plan.cadence_days,
+        "installments": plan.count,
+        "nextDate": plan.next_due_date.isoformat() if plan.next_due_date else None,
+        "deadline": plan.deadline.isoformat(),
+        "status": plan.status.value,
+        "progress": round(plan.progress, 4),
+    }
+
+
+def _saving_item(plan: SavingsPlan, day: date, amount: Decimal, status: str) -> dict[str, Any]:
+    return {
+        "planId": plan.id,
+        "account": plan.account_id,
+        "date": day.isoformat(),
+        "amount": _amount_text(amount, fixed=True),
+        "status": status,
     }
 
 

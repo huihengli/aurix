@@ -1,10 +1,14 @@
 import { AnimatePresence } from "motion/react";
 import { useEffect, useState } from "react";
 import { Icon } from "@shared/Icon";
-import { addDays, cents, demoCalendar, forecast, type Bill, type CashCalendarData, type Income } from "../cashCalendar";
+import {
+  addDays, cents, demoCalendar, forecast,
+  type Bill, type CashCalendarData, type Income, type SavingsPlan,
+} from "../cashCalendar";
 import { useChat } from "../store";
 import { AccountPicker } from "./AccountPicker";
 import { IncomeModal, type IncomeDraft } from "./IncomeModal";
+import { SavingsModal, type SavingsDraft } from "./SavingsModal";
 
 const money = (amount: number) =>
   Number.isFinite(amount) ? new Intl.NumberFormat("zh-CN", {
@@ -37,6 +41,7 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
   const [selected, setSelected] = useState<string>();
   const [monthChoice, setMonthChoice] = useState<string>();
   const [panelOpen, setPanelOpen] = useState(false);
+  const [savingsOpen, setSavingsOpen] = useState(false);
 
   useEffect(() => {
     if (!grant) return;
@@ -57,6 +62,7 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
   const account = data?.accounts.find((item) => item.id === accountId) ?? data?.accounts[0];
   const refresh = () => setRetry((value) => value + 1);
   const incomes: Income[] = data?.incomes ?? [];
+  const savingPlans: SavingsPlan[] = data?.savingsPlans ?? [];
   const heading = (
     <header className="mb-5 flex flex-wrap items-center justify-between gap-3">
       <div className="flex items-center gap-3">
@@ -65,15 +71,26 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
       </div>
       <div className="flex items-center gap-2">
         {!isDemo && (
-          <button
-            type="button"
-            className={action}
-            aria-haspopup="dialog"
-            aria-expanded={panelOpen}
-            onClick={() => setPanelOpen((open) => !open)}
-          >
-            固定收入{incomes.length > 0 ? ` · ${incomes.length} 条` : ""}
-          </button>
+          <>
+            <button
+              type="button"
+              className={action}
+              aria-haspopup="dialog"
+              aria-expanded={savingsOpen}
+              onClick={() => setSavingsOpen((open) => !open)}
+            >
+              自动存钱{savingPlans.length > 0 ? ` · ${savingPlans.length} 个` : ""}
+            </button>
+            <button
+              type="button"
+              className={action}
+              aria-haspopup="dialog"
+              aria-expanded={panelOpen}
+              onClick={() => setPanelOpen((open) => !open)}
+            >
+              固定收入{incomes.length > 0 ? ` · ${incomes.length} 条` : ""}
+            </button>
+          </>
         )}
         <button type="button" className={action} onClick={onBack}>返回对话</button>
       </div>
@@ -110,6 +127,7 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
     ?? rows.find((row) => row.date.startsWith(month));
   const hasUnmappedBills = data.bills.some((bill) => !data.accounts.some((item) => item.id === bill.account));
   const hasUnmappedIncomes = incomes.some((income) => !data.accounts.some((item) => item.id === income.account));
+  const accountSavingsPlans = savingPlans.filter((plan) => plan.account === account.id);
 
   // 日期格只放当天净额：预计入账为正、预计支出为负、预留到期释放为正，格子按净额方向整格变色。
   // 净额只是"当天变动"，不是可用余额——预计收入不进 balance / spendable（见 `cashCalendar.ts`）。
@@ -122,12 +140,21 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
   }
   function daySummary(row: {
     net: number; scheduledOut: number; releasedAmount: number; incomeTotal: number;
+    savingsToday: number; savingsHeld: number; savingsPlansActive: string[];
   }) {
-    if (row.net < 0) return `，当天净流出 ${money(-row.net)}`;
-    if (row.net > 0) return `，当天净流入 ${money(row.net)}`;
+    const parts: string[] = [];
+    if (row.net < 0) parts.push(`当天净流出 ${money(-row.net)}`);
+    else if (row.net > 0) parts.push(`当天净流入 ${money(row.net)}`);
     // 收支正好相抵（含"工资到账正好抵掉房租"）：格子里显示 ±¥0，读屏时说清当天确实有变动
-    if (row.scheduledOut > 0 || row.releasedAmount > 0 || row.incomeTotal > 0) return "，当天净变动 ¥0";
-    return "";
+    else if (row.scheduledOut > 0 || row.releasedAmount > 0 || row.incomeTotal > 0) parts.push("当天净变动 ¥0");
+    // 自动存钱不进净额（不是花掉），但要让读屏知道这天有没有存钱计划在占着
+    if (row.savingsToday > 0) {
+      const who = row.savingsPlansActive.join("、");
+      parts.push(`当天自动存钱 ${money(row.savingsToday)}${who ? `（${who}）` : ""}，只是占用不含花掉`);
+    } else if (row.savingsHeld > 0) {
+      parts.push(`自动存钱占用中 ${money(row.savingsHeld)}`);
+    }
+    return parts.length > 0 ? `，${parts.join("，")}` : "";
   }
 
   function selectDay(day: string) {
@@ -154,11 +181,38 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
     onBack();
   }
 
+  /** 自动存钱的新增与停用：同样只拼话术，写库仍走计划校验与确认框。 */
+  function addSavings(draft: SavingsDraft) {
+    const picked = data?.accounts.find((item) => item.id === draft.accountId);
+    const where = picked
+      ? `，从${picked.name.replace(/\s*\*+\d+\s*/g, "").trim() || "这个账户"}出`
+      : "";
+    const every = draft.cadence === "1" ? "每天" : draft.cadence === "7" ? "每周" : `每 ${draft.cadence} 天`;
+    void send(`到 ${draft.deadline} 之前我要攒出 ${draft.target} 元${draft.purpose}，${every}存一次${where}`);
+    onBack();
+  }
+
+  function stopSavings(plan: SavingsPlan) {
+    void send(`停用「${plan.purpose}」这个自动存钱计划（编号 ${plan.id}）`);
+    onBack();
+  }
+
   return (
     <main className="min-h-0 flex-1 overflow-auto bg-sunken/40 px-6 py-5">
       <div className="mx-auto max-w-[1340px]">
         {heading}
         <AnimatePresence>
+          {savingsOpen && (
+            <SavingsModal
+              plans={savingPlans.filter((plan) => plan.account === account.id)}
+              accounts={data.accounts}
+              today={data.today}
+              busy={chatBusy}
+              onAdd={addSavings}
+              onStop={stopSavings}
+              onClose={() => setSavingsOpen(false)}
+            />
+          )}
           {panelOpen && (
             <IncomeModal
               incomes={incomes}
@@ -221,8 +275,16 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
                   </span>}
                   {row && row.net === 0 && (row.scheduledOut > 0 || row.releasedAmount > 0 || row.incomeTotal > 0) &&
                     <span className="text-xs font-medium tabular-nums text-ink-2">±{money(0)}</span>}
-                  {row && row.net === 0 && !row.scheduledOut && !row.releasedAmount && !row.incomeTotal &&
+                  {row && row.net === 0 && !row.scheduledOut && !row.releasedAmount && !row.incomeTotal && !row.savingsToday &&
                     <span aria-hidden="true" className="text-xs text-ink-3">—</span>}
+                  {/* 自动存钱不进净额（不是花掉）：当天新存一期标出金额，仍在占用期只挂一个小点 */}
+                  {row && row.savingsToday > 0 &&
+                    <span className="rounded-chip bg-brand-soft px-1.5 text-[10.5px] font-medium text-brand-ink">
+                      存 {money(row.savingsToday)}
+                    </span>}
+                  {row && row.savingsToday === 0 && row.savingsHeld > 0 &&
+                    <span className="rounded-chip bg-brand-soft/60 px-1.5 text-[10.5px] font-medium text-brand-ink/80"
+                      title={`自动存钱占用中：${money(row.savingsHeld)}`}>存</span>}
                 </button>;
               })}
             </div>
@@ -242,6 +304,10 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
               </>}
               <dt className="text-ink-2">预计日末银行余额</dt><dd className="text-right tabular-nums">{money(current.balance)}</dd>
               <dt className="text-ink-2">仍有本地预留</dt><dd className="text-right tabular-nums">{money(current.reserved)}</dd>
+              {current.savingsHeld > 0 && <>
+                <dt className="text-ink-2">自动存钱占用（不是预留）</dt>
+                <dd className="text-right tabular-nums text-ink-2">{money(current.savingsHeld)}</dd>
+              </>}
               {current.pending > 0 && <>
                 <dt className="text-ink-2">未确认扣款占用</dt>
                 <dd className="text-right tabular-nums text-ink-2">{money(current.pending)}</dd>
@@ -264,6 +330,35 @@ export function CashCalendar({ onBack }: { onBack: () => void }) {
                   {income.account !== account.id && " · 入账账户未知，未计入本账户预算"}
                 </p>
               </div>)}
+            </>}
+
+            {accountSavingsPlans.filter((plan) => plan.deadline > current.date).length > 0 && <>
+              <h3 className="mt-5 border-t border-line pt-3 text-sm font-semibold">自动存钱</h3>
+              {accountSavingsPlans.filter((plan) => plan.deadline > current.date).map((plan) => {
+                const todayAmount = current.savingToday
+                  .filter((item) => item.planId === plan.id)
+                  .reduce((total, item) => total + cents(item.amount), 0);
+                const ratio = Math.max(0, Math.min(1, Number.isFinite(plan.progress) ? plan.progress : 0));
+                return <div key={plan.id} className="mt-3 text-sm">
+                  <div className="flex justify-between gap-2 font-medium"><span>{plan.purpose}</span>
+                    <span className="tabular-nums text-ink-2">{plan.saved} / {plan.target} 元</span></div>
+                  <div className="mt-1.5 flex items-center gap-2">
+                    <span className="h-1.5 min-w-0 flex-1 rounded-full bg-sunken" aria-hidden="true">
+                      <span className="block h-1.5 rounded-full bg-brand" style={{ width: `${Math.round(ratio * 100)}%` }} />
+                    </span>
+                    <span className="shrink-0 text-[11.5px] tabular-nums text-ink-3">{Math.round(ratio * 100)}%</span>
+                  </div>
+                  <p className="mt-1 text-xs text-ink-3">
+                    {plan.cadenceDays === 1 ? "每天" : `每 ${plan.cadenceDays} 天`} {plan.perAmount} 元
+                    {todayAmount > 0
+                      ? ` · 当天这一期 ${money(todayAmount)}（占用，不是花掉）`
+                      : current.savingsPlansActive.includes(plan.purpose)
+                        ? " · 占用中（当天不再新存）"
+                        : ` · 下一期 ${plan.nextDate ? dayLabel(plan.nextDate) : "已存满"}`}
+                    {` · ${dayLabel(plan.deadline)} 截止释放`}
+                  </p>
+                </div>;
+              })}
             </>}
 
             <h3 className="mt-5 border-t border-line pt-3 text-sm font-semibold">账单与本地预留</h3>

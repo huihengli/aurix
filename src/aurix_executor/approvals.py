@@ -58,6 +58,9 @@ from aurix_executor.dialog.templates import (
     PARAM_LABELS,
     PLAN_STEP_TOOLS,
     RESERVE_CREATE_NOTICE,
+    SAVINGS_ADJUST_NOTICE,
+    SAVINGS_CANCEL_NOTICE,
+    SAVINGS_CREATE_NOTICE,
     SCHEDULE_NOTICE,
     TemplateError,
     check_value,
@@ -337,6 +340,12 @@ def _step_rows(step: AgentStep) -> DialogStep:
         notes.append(SCHEDULE_NOTICE)
     if step.tool == "income_create":
         notes.append(INCOME_NOTICE)
+    if step.tool == "savings_create":
+        notes.append(SAVINGS_CREATE_NOTICE)
+    if step.tool == "savings_adjust":
+        notes.append(SAVINGS_ADJUST_NOTICE)
+    if step.tool == "savings_cancel":
+        notes.append(SAVINGS_CANCEL_NOTICE)
     return DialogStep(title=title, rows=rows, notes=notes)
 
 

@@ -13,8 +13,12 @@ from typing import Any
 import pytest
 
 from aurix_agent.budget.tools import BudgetToolError, run_budget_tool
+from aurix_agent.local_change import LocalApproval, change_hash
 from aurix_agent.provenance.amounts import AmountSources
 from aurix_agent.reserve import ReservationLedger
+from aurix_agent.reserve.ledger import LedgerApproval, create_payload
+from aurix_agent.reserve.ledger import change_hash as ledger_change_hash
+from aurix_agent.savings import SavingsStore, savings_change
 from aurix_agent.triggers import TriggerStore
 from aurix_common.clock import FixedClock
 
@@ -85,6 +89,66 @@ async def run(args: dict[str, Any], *, texts: tuple[str, ...] = (SAYS,)) -> dict
     )
 
 
+async def run_with_occupancy(
+    args: dict[str, Any],
+    *,
+    reservation: str | None,
+    savings: bool,
+    texts: tuple[str, ...] = (SAYS,),
+) -> dict[str, Any]:
+    """带一笔资金预留和/或一个已占用一期的存钱计划跑一次，核对三个占用数怎么分。"""
+    clk = clock()
+    ledger = ReservationLedger(clk)
+    store = SavingsStore(clk)
+    today = clk.now().date()
+    if reservation is not None:
+        payload = create_payload("acc_001", D(reservation), "买手机", None)
+        ledger.create(
+            approval=LedgerApproval(
+                "reserve_create", "pln_t", "n1", ledger_change_hash("reserve_create", payload)
+            ),
+            user_id=USER,
+            account_id="acc_001",
+            amount=D(reservation),
+            purpose="买手机",
+            until=None,
+            bank_available=D("50800.00"),
+            created_from="t",
+        )
+    if savings:
+        change = savings_change(
+            {
+                "account_id": "acc_001",
+                "target_amount": "200",
+                "deadline": (today + timedelta(days=10)).isoformat(),
+                "purpose": "买手机",
+            },
+            today,
+        )
+        plan = store.create(
+            approval=LocalApproval(
+                "savings_create", "pln_t", "n1", change_hash("savings_create", change)
+            ),
+            user_id=USER,
+            payload=change,
+            available=D("40000.00"),
+            created_from="t",
+        )
+        store.hold(plan.id, today, D("1000.00"), limit=3)
+    return await run_budget_tool(
+        "budget_goal_check",
+        args,
+        read=read,
+        today=today,
+        user_id=USER,
+        triggers=TriggerStore(clk),
+        ledger=ledger,
+        texts=texts,
+        amounts=amounts(*texts),
+        savings=store,
+    )
+
+
 async def test_goal_check_reports_the_numbers_of_the_budget_calendar() -> None:
     data = await run({"account_id": "acc_001", "amount": "6000", "date": "2026-12-20"})
     assert data["verdict"] == "ok"
@@ -115,6 +179,38 @@ async def test_goal_check_says_short_and_gives_the_ceiling() -> None:
     assert data["shortfall_with_income"] == "5332.00"
     assert data["max_affordable"] == "39668.00"
     assert any("不够" in note for note in data["notes"])
+
+
+async def test_goal_check_keeps_reservations_and_savings_apart() -> None:
+    """三个占用数分开报：`reserved_now` 只算资金预留，自动存钱单独给两个数。
+
+    两者都从可支配里扣（所以 `available_on_target` 一起变），但语义不同：预留是锁住的钱，
+    存钱是自己的钱挪进信封——回复里不能把后者说成"预留"。
+    """
+    data = await run_with_occupancy(
+        {"account_id": "acc_001", "amount": "6000", "date": "2026-12-20"},
+        reservation="10200",
+        savings=True,
+    )
+    assert data["reserved_now"] == "10200.00"  # 只有预留
+    assert data["savings_held_now"] == "20.00"  # 今天已占用的那一期
+    assert data["savings_today"] == "20.00"
+    assert data["savings_in_window"] == "200.00" and data["savings_days"] == 10
+    assert any("savings_held_now" in note for note in data["notes"])
+    # 存钱计划 10 天后到期释放，预留一直占着：到 12-20 只剩预留的扣减
+    assert data["available_on_target"] == "29468.00"
+
+
+async def test_goal_check_without_savings_reports_zero_savings() -> None:
+    data = await run_with_occupancy(
+        {"account_id": "acc_001", "amount": "6000", "date": "2026-12-20"},
+        reservation="10200",
+        savings=False,
+    )
+    assert data["reserved_now"] == "10200.00"
+    assert data["savings_held_now"] == "0.00" and data["savings_today"] == "0.00"
+    assert data["savings_days"] == 0
+    assert not any("自动存钱占用" in note for note in data["notes"])
 
 
 async def test_goal_check_with_only_a_date_answers_the_ceiling() -> None:

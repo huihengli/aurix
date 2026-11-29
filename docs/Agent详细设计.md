@@ -479,8 +479,8 @@ Watcher { id, type: aa_collect | txn_alert | op_status | reservation_shortfall .
 差多少、那天最多能拿出多少。**判定在确定性代码里**（`budget/projection.py`），大模型只负责解释。
 
 - **两套口径，不能混用**：
-  - 安全口径 `spendable` = 银行余额 − 仍有预留的 `remaining` − 无 `fund_from` 的未终态扣款
-    （即 §17.3 的 Aurix 可用）。没到账的固定收入不算（§10.7）；
+  - 安全口径 `spendable` = 银行余额 − 仍有预留的 `remaining` − 自动存钱的期次占用 − 无 `fund_from`
+    的未终态扣款（即 §17.3 的 Aurix 可用）。没到账的固定收入不算（§10.7）；
   - 含预计收入口径：判定用**累计**口径（到目标日为止所有预计入账都到账），页面上的
     `spendableWithIncome` 是**当天**那笔（展示口径）。两者回答的是不同问题，别互相替换。
 - **窗口**：`[银行今天, 目标日]`，最长 366 天（与 `reserve/ledger.py` 的 `MAX_DAYS` 一致）；目标日当天
@@ -500,6 +500,30 @@ Watcher { id, type: aa_collect | txn_alert | op_status | reservation_shortfall .
 - **不许拍胸脯**：结论是 `short` / `ok_with_income` 时，回复里出现"一定能 / 保证能"这类承诺会被
   `compose/grounding.py` 的 `overpromise` 退回重写（带否定词的"不能保证"不算）。推算只是"按当前安排"，
   固定收入可能不到账，刷卡与代扣不经过 Aurix（§17.1）。
+
+### 10.9 自动存钱（存钱计划 / 小荷包）
+
+用户说"十天之后我要攒出 200 元，每天扣 20 元"，Aurix 把 200 元分摊成 10 期、每期 20 元，
+**每期只在本地账本里占用额度**（钱仍在账户里，但不计入 Aurix 可用），逐期写进预算日历；
+到目标日占用释放并提醒用户转出。全文见 `docs/自动存钱设计.md`。
+
+- **为什么不做真自动扣款**：澜台没有"创建自动扣款 / 定期转账"接口（`mandates` 只能读和取消），
+  且写操作必须有用户在确认框里的点击（`AGENTS.md` §4.2）。"自动"只体现在规划与记账上——
+  分摊、逐期占用、到期释放自动，**资金侧一律保留确认权**：真要把钱转出去仍走 `prepare_transfer`
+  + 银行确认框（§10.3 同一原则）。
+- **工具**：`savings_create` / `savings_cancel`（黄色计划节点，经 `agent_action` 确认）、
+  `savings_list`（绿色只读，`NOT_PLANNABLE`）。参数只认用户说的 `purpose` / `target_amount` /
+  `deadline` / `account_id`（+ 用户说过"每 N 天"才填 `cadence_days`）；**每期金额与期数由
+  `savings/planner.py` 算**，模型多写 `per_amount` 一律 `ARG_UNKNOWN`。
+- **口径**：安全口径的 `spendable` 里多减一项"存钱计划仍在占用期的期次合计"（§17.3）；
+  每期在 `[该期日期, 截止日)` 里占用，只减可支配、不减银行余额、不进当天净额（`Day.net` 不算它，
+  那不是花掉），期次之间不重叠所以不会重复计。攒满 → `completed`，到截止日占用失效；
+  没攒满 → `expired`。
+- **failed 的口径**：某期额度不够时只**重排日期**（金额、期数、总额都不变）；如果排不下，
+  该期标 `missed`、计划转 `at_risk`、推一条通知让用户决定（延长 / 降额 / 停用），
+  **绝不自动改金额**。一次最多补 3 期（离线多日不一次性吞掉大额可用）。
+- **边界要说清**（固定文案，不由大模型生成）：不是银行冻结、换设备看不到；刷卡与代扣不经过 Aurix，
+  仍可能用到这笔钱；到期释放后钱回到可用，没转出照样会被花掉。
 
 ---
 
@@ -669,10 +693,15 @@ remaining = amount − drawn − in_flight
 ```
 Aurix 可用 = 澜台 get_balance.available
            − 该账户所有有效预留的 remaining
+           − 该账户自动存钱计划仍在占用期的期次合计（§10.9）
            − Aurix 已 prepare、尚未终态、且没有 fund_from 的扣款金额
 ```
-- 银行余额每次实时读取（与日累计共用同一次 `get_balance`）；最后一项防止两笔未确认的支付合起来把预留"挤掉"。
-- 回复里说"可用余额"时用 Aurix 可用，并注明"已扣除预留 X 元"（数字溯源同样适用）。
+- 银行余额每次实时读取（与日累计共用同一次 `get_balance`）；最后两项防止"没确认的支付"与"存钱计划"
+  合起来把预留挤掉。
+- 回复里说"可用余额"时用 Aurix 可用，并注明"已扣除预留 X 元、自动存钱 Y 元"（数字溯源同样适用）。
+- 存钱占用由 `SavingsStore.occupied_total(account_id, today)` 算好后作为可选参数传进
+  `ReservationLedger.aurix_available(account, bank, savings_reserved)`：预留账本不认识存钱计划，
+  两边各自记账、只在"能花多少"这一处汇总。
 
 ### 17.4 扣款前强制检查（S3 计划校验，确定性代码）
 适用节点：`prepare_transfer`、`prepare_merchant_payment`（按卡找到所属账户）、`prepare_deposit`、`prepare_wealth_subscribe`。

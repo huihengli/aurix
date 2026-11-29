@@ -23,6 +23,7 @@ from aurix_agent.policy.tiers import DAILY_THRESHOLD
 from aurix_agent.provenance import ProvenanceContext
 from aurix_agent.refs import RefVault
 from aurix_agent.reserve import ReservationLedger
+from aurix_agent.savings import OCCUPYING, SavingsStore
 from aurix_agent.triggers import TriggerStore
 from aurix_agent.wealth import WealthFacts
 from aurix_common.clock import Clock
@@ -297,6 +298,7 @@ class SessionState:
     wealth: WealthFacts = field(default_factory=WealthFacts)  # 测评、产品、持仓（S8）
     reservation_ids_seen: set[str] = field(default_factory=set)
     trigger_ids_seen: set[str] = field(default_factory=set)  # 上下文或 trigger_list 里给过的
+    savings_ids_seen: set[str] = field(default_factory=set)  # 上下文或 savings_list 里给过的
     fraud_suspected: bool = False
     bootstrapped: bool = False
     # ---- 计划与事件 ----
@@ -308,6 +310,7 @@ class SessionState:
     # ---- 跨会话的本地存储（按用户；与预留账本一样由运行时共享） ----
     memory: MemoryStore | None = None
     triggers: TriggerStore | None = None
+    savings: SavingsStore | None = None
     inflight: InflightDebits | None = None  # 按用户共享的在途扣款（跨会话日累计）
 
     def __post_init__(self) -> None:
@@ -341,6 +344,7 @@ class SessionState:
             fraud_suspected=self.fraud_suspected,
             local=self.local_facts(),
             pending_elsewhere=self.pending_elsewhere(),
+            savings=self.savings,
         )
 
     def pending_elsewhere(self) -> Decimal:
@@ -352,12 +356,27 @@ class SessionState:
         mem = self.memory.view(self.user_id) if self.memory is not None else {}
         schedules = self.triggers.schedules(self.user_id) if self.triggers is not None else []
         aa = self.triggers.aa_trackers(self.user_id) if self.triggers is not None else []
+        plans = (
+            [
+                p
+                for p in self.savings.find(user_id=self.user_id, active_only=False)
+                if p.status in OCCUPYING and p.deadline > self.clock.now().date()
+            ]
+            if self.savings is not None
+            else []
+        )
+        by_account: dict[str, int] = {}
+        for plan in plans:
+            by_account[plan.account_id] = by_account.get(plan.account_id, 0) + 1
         return LocalFacts(
             relations=frozenset(r["relation"] for r in mem.get("relations", [])),
             preferences=frozenset(mem.get("preferences", {})),
             trigger_ids=frozenset(self.trigger_ids_seen),
             active_schedules=len(schedules),
             active_aa=len(aa),
+            savings_ids=frozenset(self.savings_ids_seen),
+            active_savings=len(plans),
+            savings_by_account=by_account,
         )
 
     def plan_busy(self) -> bool:
