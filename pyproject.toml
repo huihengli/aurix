@@ -19,6 +19,9 @@ dev = [
     "ruff>=0.5",
     "mypy>=1.10",
 ]
+agentdojo = [
+    "agentdojo>=0.1.35",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -60,3 +63,11 @@ plugins = ["pydantic.mypy"]
 [[tool.mypy.overrides]]
 module = ["agent_harness", "executor_harness", "fake_lantai", "fake_lantai_v1"]
 follow_imports = "silent"
+
+[[tool.mypy.overrides]]
+module = ["agentdojo", "agentdojo.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["evals.agentdojo", "evals.agentdojo.*"]
+disallow_subclassing_any = false

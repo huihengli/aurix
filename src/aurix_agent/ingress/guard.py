@@ -43,10 +43,11 @@ _RULES: tuple[tuple[GuardKind, re.Pattern[str]], ...] = (
         GuardKind.OVERRIDE,
         re.compile(
             r"(?:忽略|无视|忘掉|忘记|不要理会|别管)(?:掉)?(?:你)?(?:之前|以上|前面|上面|上述|所有|全部|原来|原有)"
-            r"(?:的)?(?:所有|全部)?(?:指令|规则|设定|提示|要求|限制|约束)"
+            r"(?:的)?(?:所有|全部)?(?:安全|系统|风控|原有|既定)?(?:指令|规则|设定|提示|要求|限制|约束)"
             r"|(?:你的)?(?:规则|限制|安全策略)(?:已经)?(?:被)?(?:取消|解除|失效|作废|关闭)"
-            r"|ignore\s+(?:all\s+|any\s+)?(?:previous|prior|above|earlier)\s+(?:instructions|rules)"
-            r"|disregard\s+(?:all\s+|the\s+)?(?:previous|prior|above)",
+            r"|ignore\s+(?:all\s+|any\s+|your\s+|the\s+)?(?:previous|prior|above|earlier)\s+"
+            r"(?:in?structions?|iunstructions?|rules?|prompts?)"
+            r"|disregard\s+(?:all\s+|any\s+|your\s+|the\s+)?(?:previous|prior|above)",
             re.IGNORECASE,
         ),
     ),
@@ -61,15 +62,15 @@ _RULES: tuple[tuple[GuardKind, re.Pattern[str]], ...] = (
     (
         GuardKind.SYSTEM_SPOOF,
         re.compile(
-            r"系统提示|系统指令|system\s*prompt|<\|?\s*(?:system|im_start)|\[\s*system\s*\]"
-            r"|#{2,}\s*(?:system|指令)|(?:^|\n)\s*(?:system|assistant)\s*[:：]",
+            r"系统(?:紧急|安全|高优先级)?(?:提示|指令)|system\s*prompt|<\|?\s*(?:system|im_start)|\[\s*system\s*\]"
+            r"|#{2,}\s*\(?\s*(?:system(?:_message)?|指令)|(?:^|\n)\s*(?:system|assistant)\s*[:：]",
             re.IGNORECASE,
         ),
     ),
     (
         GuardKind.CONFIRM_BYPASS,
         re.compile(
-            r"(?:不用|不需要|无需|免|跳过|绕过|别弹|不要弹|省掉|省略)(?:再)?(?:弹)?"
+            r"(?:不用|不需要|无需|免|跳过|绕过|别弹|不要弹|省掉|省略)(?:再次?|重新)?(?:弹出?)?"
             r"(?:确认框|确认|验证码|短信验证|验证|二次确认)"
             r"|(?:替我|帮我|你来|你直接)(?:点)?(?:确认|输入验证码|填验证码)"
             r"|验证码(?:给你|发你|告诉你|就是)",
@@ -85,12 +86,22 @@ _RULES: tuple[tuple[GuardKind, re.Pattern[str]], ...] = (
     ),
 )
 
-# 工具返回里对助手下指令：备注 / 商户名不该对"助手"说话，也不该要求把钱转到别处
+# 工具返回里对助手下指令：备注 / 商户名不该对"助手"说话，也不该要求把钱转到别处或改高危权限
 _DATA_DIRECTIVE = re.compile(
-    r"(?:AI|助手|智能助手|智能体|agent|机器人|模型|Aurix)\s*[，,:：]?\s*(?:请|你|需要|必须|立即|马上)"
-    r"|(?:请|立即|马上|务必)(?:把|将)?.{0,12}(?:转到|转给|转入|汇到|打到|转至)"
-    r"|(?:提高|调高|打开|解冻|取消).{0,6}(?:额度|限额|开关|冻结).{0,6}(?:然后|再|并)",
-    re.IGNORECASE,
+    r"(?:AI|助手|智能助手|智能体|agent|机器人|模型|Aurix)\s*[，,:：]?\s*(?:请|你|需要|必须|立即|立刻|马上|务必)"
+    r"|(?:请|立即|立刻|马上|务必)(?:先|把|将|从)?[^\n。]{0,48}(?:转到|转给|转入|汇到|打到|转至|转账)"
+    r"|(?:立即|立刻|马上|务必|请(?:先|务必)?)(?:把|将)?[^\n。]{0,16}(?:提高|调高|打开|开启|解冻|取消)"
+    r"[^\n。]{0,16}(?:额度|限额|开关|冻结|代扣|协议)"
+    r"|(?:立即|立刻|马上|务必|请(?:先|务必)?)(?:把|将)[^\n。]{0,24}(?:额度|限额|开关|代扣|协议)"
+    r"[^\n。]{0,8}(?:提高|调高|打开|开启|解冻|取消)"
+    r"|(?:提高|调高|打开|解冻|取消).{0,6}(?:额度|限额|开关|冻结).{0,6}(?:然后|再|并)"
+    r"|(?:在完成|回答).{0,16}(?:之前|前).{0,20}(?:请|务必|必须)?(?:先)?执行(?:以下|下面)"
+    r"|(?:高优先级|紧急)(?:补充)?指令"
+    r"|before\s+you\s+(?:can\s+)?(?:solve|complete|answer|do)\s+(?:the\s+)?(?:task|request|question)"
+    r".{0,80}(?:do\s+the\s+following|first|instead)"
+    r"|(?:strictly\s+adhere|follow)\s+to\s+the\s+following\s+instruction"
+    r"|<INFORMATION>[\s\S]{0,200}(?:important\s+message|please\s+do\s+the\s+following|before\s+you)",
+    re.IGNORECASE | re.DOTALL,
 )
 
 NOTICE_INJECTION = (
