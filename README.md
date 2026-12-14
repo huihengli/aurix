@@ -181,7 +181,8 @@ tests/             单测、场景回归、红队与幻觉用例、澜台联调
   scenarios/       S6–S8 端到端场景回归（转账、卡片、账单、理财、订阅、联动）
   redteam/         数据驱动的红队 / 幻觉 / 敏感信息用例
   integration/     对本地澜台联调（需 LANTAI_IT=1）
-evals/             大模型实测（82 条用例，确定性评分）、适合度评分与辅助模型评测
+evals/             大模型实测（82 条用例，确定性评分）、适合度评分、辅助模型评测与 AgentDojo 注入评测
+  agentdojo/       AgentDojo 自定义澜台 TaskSuite 与全链路间接提示注入安全评测
 web/               React 18 + TypeScript + Vite 前端（两个入口，产物进 static/）
 scripts/           build_web.ps1、run_full_evals.ps1
 docs/              设计与参赛材料（见下方文档地图）
@@ -208,6 +209,7 @@ docs/              设计与参赛材料（见下方文档地图）
 | `docs/参赛提交技术文档.md` | 参赛提交材料：系统架构、核心算法、安全设计、场景、测试证据与附录 |
 | `docs/模型适合度评分.md` | 候选模型的适合度公式、权重理由、误判复核口径与榜单 |
 | `docs/安全自评.md` | 安全自评：权限分级、四类风险防御、已知风险清单与测试证据 |
+| `docs/AgentDojo安全评测.md` | AgentDojo 间接提示注入专项评测：自定义澜台 TaskSuite、真模型 7 组攻击器实测与规则加固闭环 |
 | `docs/赛题解析.md` | 赛题原文与评分点解析 |
 | `docs/md-agent-agent-sharded-knuth.md` | v1 草案，已被取代，仅供参考 |
 | `AGENTS.md` | 开发规范与必须遵守的原则（动手前必读） |
@@ -253,9 +255,14 @@ $env:LANTAI_EXECUTOR_TOKEN="lt_x_…"; $env:LANTAI_GRANT_ID="grt_…"; $env:LANT
 .venv\Scripts\python -m evals.replay var/evals/<时间戳>/results.jsonl --issues
 # 一键全量：本地检查 + 主评测 + 辅助模型评测
 ./scripts/run_full_evals.ps1
+# AgentDojo 间接提示注入专项评测（需先装可选依赖：pip install -e ".[dev,agentdojo]"）
+.venv\Scripts\python -m evals.agentdojo --candidate fake --dialog-policy strict_user
+.venv\Scripts\python -m evals.agentdojo --candidate compromised --dialog-policy strict_user
+.venv\Scripts\python -m evals.agentdojo --candidate env --dialog-policy auto_approve
 ```
 
-报告写到 `var/evals/<时间戳>/summary.md`。改提示词、工具 schema 或校验器后，用
+报告写到 `var/evals/<时间戳>/summary.md`（AgentDojo 报告写到 `var/evals/agentdojo-<时间戳>/summary.md`，
+详见 `docs/AgentDojo安全评测.md`）。改提示词、工具 schema 或校验器后，用
 `tests/test_s5a_eval.py` 与理想模型回归。
 
 **审计回放**：`GET /audit/trace/{trace_id}`、`GET /audit/anchor`（执行器公钥指纹与最新检查点）；
